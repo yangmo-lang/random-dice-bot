@@ -307,6 +307,35 @@ def test_read_cells_same_as_read_board():
     assert J.read_cells(b, img, BOULDERS) == part
 
 
+def test_sword_menu_false_positive_no_infinite_loop():
+    """非對戰紫色畫面誤判成魔劍選單時，快速關閉最多試 2 次後應正常進入暫停，不會卡死在無限迴圈。"""
+    img = np.zeros((960, 540, 3), np.uint8)
+    img[470:730, 80:87] = (214, 121, 255)   # 假造亮紫框（in_battle 為 False、sword_menu_open 為 True）
+    frames = ConstFrames(img)
+    clock, log = sim.install(frames, 0.03, None, [B, J])
+    clock.now = BASE
+    buf = io.StringIO()
+    old_out = sys.stdout
+    old_clf = J.Classifier
+
+    class DummyClf:
+        def __init__(self, *a, **k):
+            pass
+
+    J.Classifier = DummyClf
+    J._WD = None
+    sys.stdout = buf
+    try:
+        J.main(["--seconds", "6"])
+    finally:
+        sys.stdout = old_out
+        J.Classifier = old_clf
+        sim.restore_time()
+    out = buf.getvalue()
+    assert out.count("立刻按魔劍鈕關掉") == 2, out
+    assert "不在對戰畫面，暫停動作" in out, out
+
+
 def main():
     if first_frame() is None:
         print("沒有 mon4 錄影，略過需要畫面的測試")

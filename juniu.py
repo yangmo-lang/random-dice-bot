@@ -178,8 +178,10 @@ def main(argv=None):
     paused = False
     ticks, health_at = 0, time.time()
     off = 0                # 連續幾張不是對戰畫面
+    sword_close_n = 0      # 連續快速關閉魔劍選單次數（上限 2，防止非對戰紫色畫面誤判造成無限迴圈）
     paused_at = 0.0
     critical = False
+    layout_init = False
     wb = B.WaveBossTracker(fmt_cell=cell_zh)
     # --- 維持期 ---
     maint = False          # 是不是維持期
@@ -189,16 +191,13 @@ def main(argv=None):
     last_board = None      # 上一輪的盤面（維持期只讀巨石格時，其他格沿用）
     last_up = 0.0          # 上次升級檢查時間（維持期用）
     boulder_cells = [i for i in range(15) if B.WANT[i].startswith("boulder")]
+    import restart_practice
     global _WD
     if _WD is None and not args.dry:     # 模組層級：出錯重來時沿用同一個，計數與重開次數限制才不會歸零
         _WD = Watchdog(log=lambda m: print(m, flush=True))
     wd = None if args.dry else _WD
     if wd is not None and hasattr(B, "WD"):
         B.WD = wd                        # bot.health 的健康紀錄會印 wd.summary()
-    first = c.screencap()
-    import restart_practice
-    c.force_layout("practice" if restart_practice.screen_state(first) == "practice" else "coop")
-    print(f"盤面座標：{'練習' if c.ROWS_Y == c.ROWS_Y_PRACTICE else '合作'} {c.ROWS_Y}", flush=True)
     while True:
         try:
             img = c.screencap()
@@ -210,9 +209,15 @@ def main(argv=None):
                 img = c.screencap()
             except OSError:
                 raise e
+        if not layout_init:
+            layout_init = True
+            c.force_layout("practice" if restart_practice.screen_state(img) == "practice" else "coop")
+            print(f"盤面座標：{'練習' if c.ROWS_Y == c.ROWS_Y_PRACTICE else '合作'} {c.ROWS_Y}", flush=True)
         ticks += 1
         inb = B.in_battle(img)
-        if not inb and not args.dry:
+        if inb or args.dry:
+            sword_close_n = 0
+        else:
             critical = False         # 不在對戰畫面時絕不延後 Watchdog 探測／記憶體重開／健康檢查
         if wd is not None:
             n_ld_before = getattr(wd, "n_ld", 0)
@@ -225,11 +230,13 @@ def main(argv=None):
                 print(stamp(), "斷線恢復：" + wd.summary(), flush=True)
             ticks = 0
         off = 0 if (args.dry or inb) else off + 1
-        if off and not paused and not args.dry and B.sword_menu_open(img):
-            # 魔劍選單卡住時蓋住 SP 圖示 → 立刻關掉，不等連 3 張觸發暫停與清快取
+        if off and not paused and not args.dry and sword_close_n < 2 and B.sword_menu_open(img):
+            # 魔劍選單卡住時蓋住 SP 圖示 → 立刻關掉（最多連續試 2 次，免得誤判卡無限迴圈）
             c.tap(c.UPGRADE_X[B.DICE.index("sword")], c.UPGRADE_Y)
+            sword_close_n += 1
             print(stamp(), "魔劍選主人選單卡著，立刻按魔劍鈕關掉", flush=True)
-            off = 0
+            if args.seconds and time.time() - start > args.seconds:
+                break
             time.sleep(0.3)
             continue
         if off >= 3 or (paused and off):      # 特效偶爾蓋住 SP 圖示 → 連 3 張都不是才算離開對戰
@@ -362,15 +369,18 @@ def main(argv=None):
             if (B.sword_phase(board, keepers) and (early or not decomp_ready) and not fired and not critical
                     and now - last_sword > B.SWORD_EVERY
                     and any(d[0] == "sword" for d in board.values())):
-                v = B.pick_sword_victim(board, fodder - fired, keepers, fodder)
+                decomp_pending = {decomp[0]} if decomp else set()
+                v = B.pick_sword_victim(board, fodder - fired - decomp_pending, keepers, fodder)
                 if v is not None and has_empty and board[v][1] < 2:
                     v = None      # 盤沒滿：1 點的砍了會消失、要花 SP 補位 → 留給合成
                 if v is not None:
                     ok = B.sword_pick(v)
-                    last_sword = now
+                    last_sword = now if ok else (now - B.SWORD_EVERY + 2.0)   # 沒點開／已取消：2 秒後即可重試
                     acts.append(f"魔劍清除 {B.label(board[v])}（{cell_zh(v)}）" + ("" if ok else "：選單沒關，已取消"))
-                    board, fresh = B.merge_board_reads(clf.read_board(c.screencap()), seen, stable, time.time())
+                    img = c.screencap()
+                    board, fresh = B.merge_board_reads(clf.read_board(img), seen, stable, time.time())
                     last_board = dict(board)
+                    has_empty = any(d[0] == "empty" for d in board.values())
                     keepers, fodder, need = B.split_board(board)
             # 上一次拖曳後兩格都沒變 → 失敗（例如被王沉默）：目標格封鎖 15 秒、來源格 3 秒；
             # 若剛拖完未滿 0.8 秒但格子已變化就立刻清掉，未變化則先鎖住這兩格避免重複拖曳覆蓋計時
@@ -386,7 +396,14 @@ def main(argv=None):
                     last_move = None
                 else:
                     pending_move = {la, lb}
-            ban = set(banned) | fired | pending_move
+            if decomp and now - decomp[2] > 1.0:
+                i, before, _ = decomp
+                if board[i] == before:      # 骰子還在：分解冷卻中
+                    decomp_wait = now + B.DECOMPOSE_RETRY
+                    acts.append("分解冷卻中")
+                decomp = None
+            pending_decomp = {decomp[0]} if decomp else set()
+            ban = set(banned) | fired | pending_move | pending_decomp
             usable = fodder - ban
             move = (B.plan_joker(board, usable, need, ban)
                     or (B.plan_merge(board, usable - B.kept_swords(board, keepers, fodder))
@@ -394,19 +411,12 @@ def main(argv=None):
             # ↑ 有空格又叫不起骰子時不合成：合了只會少一顆骰子、DPS 掉、SP 更少
             if (not move or move[2].startswith("巨石觸發")) and not has_empty:
                 move = B.plan_unstuck(board, keepers, fodder - ban) or move
-            if decomp and now - decomp[2] > 1.0:
-                i, before, _ = decomp
-                if board[i] == before:      # 骰子還在：分解冷卻中
-                    decomp_wait = now + B.DECOMPOSE_RETRY
-                    acts.append("分解冷卻中")
-                decomp = None
             # 巨石觸發幾乎每輪都有，不能擋住分解
             # 分解冷卻好了就用（不必等盤面滿）；不分解這輪要拖的骰子
             # 盤沒滿也分解 2 點以上的錯位骰（pick_decompose 會篩），60 秒才一次，SP 負擔小
             if B.DECOMPOSE and not critical and now >= decomp_wait and not decomp and B.decompose_ready(img):
-                # 分解會把骰子丟掉：只挑「連續 DECOMPOSE_CONFIRM 張都看到同一顆」的格子，
-                # 避免一張誤讀（例如雪球 1 被看成月 7）就把排好的骰子分解掉（使用者 2026-12-16 回報）
-                sure = {i for i in fodder - fired
+                # 分解會把骰子丟掉：只挑「連續 DECOMPOSE_CONFIRM 張都看到同一顆」且未被封鎖／拖曳的格子
+                sure = {i for i in fodder - ban
                         if i in stable and stable[i][0] == board[i] and stable[i][1] >= B.DECOMPOSE_CONFIRM}
                 i = B.pick_decompose(board, sure, keepers, fodder)
                 if i is not None and not (move and i in move[:2]):
