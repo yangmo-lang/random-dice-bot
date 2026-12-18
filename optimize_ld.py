@@ -26,9 +26,10 @@ import core as c
 CONFIG_PATH = os.path.join(os.path.dirname(c.LDCONSOLE), "vms", "config", f"leidian{c.LD_INDEX}.config")
 
 # 與 Random Dice 完全無關的背景耗資源套件（停用或限制背景，隨時可 --restore 還原）
+# 注意：絕不可停用 com.android.chrome！雷電 9（Android 9）沒有獨立 Android System WebView，
+# Chrome 是系統唯一的 WebView 提供者；停用會導致 Random Dice 啟動黑屏。
 BLOAT_PKGS = [
     "com.android.ld.appstore",                  # 雷電商店（常駐 ~92 MB + 廣告推播）
-    "com.android.chrome",                       # Chrome 瀏覽器（常駐 ~14 MB）
     "com.android.providers.calendar",           # 行事曆同步（常駐 ~39 MB）
     "com.google.android.syncadapters.calendar",
     "com.android.contacts",                     # 通訊錄同步（常駐 ~43 MB）
@@ -77,6 +78,8 @@ def optimize_android():
     """免重開、即時生效的 Android 內部安全精簡。"""
     c.reconnect()
     print("=== Android 內部安全精簡 ===")
+    # 0. 確保系統 WebView 提供者（Chrome）維持啟用，避免遊戲啟動黑屏
+    _adb_out("pm enable com.android.chrome >/dev/null 2>&1")
     # 1. 關閉系統過場動畫（不影響 Unity 遊戲內動畫）
     for k in ANIM_KEYS:
         _adb_out(f"settings put global {k} 0")
@@ -116,7 +119,7 @@ def restore_android():
         _adb_out(f"settings put global {k} 1")
     _adb_out("settings put global auto_sync 1")
     installed = set(_adb_out("pm list packages").replace("package:", "").split())
-    for pkg in BLOAT_PKGS:
+    for pkg in BLOAT_PKGS + ["com.android.chrome"]:
         if pkg not in installed:
             continue
         _adb_out(f"pm enable {pkg} >/dev/null 2>&1")
