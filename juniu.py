@@ -8,10 +8,10 @@
 
 跟 bot.py 的差別：重用 bot.py 的辨識與規劃函式（import bot as B），自己寫精簡主迴圈。
 - 拿掉巨扭用不到的東西：卡魂、轉換當增益、養魔劍、轉換調位、版面排完自動停止、--basic。
-- 回合／boss／騎士判斷、巨石觸發、召喚、魔劍清錯位、小丑、合成、unstuck、分解、封鎖格、升級、面板、
+- 回合／boss／騎士判斷、巨石觸發、召喚、魔劍清錯位、小丑、合成、unstuck、分解、封鎖格、升級、
   健康紀錄的邏輯跟 bot.py 完全一樣。
 - 維持期：15 格都排對連續 3 秒就進入，之後不再召喚／合成／小丑／分解，只留巨石觸發與 boss 邏輯，
-  升級 10 秒一次、面板 2 秒一次、讀盤只讀巨石格（全盤 5 秒一次）；任一格連續 3 張讀到放錯就回排版期。
+  升級 10 秒一次、讀盤只讀巨石格（全盤 5 秒一次）；任一格連續 3 張讀到放錯就回排版期。
 - 斷線／當機恢復交給 recover.Watchdog（還沒寫好時用空替身）。
 - 45 回合後的 boss 前後畫面每秒存一張到 logs/late/（RECORD_LATE），之後拿來校正 45 回合後的辨識。
 """
@@ -32,7 +32,6 @@ import bot as B
 import core as c
 import vision
 from vision import Classifier
-from dash import Dash
 
 B.apply_deck("巨扭")
 
@@ -42,7 +41,6 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 MAINT_CONFIRM = 3.0        # 15 格都這張圖真的讀到、位置正確，要連續幾秒才進維持期
 MAINT_EXIT_N = 3           # 維持期任一格連續幾張真的讀到放錯 → 回排版期
 MAINT_UPGRADE_EVERY = 10.0  # 維持期升級檢查間隔（秒）
-MAINT_DASH_EVERY = 2.0     # 維持期面板更新間隔（秒）
 # 2026-12-18 用 mon4 實測：維持期 read_board 全盤約 20 ms（> 5 ms）→ 每輪只讀 12 顆巨石格，全盤 5 秒讀一次
 MAINT_PARTIAL = True
 MAINT_FULL_EVERY = 5.0
@@ -177,7 +175,6 @@ def main(argv=None):
     seen = {}              # 格 → (最後一次認得出來的骰子, 時間)
     stable = {}            # 格 → (骰子, 連續幾張都讀到它)
     idle = 0               # 連續沒事做的輪數（拿來拉長截圖間隔）
-    dash = None if args.dry else Dash(B.WANT, B.ZH, B.COLOR_ZH)
     paused = False
     ticks, health_at = 0, time.time()
     off = 0                # 連續幾張不是對戰畫面
@@ -190,8 +187,6 @@ def main(argv=None):
     last_full = 0.0        # 上次讀全盤的時間（維持期用）
     last_board = None      # 上一輪的盤面（維持期只讀巨石格時，其他格沿用）
     last_up = 0.0          # 上次升級檢查時間（維持期用）
-    dash_at = 0.0          # 上次更新面板（維持期用）
-    dash_acts = []         # 維持期兩次面板更新之間累積的動作
     boulder_cells = [i for i in range(15) if B.WANT[i].startswith("boulder")]
     global _WD
     if _WD is None and not args.dry:     # 模組層級：出錯重來時沿用同一個，計數與重開次數限制才不會歸零
@@ -302,12 +297,8 @@ def main(argv=None):
         # 巨石觸發最優先：每輪一開始就把所有充滿的藍巨石各拖到一顆紅巨石（回合高時王前搖短，要快）
         fired, acts, critical = wb.step(img, board, fresh, banned, now, allow_trigger=True)
         record_late(img, now, wb.wave_state)
-        has_empty = any(d[0] == "empty" for d in board.values())
-        can_summon = False
-        keepers = {i for i in range(15) if i in board and board[i][0] not in ("empty", "blocked", "unknown")
-                   and B.fits(i, board[i])} if maint else None
-
         if not maint:
+            has_empty = any(d[0] == "empty" for d in board.values())
             can_summon = B.summon_ready(img)
             if (args.practice_sp and has_empty and not can_summon and B.now_sp_ok(img)
                     and time.time() - last_sp > 3):
@@ -330,10 +321,10 @@ def main(argv=None):
             early = len(keepers) < B.SWORD_MID_AT
             decomp_ready = B.DECOMPOSE and now >= decomp_wait and not decomp
             # 這輪剛拖過巨石就不用魔劍：拖曳後馬上按魔劍鈕，選主人的點擊常被吃掉（選單卡住）
-            if (B.sword_phase(board) and (early or not decomp_ready) and not fired and not critical
+            if (B.sword_phase(board, keepers) and (early or not decomp_ready) and not fired and not critical
                     and now - last_sword > B.SWORD_EVERY
                     and any(d[0] == "sword" for d in board.values())):
-                v = B.pick_sword_victim(board, fodder - fired)
+                v = B.pick_sword_victim(board, fodder - fired, keepers, fodder)
                 if v is not None and has_empty and board[v][1] < 2:
                     v = None      # 盤沒滿：1 點的砍了會消失、要花 SP 補位 → 留給合成
                 if v is not None:
@@ -356,7 +347,7 @@ def main(argv=None):
             ban = set(banned) | fired
             usable = fodder - ban
             move = (B.plan_joker(board, usable, need, ban)
-                    or (B.plan_merge(board, usable - B.kept_swords(board))
+                    or (B.plan_merge(board, usable - B.kept_swords(board, keepers, fodder))
                         if (not has_empty or can_summon) else None))
             # ↑ 有空格又叫不起骰子時不合成：合了只會少一顆骰子、DPS 掉、SP 更少
             if (not move or move[2].startswith("巨石觸發")) and not has_empty:
@@ -375,7 +366,7 @@ def main(argv=None):
                 # 避免一張誤讀（例如雪球 1 被看成月 7）就把排好的骰子分解掉（使用者 2026-12-16 回報）
                 sure = {i for i in fodder - fired
                         if i in stable and stable[i][0] == board[i] and stable[i][1] >= B.DECOMPOSE_CONFIRM}
-                i = B.pick_decompose(board, sure)
+                i = B.pick_decompose(board, sure, keepers, fodder)
                 if i is not None and not (move and i in move[:2]):
                     try:      # 除錯：存下分解那格的畫面（logs/decomp_時間_格.png）
                         from PIL import Image
@@ -422,24 +413,6 @@ def main(argv=None):
             wrong_n.pop(i, None)
         if acts:
             print(stamp(), "；".join(acts), flush=True)
-        if dash:
-            try:
-                if not maint:
-                    dash.update(img, board, keepers if keepers is not None else B.split_board(board)[0], acts, {
-                        "分解冷卻": round(max(0.0, decomp_wait - now), 1),
-                        "魔劍冷卻": round(max(0.0, B.SWORD_EVERY - (now - last_sword)), 1),
-                        "封鎖格": sorted(banned), "可召喚": bool(can_summon)})
-                else:
-                    dash_acts += acts          # 維持期面板 2 秒一次，動作先累積起來一起送
-                    if now - dash_at >= MAINT_DASH_EVERY:
-                        dash_at = now
-                        dash.update(img, board, keepers, dash_acts, {
-                            "分解冷卻": round(max(0.0, decomp_wait - now), 1),
-                            "魔劍冷卻": round(max(0.0, B.SWORD_EVERY - (now - last_sword)), 1),
-                            "封鎖格": sorted(banned), "可召喚": False})
-                        dash_acts = []
-            except OSError:
-                pass   # 面板讀檔時剛好撞到，下一輪再寫
         if args.seconds and time.time() - start > args.seconds:
             break
         # 有實際動作（不只升級）就回到最快；閒著就每輪多睡 0.25 秒，上限 IDLE_MAX_BOULDER

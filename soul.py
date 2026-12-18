@@ -70,7 +70,8 @@ def soul_neighbors(board, i):
 TPL_SOUL = os.path.join(os.path.dirname(os.path.abspath(__file__)), "templates_soul")
 DIGIT_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "soul_digits")
 _DIG = []
-_DIG_MT = [0.0]
+_DIG_MAT = [None]     # (chars, mat, widths)
+_DIG_MT = [0.0, 0.0]  # (資料夾 mtime, 上次檢查時間)
 
 
 def _canvas(m, dx=0):
@@ -85,23 +86,26 @@ def _canvas(m, dx=0):
 
 def _read_digit(m):
     """回傳 (數字字元, 相似度)；左右各容許偏 1 格（切出來的寬度常差 1）。"""
+    pack = _DIG_MAT[0]
+    if pack is None:
+        return (None, -1.0)
+    chars, mat, ws = pack
+    pen = 0.02 * np.abs(ws - m.shape[1])
     best = (None, -1.0)
     for dx in (-1, 0, 1):
-        f = _canvas(m, dx)
-        for ch, t, w in _DIG:
-            sim = float(f @ t) - 0.02 * abs(w - m.shape[1])
-            if sim > best[1]:
-                best = (ch, sim)
+        scores = mat @ _canvas(m, dx) - pen
+        j = int(np.argmax(scores))
+        sim = float(scores[j])
+        if sim > best[1]:
+            best = (chars[j], sim)
     return best
 
 
 def _digit_segments(img, cell):
     """搜魂下方青色魂數（例如 451）切成一個個數字（10 列高的二值圖）。"""
     x, y = c.COLS_X[cell % 5], c.ROWS_Y[cell // 5]
-    def cyan(r):
-        r = r.astype(int)
-        return (r[:, :, 1] > 170) & (r[:, :, 2] > 170) & (r[:, :, 0] < 160)
-    m = cyan(img[y + 16:y + 26, x - 25:x + 25, :3])
+    r = img[y + 16:y + 26, x - 25:x + 25, :3]
+    m = (r[:, :, 1] > 170) & (r[:, :, 2] > 170) & (r[:, :, 0] < 160)
     cols = m.sum(0)
     out, s = [], None
     for j, v in enumerate(list(cols) + [0]):
@@ -118,16 +122,25 @@ def soul_count(img, cell, save_unknown=True):
     """讀第 cell 格搜魂的魂數，回傳 (位數, 數值)；位數靠切出來的數字個數（被遮住也大致準），
     數值有任一位認不出來就是 None（那張數字存到 soul_digits/ 等人標）。
     模板在 templates_soul/d<數字>_<來源>.npy（2026-12-16 只有 1 3 4 5 6）。"""
-    try:
-        mt = os.path.getmtime(TPL_SOUL)
-    except OSError:
-        mt = 0
-    if not _DIG or mt != _DIG_MT[0]:          # 模板資料夾有新檔就重新載入（補數字不用重開 bot）
-        _DIG.clear()
-        _DIG_MT[0] = mt
-        for f in sorted(glob.glob(os.path.join(TPL_SOUL, "d*.npy"))):
-            m = np.load(f)
-            _DIG.append((os.path.basename(f)[1], _canvas(m), m.shape[1]))
+    now = time.time()
+    if not _DIG or now - _DIG_MT[1] >= 5.0:   # 每 5 秒查一次資料夾 mtime（補數字不用重開 bot，也不必每輪 stat）
+        _DIG_MT[1] = now
+        try:
+            mt = os.path.getmtime(TPL_SOUL)
+        except OSError:
+            mt = 0
+        if not _DIG or mt != _DIG_MT[0]:
+            _DIG.clear()
+            _DIG_MT[0] = mt
+            for f in sorted(glob.glob(os.path.join(TPL_SOUL, "d*.npy"))):
+                m = np.load(f)
+                _DIG.append((os.path.basename(f)[1], _canvas(m), m.shape[1]))
+            _DIG_MAT[0] = (
+                ([ch for ch, _, _ in _DIG],
+                 np.stack([t for _, t, _ in _DIG]),
+                 np.array([w for _, _, w in _DIG], dtype=np.float32))
+                if _DIG else None
+            )
     segs = _digit_segments(img, cell)
     if not segs or not _DIG:
         return (len(segs), None)
@@ -199,7 +212,9 @@ def _cell_feat(img, x, y):
 
 
 def _popup(img):
-    px = img[565:620, 200:340, :3].astype(int)
+    if img.shape[0] < 960:
+        return False
+    px = img[565:620, 200:340, :3]
     yellow = ((px[:, :, 0] > 230) & (px[:, :, 1] > 150) & (px[:, :, 1] < 200) & (px[:, :, 2] < 80)).mean()
     return yellow > 0.5 and img[400:520, 80:460, :3].mean() > 190
 
@@ -221,14 +236,16 @@ def _sweep_delay(default, name="delays.txt"):
     """實驗用：soul_digits/<name> 有一串秒數（逗號分隔）就輪流用，沒有就用預設。"""
     p = os.path.join(DIGIT_DIR, name)
     try:
-        ds = [float(x) for x in open(p, encoding="utf-8").read().replace("\n", ",").split(",") if x.strip()]
+        with open(p, encoding="utf-8") as f:
+            ds = [float(x) for x in f.read().replace("\n", ",").split(",") if x.strip()]
     except (OSError, ValueError):
         return default
     if not ds:
         return default
     q = os.path.join(DIGIT_DIR, name + ".n")
     try:
-        k = int(open(q, encoding="utf-8").read().strip() or 0)
+        with open(q, encoding="utf-8") as f:
+            k = int(f.read().strip() or 0)
     except (OSError, ValueError):
         k = 0
     with open(q, "w", encoding="utf-8") as f:

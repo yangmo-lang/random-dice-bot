@@ -56,48 +56,47 @@ def main():
     clf = Classifier()
     os.makedirs(os.path.dirname(OUT), exist_ok=True)
     new = not os.path.exists(OUT)
-    f = open(OUT, "a", newline="", encoding="utf-8")
-    w = csv.writer(f)
-    if new:
-        w.writerow(["drag_ms", "gap", "time", "set_blue", "set_red", "pip_blue", "pip_red", "blue_before", "red_before",
-                    "blue_after", "red_after", "others_changed"])
-    for a, bpip in ROUNDS:
-        clear_board()
-        set_pip(a)
-        for cell in range(5):
-            c.swipe(c.PALETTE_X[0], c.PALETTE_Y, c.COLS_X[cell % 5], c.ROWS_Y[cell // 5], 150)
-        set_pip(bpip)
-        for cell in range(5, 10):
-            c.swipe(c.PALETTE_X[0], c.PALETTE_Y, c.COLS_X[cell % 5], c.ROWS_Y[cell // 5], 150)
-        c.sleep(1.0)
-        print(f"回合 A={a} B={bpip}：", " ".join(fmt(read(clf)[i]) for i in range(10)), flush=True)
-        end = time.time() + secs
-        n = 0
-        while time.time() < end:
-            before = read(clf)
-            blues = [i for i, d in before.items() if d[0] == "boulder" and d[2] == "charged"]
-            reds = [i for i, d in before.items() if d[0] == "boulder" and d[2] == "red"]
-            if not blues or not reds:
-                c.sleep(0.5)
-                continue
-            # 盡量配不同組合：藍格在 0–4 就找 5–9 的紅，反之亦然
-            bl = blues[0]
-            other = [r for r in reds if (r < 5) != (bl < 5)] or reds
-            rd = other[0]
-            c.drag_cell(bl, rd, DRAG_MS)
-            c.sleep(0.8)
-            after = read(clf)
-            changed = [i for i in range(15) if i not in (bl, rd) and after[i][:2] != before[i][:2]]
-            setp = lambda i: a if i < 5 else bpip     # 放置時設定的點數（辨識的點數充電時常讀錯）
-            row = [DRAG_MS, GAP, time.strftime("%H:%M:%S"), setp(bl), setp(rd), before[bl][1], before[rd][1], fmt(before[bl]), fmt(before[rd]),
-                   fmt(after[bl]), fmt(after[rd]), ";".join(map(str, changed))]
-            w.writerow(row)
-            f.flush()
-            n += 1
-            print("  ", " ".join(map(str, row)), flush=True)
-            c.sleep(GAP)
-        print(f"回合 A={a} B={bpip} 共 {n} 次觸發", flush=True)
-    f.close()
+    with open(OUT, "a", newline="", encoding="utf-8") as f:
+        w = csv.writer(f)
+        if new:
+            w.writerow(["drag_ms", "gap", "time", "set_blue", "set_red", "pip_blue", "pip_red", "blue_before", "red_before",
+                        "blue_after", "red_after", "others_changed"])
+        for a, bpip in ROUNDS:
+            clear_board()
+            set_pip(a)
+            for cell in range(5):
+                c.swipe(c.PALETTE_X[0], c.PALETTE_Y, c.COLS_X[cell % 5], c.ROWS_Y[cell // 5], 150)
+            set_pip(bpip)
+            for cell in range(5, 10):
+                c.swipe(c.PALETTE_X[0], c.PALETTE_Y, c.COLS_X[cell % 5], c.ROWS_Y[cell // 5], 150)
+            c.sleep(1.0)
+            print(f"回合 A={a} B={bpip}：", " ".join(fmt(read(clf)[i]) for i in range(10)), flush=True)
+            end = time.time() + secs
+            n = 0
+            while time.time() < end:
+                before = read(clf)
+                blues = [i for i, d in before.items() if d[0] == "boulder" and d[2] == "charged"]
+                reds = [i for i, d in before.items() if d[0] == "boulder" and d[2] == "red"]
+                if not blues or not reds:
+                    c.sleep(0.5)
+                    continue
+                # 盡量配不同組合：藍格在 0–4 就找 5–9 的紅，反之亦然
+                bl = blues[0]
+                other = [r for r in reds if (r < 5) != (bl < 5)] or reds
+                rd = other[0]
+                c.drag_cell(bl, rd, DRAG_MS)
+                c.sleep(0.8)
+                after = read(clf)
+                changed = [i for i in range(15) if i not in (bl, rd) and after[i][:2] != before[i][:2]]
+                setp = lambda i: a if i < 5 else bpip     # 放置時設定的點數（辨識的點數充電時常讀錯）
+                row = [DRAG_MS, GAP, time.strftime("%H:%M:%S"), setp(bl), setp(rd), before[bl][1], before[rd][1], fmt(before[bl]), fmt(before[rd]),
+                       fmt(after[bl]), fmt(after[rd]), ";".join(map(str, changed))]
+                w.writerow(row)
+                f.flush()
+                n += 1
+                print("  ", " ".join(map(str, row)), flush=True)
+                c.sleep(GAP)
+            print(f"回合 A={a} B={bpip} 共 {n} 次觸發", flush=True)
 
 
 if __name__ == "__main__":

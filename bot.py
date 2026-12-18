@@ -27,7 +27,6 @@ import numpy as np
 
 import core as c
 from vision import Classifier
-from dash import Dash
 import soul
 import recover
 
@@ -194,7 +193,7 @@ def popup_ok(img):
     中間淺灰面板 + 下方黃色確認鈕。位置從 2026-12-16 使用者截圖換算。"""
     if img.shape[0] < 960:
         return False
-    px = img[565:620, 200:340, :3].astype(int)
+    px = img[565:620, 200:340, :3]
     yellow = ((px[:, :, 0] > 230) & (px[:, :, 1] > 150) & (px[:, :, 1] < 200) & (px[:, :, 2] < 80)).mean()
     panel = img[400:520, 80:460, :3].mean()
     return yellow > 0.5 and panel > 190
@@ -220,7 +219,7 @@ def sword_menu_open(img):
     """「請選擇魔劍的主人」選單開著：盤面外圍一圈亮紫框（左邊框 x80–86，實測 (214,121,255)）。
     選單會蓋住左下 SP 圖示 → in_battle 變 False、bot 暫停，選單就一直開著（2026-12-18 練習實測卡死）。
     再按一次魔劍升級鈕就會關掉。練習、合作的盤面高度不同，y 取兩種都涵蓋的範圍。"""
-    px = img[470:730, 80:87, :3].astype(int)
+    px = img[470:730, 80:87, :3]
     purple = (px[:, :, 0] > 180) & (px[:, :, 2] > 220) & (px[:, :, 1] < 160)
     return int(purple.any(axis=1).sum()) >= 120
 
@@ -293,10 +292,15 @@ def health(ticks, since, errors_box):
            f"｜恢復：{WD.summary() if WD else '無'}")
     try:
         import psutil
-        ld = sum(p.memory_info().private for p in psutil.process_iter(["name"])
-                 if p.info["name"] == "Ld9BoxHeadless.exe") / 2**20
+        ld = 0
+        for p in psutil.process_iter(["name"]):
+            if p.info["name"] == "Ld9BoxHeadless.exe":
+                try:
+                    ld += p.memory_info().private
+                except (psutil.Error, OSError):
+                    pass
         vm, sw = psutil.virtual_memory(), psutil.swap_memory()
-        msg += f"｜雷電 {ld:.0f} MB｜可用記憶體約 {(vm.available + sw.free) / 2**20:.0f} MB"
+        msg += f"｜雷電 {ld / 2**20:.0f} MB｜可用記憶體約 {(vm.available + sw.free) / 2**20:.0f} MB"
     except Exception:
         pass
     print(time.strftime("%H:%M:%S"), msg, flush=True)
@@ -317,7 +321,7 @@ WD = None    # 斷線／當機恢復（recover.Watchdog）；模組層級，出�
 def in_battle(img):
     """對戰畫面才有左下 SP 圖示（實測固定色 133,201,204；練習、合作都一樣）。
     大廳、商店、結算、Android 桌面都沒有 → 不要動作，免得點到別的東西。"""
-    px = img[795:812, 75:100, :3].reshape(-1, 3).astype(int).mean(0)
+    px = img[795:812, 75:100, :3].mean(axis=(0, 1))
     return bool(np.abs(px - (133, 201, 204)).max() < 25)
 
 
@@ -340,8 +344,8 @@ def boss_info(img, check_icon=True):
             p = os.path.join(BOSS_DIR, k + ".npy")
             if os.path.exists(p):
                 _BOSS[k] = _icon_feat(np.load(p))
-    p1 = img[29:34, 266:271, :3].reshape(-1, 3).astype(int).mean(0)
-    p2 = img[29:34, 280:285, :3].reshape(-1, 3).astype(int).mean(0)
+    p1 = img[29:34, 266:271, :3].mean(axis=(0, 1))
+    p2 = img[29:34, 280:285, :3].mean(axis=(0, 1))
     late = p1[2] - p1[0] > 40 and abs(p2[2] - p2[0]) < 12
     if late:
         # 45 回合後：每 2 回合一次雙 boss（47、49、51…），上方只剩 1 顆圓點（x 282）＋「+?」。
@@ -385,16 +389,25 @@ def boss_info(img, check_icon=True):
     return white, gray, lit
 
 
+def _white_mask(img, y0, y1, x0, x1):
+    """區域內的純白／淺灰像素遮罩（min > 215 且 max - min < 25；先三通道 byte 篩選再細算色差）。"""
+    px = img[y0:y1, x0:x1, :3]
+    m = (px[:, :, 0] > 215) & (px[:, :, 1] > 215) & (px[:, :, 2] > 215)
+    if m.any():
+        sub = px[m]
+        ok = (sub.max(axis=1) - sub.min(axis=1)) < 25
+        if not ok.all():
+            m[m] = ok
+    return m
+
+
 def monsters_on_field(img):
     """場上有沒有怪：怪物底下都有純白血量數字。
     怪走左邊直路（x 0–95）和中間橫路（y 372–450）；中間 x 160–380 會跳「回合 N」白字橫幅，不算。
     2026-12-16 合作實錄：沒怪的畫面白點 0–6，有怪 150 以上。"""
-    def white(y0, y1, x0, x1):
-        px = img[y0:y1, x0:x1, :3]
-        lo, hi = px.min(axis=2), px.max(axis=2)
-        return int(((lo > 215) & (hi - lo < 25)).sum())   # 白／淺灰字；路徑的青白光不算
-    # 先切區域再算（原本整張圖算 min/max，一次 19 ms）
-    return white(60, 800, 0, 95) + white(372, 450, 95, 160) + white(372, 450, 380, 540) > 30
+    return (int(_white_mask(img, 60, 800, 0, 95).sum())
+            + int(_white_mask(img, 372, 450, 95, 160).sum())
+            + int(_white_mask(img, 372, 450, 380, 540).sum())) > 30
 
 
 _WAVE_T = []
@@ -496,25 +509,42 @@ def _path_zones(img):
     if not _PATH_BG:
         from PIL import Image
         p = os.path.join(BOSS_DIR, "path_bg_coop.png")
-        _PATH_BG.append(np.asarray(Image.open(p).convert("RGB")).astype(np.int16) if os.path.exists(p) else None)
+        bg = np.asarray(Image.open(p).convert("RGB")).astype(np.int16) if os.path.exists(p) else None
         q = os.path.join(BOSS_DIR, "path_ignore.png")
-        _PATH_BG.append(np.asarray(Image.open(q).convert("L")) > 127 if os.path.exists(q) else None)
-    bg, ignore = _PATH_BG[0], _PATH_BG[1]
-    if bg is None or img.shape[:2] != bg.shape[:2]:
+        ignore = np.asarray(Image.open(q).convert("L")) > 127 if os.path.exists(q) else None
+        if bg is not None:
+            # 預先算好 uint8 上下界（|p - bg| > 70 ⇔ p > hi | p < lo）與左路／橫路連續切片，省掉每輪 int16 轉換與相減
+            bg_hi = np.minimum(bg + 70, 255).astype(np.uint8)
+            bg_lo = np.maximum(bg - 70, 0).astype(np.uint8)
+            keep = ~ignore if ignore is not None else None
+            pre = (
+                bg.shape[:2],
+                (np.ascontiguousarray(bg_hi[0:800, 0:95]), np.ascontiguousarray(bg_lo[0:800, 0:95]),
+                 np.ascontiguousarray(keep[0:800, 0:95]) if keep is not None else None),
+                (np.ascontiguousarray(bg_hi[372:452, 95:540]), np.ascontiguousarray(bg_lo[372:452, 95:540]),
+                 np.ascontiguousarray(keep[372:452, 95:540]) if keep is not None else None),
+            )
+        else:
+            pre = None
+        _PATH_BG.extend([bg, ignore, pre])
+    pre = _PATH_BG[2]
+    if pre is None or img.shape[:2] != pre[0]:
         return None
     banner = wave_banner(img)
 
-    def mask(y0, y1, x0, x1):
-        d = np.abs(img[y0:y1, x0:x1, :3].astype(np.int16) - bg[y0:y1, x0:x1])
-        m = d.max(axis=2) > 70
-        if ignore is not None:
-            m &= ~ignore[y0:y1, x0:x1]
+    def mask(px, hi, lo, kp, y0, y1):
+        p0, p1, p2 = px[:, :, 0], px[:, :, 1], px[:, :, 2]
+        m = ((p0 > hi[:, :, 0]) | (p0 < lo[:, :, 0])
+             | (p1 > hi[:, :, 1]) | (p1 < lo[:, :, 1])
+             | (p2 > hi[:, :, 2]) | (p2 < lo[:, :, 2]))
+        if kp is not None:
+            m &= kp
         if banner and y1 > BANNER_Y[0] and y0 < BANNER_Y[1]:
             m[max(0, BANNER_Y[0] - y0):max(0, BANNER_Y[1] - y0)] = False
         return m
-    # 左路 (y0..800, x0..95) 與橫路＋出口 (y372..452, x95..540) 各算一次遮罩再切片加總，省掉重複相減
-    ml = mask(0, 800, 0, 95)
-    mb = mask(372, 452, 95, 540)
+    # 左路 (y0..800, x0..95) 與橫路＋出口 (y372..452, x95..540) 各算一次遮罩再切片加總
+    ml = mask(img[0:800, 0:95, :3], *pre[1], 0, 800)
+    mb = mask(img[372:452, 95:540, :3], *pre[2], 372, 452)
     # 扭曲範圍：左下出生的 boss 往上走會經過格 10／格 0 的範圍（左邊 y470–720）；
     # 左上出生的 boss 往下走到 y≈410 就轉右，經過的是格 0／格 3 蓋到的中間橫路（x95–380, y380–440）
     return {"top": int(ml[0:120].sum()), "bottom": int(ml[720:800].sum()),
@@ -526,16 +556,12 @@ def white_zones(img):
     """怪物底下的純白血量數字（白／淺灰、不偏色；路線的青白光不算），各區有幾個白點。
     left = 左邊直路 (x0–95, y60–800)、warp = 扭曲範圍那段 (左邊 y470–720 ＋ 中間橫路 x95–380)、
     exit = 出口段 (x380–540, y372–450)。中間橫路 x160–380 只在沒有「回合 N」橫幅時才算。"""
-    def wmask(y0, y1, x0, x1):
-        px = img[y0:y1, x0:x1, :3]
-        lo, hi = px.min(axis=2), px.max(axis=2)
-        return (lo > 215) & (hi - lo < 25)
-    ml = wmask(60, 800, 0, 95)
+    ml = _white_mask(img, 60, 800, 0, 95)
     if wave_banner(img):
-        band = int(wmask(372, 450, 95, 160).sum())
-        ex = int(wmask(372, 450, 380, 540).sum())
+        band = int(_white_mask(img, 372, 450, 95, 160).sum())
+        ex = int(_white_mask(img, 372, 450, 380, 540).sum())
     else:
-        mh = wmask(372, 450, 95, 540)
+        mh = _white_mask(img, 372, 450, 95, 540)
         band = int(mh[:, :285].sum())
         ex = int(mh[:, 285:].sum())
     return {"left": int(ml.sum()), "warp": int(ml[410:660].sum()) + band, "band": band, "exit": ex}
@@ -567,7 +593,7 @@ def boss_wave_flag_lit(wave_state, k_lit):
 
 def late_mode(img):
     """45 回合後（上方只剩 1 顆圓點＋「+?」，雙 boss）。"""
-    p1 = img[29:34, 266:271, :3].reshape(-1, 3).astype(int).mean(0)
+    p1 = img[29:34, 266:271, :3].mean(axis=(0, 1))
     return p1[2] - p1[0] > 40
 
 
@@ -592,7 +618,7 @@ def decompose_ready(img):
     """召喚鈕下方的藍色高亮 = 分解冷卻好了（使用者 2026-12-16）。
     實測召喚鈕左側 (x190–230, y800–850) 平均色：好了約 (84,132,182)；剛分解完 (99,105,88)，
     冷卻快結束時藍色慢慢變亮（2 秒前約 (75,117,163)），所以門檻抓嚴一點。"""
-    r, g, b = img[800:850, 190:230, :3].reshape(-1, 3).astype(int).mean(0)
+    r, g, b = img[800:850, 190:230, :3].mean(axis=(0, 1))
     return b >= 165 and b - r >= 70       # 合作月劍魂實測好了時 (92,122,176)
 
 
@@ -600,7 +626,7 @@ def upgrade_ok(img, k):
     """第 k 顆骰子的升級鈕能不能按：下方 SP 圖示青色 = 可以；灰色 = 滿級 MAX 或升不起。
     實測青色約 (131,195,198)，MAX 灰色約 (120,120,120)。"""
     x = c.UPGRADE_X[k]
-    r, g, b = img[936:948, x - 31:x - 19, :3].reshape(-1, 3).astype(int).mean(0)
+    r, g, b = img[936:948, x - 31:x - 19, :3].mean(axis=(0, 1))
     return g - r > 40
 
 
@@ -941,44 +967,56 @@ def plan_unstuck(board, keepers, fodder):
     return None
 
 
-def kept_transfers(board):
+def kept_transfers(board, keepers=None):
     """留著調位置的轉換（點數高的優先，點數高才換得動更多骰子）。"""
-    keepers = split_board(board)[0]
+    if KEEP_TRANSFERS <= 0:
+        return set()
+    if keepers is None:
+        keepers = split_board(board)[0]
     if len(keepers) >= TRANSFER_RELEASE_AT:
         return set()
     ts = sorted((i for i, d in board.items() if d[0] == "transfer"), key=lambda i: -board[i][1])
     return set(ts[:KEEP_TRANSFERS])
 
 
-def sword_phase(board):
-    return SWORD_CLEAR and len(split_board(board)[0]) >= SWORD_FROM
+def sword_phase(board, keepers=None):
+    if not SWORD_CLEAR:
+        return False
+    if keepers is None:
+        keepers = split_board(board)[0]
+    return len(keepers) >= SWORD_FROM
 
 
-def only_swords_left(board):
+def only_swords_left(board, fodder=None):
     """除了魔劍以外全部排好（錯位的只剩魔劍）。"""
-    fodder = split_board(board)[1]
+    if fodder is None:
+        fodder = split_board(board)[1]
     return bool(fodder) and all(board[i][0] == "sword" for i in fodder)
 
 
-def kept_swords(board):
-    if not sword_phase(board) or only_swords_left(board):
+def kept_swords(board, keepers=None, fodder=None):
+    if not sword_phase(board, keepers) or only_swords_left(board, fodder):
         return set()
     # 只留 1 點的魔劍當「按魔劍鈕用」；2 點以上放錯位置的照樣分解或砍
     ss = sorted((i for i, d in board.items() if d[0] == "sword" and d[1] == 1))
     return set(ss[:KEEP_SWORDS])
 
 
-def pick_sword_victim(board, fodder):
+def pick_sword_victim(board, fodder, keepers=None, all_fodder=None):
     """魔劍主人：放錯位置的骰子，點數低的優先（不選留著的轉換、魔劍、小丑）。"""
-    if only_swords_left(board):   # 其他都排好了 → 魔劍自己當主人，點數減半到 1 點後消失
+    if keepers is None or all_fodder is None:
+        k2, f2, _ = split_board(board)
+        keepers = k2 if keepers is None else keepers
+        all_fodder = f2 if all_fodder is None else all_fodder
+    if only_swords_left(board, all_fodder):   # 其他都排好了 → 魔劍自己當主人，點數減半到 1 點後消失
         return min(fodder, key=lambda i: board[i][1], default=None)   # fodder 可能被這輪觸發的格子扣光
-    skip = kept_transfers(board) | kept_swords(board)
+    skip = kept_transfers(board, keepers) | kept_swords(board, keepers, all_fodder)
     cand = [i for i in fodder if i not in skip
             and board[i][0] not in ("empty", "blocked", "joker")]  # 小丑不當魔劍主人
     pri = [i for i in cand if i in PRIORITY_CELLS and board[i][1] >= 2]
     if pri:
         return pri[0]          # 優先格放錯、2 點以上：先砍
-    if len(split_board(board)[0]) < SWORD_MID_AT:
+    if len(keepers) < SWORD_MID_AT:
         # 前期：只打 2 點以上的錯位骰（點數高的先），1 點的留著合成
         cand = [i for i in cand if board[i][1] >= 2]
         return max(cand, key=lambda i: board[i][1], default=None)
@@ -986,10 +1024,10 @@ def pick_sword_victim(board, fodder):
     return min(cand, key=lambda i: board[i][1], default=None)
 
 
-def plan_transfer_layout(board, fodder):
+def plan_transfer_layout(board, fodder, keepers=None):
     """轉換 T 在格 q；把 T 拖到「q 格要的種類、但放錯位置、點數比 T 低」的骰子 X 上，
     交換後 X 就到了 q 格。"""
-    for t in sorted(kept_transfers(board), key=lambda i: -board[i][1]):
+    for t in sorted(kept_transfers(board, keepers), key=lambda i: -board[i][1]):
         tp = board[t][1]
         cand = [x for x in fodder if x != t and board[x][0] not in ("transfer", "joker")
                 and board[x][1] < tp and fits(t, board[x])]
@@ -999,14 +1037,18 @@ def plan_transfer_layout(board, fodder):
     return None
 
 
-def pick_decompose(board, fodder):
+def pick_decompose(board, fodder, keepers=None, all_fodder=None):
     """分解目標：轉換優先（會自己亂換位），其次放錯位置的骰子裡點數最高的。"""
-    keep_t = kept_transfers(board) | kept_swords(board)
+    if keepers is None or all_fodder is None:
+        k2, f2, _ = split_board(board)
+        keepers = k2 if keepers is None else keepers
+        all_fodder = f2 if all_fodder is None else all_fodder
+    keep_t = kept_transfers(board, keepers) | kept_swords(board, keepers, all_fodder)
     cand = [i for i in fodder if board[i][0] not in ("empty", "blocked") and i not in keep_t]
     pri = [i for i in cand if i in PRIORITY_CELLS]
     if pri:
         return pri[0]          # 優先格放錯：先分解它（不管前期規則）
-    if SWORD_CLEAR and "sword" in DICE and len(split_board(board)[0]) < SWORD_MID_AT:
+    if SWORD_CLEAR and "sword" in DICE and len(keepers) < SWORD_MID_AT:
         # 前期（有魔劍的牌組）：2 點以上交給魔劍砍成 1 點，分解只拿轉換（會亂換位）
         cand = [i for i in cand if board[i][0] == "transfer"]
     elif any(d[0] == "empty" for d in board.values()):
@@ -1068,7 +1110,6 @@ def main():
     seen = {}              # 格 → (最後一次認得出來的骰子, 時間)
     stable = {}            # 格 → (骰子, 連續幾張都讀到它)
     idle = 0               # 連續沒事做的輪數（拿來拉長截圖間隔）
-    dash = None if args.dry else Dash(WANT, ZH, COLOR_ZH)
     paused = False
     done_since = None      # 版面全對從什麼時候開始（STOP_WHEN_DONE 用）
     ticks, health_at = 0, time.time()
@@ -1165,12 +1206,6 @@ def main():
             done_since = (done_since or now) if full else None
             if done_since and now - done_since >= STOP_CONFIRM:
                 print(time.strftime("%H:%M:%S"), f"版面排完（15/15 連續 {STOP_CONFIRM:.0f} 秒），自動停止", flush=True)
-                if dash:
-                    try:
-                        dash.update(img, board, keepers, ["版面排完，自動停止"], {
-                            "分解冷卻": 0.0, "魔劍冷卻": 0.0, "封鎖格": [], "可召喚": False})
-                    except OSError:
-                        pass
                 break
         move = None
         if args.basic:
@@ -1195,10 +1230,10 @@ def main():
             early = len(keepers) < SWORD_MID_AT
             decomp_ready = DECOMPOSE and now >= decomp_wait and not decomp
             # 這輪剛拖過巨石就不用魔劍：拖曳後馬上按魔劍鈕，選主人的點擊常被吃掉（選單卡住）
-            if (sword_phase(board) and (early or not decomp_ready) and not fired and not critical
+            if (sword_phase(board, keepers) and (early or not decomp_ready) and not fired and not critical
                     and now - last_sword > SWORD_EVERY
                     and any(d[0] == "sword" for d in board.values())):
-                v = pick_sword_victim(board, fodder - fired)
+                v = pick_sword_victim(board, fodder - fired, keepers, fodder)
                 if v is not None and has_empty and board[v][1] < 2:
                     v = None      # 盤沒滿：1 點的砍了會消失、要花 SP 補位 → 留給合成
                 if v is not None:
@@ -1223,8 +1258,8 @@ def main():
                 del banned[i]
             ban = set(banned) | fired
             usable = fodder - ban
-            move = (move or plan_transfer_layout(board, usable) or plan_joker(board, usable, need, ban)
-                    or (plan_merge(board, usable - kept_transfers(board) - kept_swords(board))
+            move = (move or plan_transfer_layout(board, usable, keepers) or plan_joker(board, usable, need, ban)
+                    or (plan_merge(board, usable - kept_transfers(board, keepers) - kept_swords(board, keepers, fodder))
                         if (not has_empty or can_summon) else None))
             # ↑ 有空格又叫不起骰子時不合成：合了只會少一顆骰子、DPS 掉、SP 更少
             if (not move or move[2].startswith("巨石觸發")) and not has_empty:
@@ -1256,7 +1291,7 @@ def main():
                 # 避免一張誤讀（例如雪球 1 被看成月 7）就把排好的骰子分解掉（使用者 2026-12-16 回報）
                 sure = {i for i in fodder - fired
                         if i in stable and stable[i][0] == board[i] and stable[i][1] >= DECOMPOSE_CONFIRM}
-                i = pick_decompose(board, sure)
+                i = pick_decompose(board, sure, keepers, fodder)
                 if i is not None and not (move and i in move[:2]):
                     try:      # 除錯：存下分解那格的畫面（logs/decomp_時間_格.png）
                         from PIL import Image
@@ -1292,14 +1327,6 @@ def main():
             stable.pop(i, None)
         if acts:
             print(time.strftime("%H:%M:%S"), "；".join(acts), flush=True)
-        if dash:
-            try:
-                dash.update(img, board, split_board(board)[0], acts, {
-                    "分解冷卻": round(max(0.0, decomp_wait - now), 1),
-                    "魔劍冷卻": round(max(0.0, SWORD_EVERY - (now - last_sword)), 1),
-                    "封鎖格": sorted(banned), "可召喚": bool(can_summon)})
-            except OSError:
-                pass   # 面板讀檔時剛好撞到，下一輪再寫
         if args.seconds and time.time() - start > args.seconds:
             break
         # 有實際動作（不只升級）就回到最快；閒著就每輪多睡 0.25 秒，上限 IDLE_MAX

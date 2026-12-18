@@ -104,8 +104,13 @@ class Backend:
         """雷電模擬器主機程序（Ld9BoxHeadless.exe）的私有記憶體（MB）；量不到回 None。"""
         try:
             import psutil
-            n = sum(p.memory_info().private for p in psutil.process_iter(["name"])
-                    if p.info["name"] == "Ld9BoxHeadless.exe")
+            n = 0
+            for p in psutil.process_iter(["name"]):
+                if p.info["name"] == "Ld9BoxHeadless.exe":
+                    try:
+                        n += p.memory_info().private
+                    except (psutil.Error, OSError):
+                        pass
             return n / 2**20 if n else None
         except Exception:
             return None

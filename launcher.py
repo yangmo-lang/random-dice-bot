@@ -13,19 +13,16 @@ import json
 import os
 import queue
 import re
-import socket
 import subprocess
 import sys
 import threading
 import tkinter as tk
 import tkinter.font as tkfont
-import webbrowser
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 DECK_DIR = os.path.join(HERE, "decks")
 ADB = r"C:\LDPlayer\LDPlayer9\adb.exe"
 DEVICE = "127.0.0.1:5555"
-DASH_PORT = 8765
 NOWIN = subprocess.CREATE_NO_WINDOW if hasattr(subprocess, "CREATE_NO_WINDOW") else 0
 
 # 模式：(標題, 說明, 指令參數產生函式, 要不要秒數, 分組)
@@ -40,7 +37,7 @@ MODES = [
     ("進空盤練習", "大廳或對局中都可，自動判斷", lambda s: ["restart_practice.py", "--fresh"], False, "練習模式"),
 ]
 
-# 配色（跟監控面板一致）
+# 深色配色
 BG = "#12141a"
 CARD = "#1b1e27"
 CARD2 = "#232733"
@@ -51,8 +48,15 @@ ACCENT = "#7aa2ff"
 OK = "#3ccf8e"
 BAD = "#f0566a"
 WARN = "#f2b84b"
-CELL_COLOR = {"warp": "#b8bcc8", "boulder_red": "#ff5fa2", "boulder_blue": "#39c6e0"}
-DICE_ZH = {"boulder": "巨石", "warp": "扭曲", "transfer": "轉換", "joker": "小丑", "sword": "魔劍"}
+CELL_COLOR = {
+    "warp": "#b8bcc8", "boulder_red": "#ff5fa2", "boulder_blue": "#39c6e0",
+    "holysword": "#f2c94c", "moon": "#7aa2ff", "soul": "#56d6b0",
+    "snowball": "#9be2f7", "scope": "#f08c55",
+}
+DICE_ZH = {
+    "boulder": "巨石", "warp": "扭曲", "transfer": "轉換", "joker": "小丑", "sword": "魔劍",
+    "holysword": "聖劍", "moon": "月", "soul": "搜魂", "snowball": "雪球", "scope": "狙擊",
+}
 
 
 def list_decks():
@@ -65,12 +69,6 @@ def list_decks():
         except (OSError, ValueError) as e:
             decks.append((os.path.basename(p) + "（讀不到）", p, {"說明": str(e)}))
     return decks
-
-
-def port_open(port):
-    with socket.socket() as s:
-        s.settimeout(0.3)
-        return s.connect_ex(("127.0.0.1", port)) == 0
 
 
 class FlatButton(tk.Label):
@@ -120,8 +118,6 @@ class App:
     def __init__(self, root):
         self.root = root
         self.proc = None
-        self.dash_proc = None
-        self.dash_opened = False
         self.q = queue.Queue()
         self.mode_i = 1
         self.deck_i = 0
@@ -203,12 +199,6 @@ class App:
                        font=self.f["s"], padx=7, pady=4).pack(side="left")
         tk.Frame(self.secs_box, bg=CARD, width=6).pack(side="left")
 
-        self.dash_var = tk.BooleanVar(value=True)
-        tk.Checkbutton(ctl, text="自動開監控面板", variable=self.dash_var, bg=BG, fg=TEXT, selectcolor=CARD2,
-                       activebackground=BG, activeforeground=TEXT, font=self.f["s"], bd=0,
-                       highlightthickness=0).pack(side="left", padx=(14, 4))
-        FlatButton(ctl, "打開面板", self.open_dash, bg=BG, fg=ACCENT, hover=CARD, font=self.f["s"],
-                   padx=8).pack(side="left")
         self.stop_btn = FlatButton(ctl, "■ 停止", self.stop, bg="#3a1f27", fg=BAD, hover="#4a2530",
                                    font=self.f["big"], padx=18, pady=8)
         self.stop_btn.pack(side="right")
@@ -277,7 +267,8 @@ class App:
         d = self.decks[i][2]
         self.deck_desc.config(text=d.get("說明", ""))
         dice = d.get("dice", [])
-        self.deck_dice.config(text="骰子：" + "　".join(DICE_ZH.get(x, x) for x in dice) if dice else "")
+        zh = {**DICE_ZH, **d.get("zh", {})}
+        self.deck_dice.config(text="骰子：" + "　".join(zh.get(x, x) for x in dice) if dice else "")
         cv = self.grid_canvas
         cv.delete("all")
         codes = d.get("codes", {})
@@ -302,7 +293,7 @@ class App:
         need = MODES[i][3]
         self.secs_entry.config(state="normal" if need else "disabled")
 
-    # ---- ADB / 面板 ----
+    # ---- ADB ----
     def check_adb(self):
         self.adb_dot.config(fg=DIM)
         self.adb_text.config(text="ADB 檢查中…", fg=DIM)
@@ -318,23 +309,6 @@ class App:
             self.q.put(("adb", ok))
         threading.Thread(target=work, daemon=True).start()
 
-    def open_dash(self, auto=False):
-        """auto=True（按開始時）：面板已經開過就不再跳新分頁，原分頁會自己更新。"""
-        if auto and self.dash_opened:
-            if not port_open(DASH_PORT):
-                self.start_dash_server()
-            return
-        self.start_dash_server()
-        self.dash_opened = True
-        webbrowser.open(f"http://localhost:{DASH_PORT}/")
-
-    def start_dash_server(self):
-        if not port_open(DASH_PORT):
-            flags = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
-            self.dash_proc = subprocess.Popen(
-                [sys.executable, "-m", "http.server", str(DASH_PORT), "-d", os.path.join(HERE, "dash")],
-                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, creationflags=flags)
-
     # ---- 執行 ----
     def start(self):
         if self.proc:
@@ -349,13 +323,14 @@ class App:
         except ValueError:
             self.write("秒數要是數字\n", "bad")
             return
+        if need and secs <= 0:
+            self.write("秒數要大於 0\n", "bad")
+            return
         script = make(int(secs) if secs.is_integer() else secs)
         if script[0] == "bot.py" and d[0] == "巨扭":
             script[0] = "juniu.py"      # 巨扭用專用主程式（維持期、斷線恢復），參數照傳
         args = [sys.executable, "-X", "utf8", "-u"] + script
         env = dict(os.environ, RDBOT_DECK=d[1], PYTHONIOENCODING="utf-8")
-        if self.dash_var.get() and script[0] in ("bot.py", "juniu.py", "trial.py") and "--dry" not in script:
-            self.open_dash(auto=True)
         self.write(f"\n━━ {title}｜牌組 {d[0]} ━━\n", "head")
         flags = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
         self.proc = subprocess.Popen(args, cwd=HERE, env=env, stdout=subprocess.PIPE,
@@ -371,19 +346,27 @@ class App:
         p.wait()
         self.q.put(("done", p.returncode))
 
-    def stop(self):
-        if self.proc and self.proc.poll() is None:
-            # trial.py 會再開 bot.py，要連子程序一起停
-            subprocess.run(["taskkill", "/T", "/F", "/PID", str(self.proc.pid)], capture_output=True,
-                           creationflags=NOWIN)
-            self.write("已停止\n", "warn")
+    def stop(self, sync=False):
+        p = self.proc
+        if p and p.poll() is None:
+            # trial.py 會再開子程式，要連子程序一起停；平常放背景避免卡住視窗
+            def kill():
+                subprocess.run(["taskkill", "/T", "/F", "/PID", str(p.pid)], capture_output=True,
+                               timeout=5, creationflags=NOWIN)
+            if sync:
+                kill()
+            else:
+                threading.Thread(target=kill, daemon=True).start()
+                self.write("已停止\n", "warn")
 
     def pump(self):
+        wrote = False
         try:
             while True:
                 kind, val = self.q.get_nowait()
                 if kind == "log":
-                    self.write_line(val)
+                    self.write_line(val, flush=False)
+                    wrote = True
                 elif kind == "done":
                     self.proc = None
                     ok = val == 0
@@ -396,13 +379,15 @@ class App:
                                          fg=TEXT if val else BAD)
         except queue.Empty:
             pass
+        if wrote:
+            self._flush_log()
         self.root.after(100, self.pump)
 
-    def write_line(self, s):
+    def write_line(self, s, flush=True):
         """bot 輸出上色：時間灰、巨石觸發藍、錯誤紅、正確格數綠。"""
         m = re.match(r"^(\d\d:\d\d:\d\d )(.*)$", s, re.S)
         if m:
-            self.write(m.group(1), "time")
+            self.write(m.group(1), "time", flush=False)
             s = m.group(2)
         if "Error" in s or "Traceback" in s or "沒反應" in s:
             tag = "bad"
@@ -412,18 +397,20 @@ class App:
             tag = "boulder"
         else:
             tag = None
-        self.write(s, tag)
+        self.write(s, tag, flush=flush)
 
-    def write(self, s, tag=None):
-        self.log.insert("end", s, tag)
+    def _flush_log(self):
         if int(self.log.index("end-1c").split(".")[0]) > 2000:
             self.log.delete("1.0", "500.0")
         self.log.see("end")
 
+    def write(self, s, tag=None, flush=True):
+        self.log.insert("end", s, tag)
+        if flush:
+            self._flush_log()
+
     def on_close(self):
-        self.stop()
-        if self.dash_proc and self.dash_proc.poll() is None:
-            self.dash_proc.terminate()
+        self.stop(sync=True)
         self.root.destroy()
 
 

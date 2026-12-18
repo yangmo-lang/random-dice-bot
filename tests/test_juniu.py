@@ -1,5 +1,5 @@
 """juniu.py 的離線測試：假的辨識結果（腳本盤面）＋虛擬時鐘，不碰雷電、不連 adb。
-測：維持期進出、維持期做的事（升級 10 秒／面板 2 秒／讀盤方式）、45 回合後錄影、read_cells 跟 read_board 一致。
+測：維持期進出、維持期做的事（升級 10 秒／讀盤方式）、45 回合後錄影、read_cells 跟 read_board 一致。
 執行：OPENBLAS_NUM_THREADS=1 python -X utf8 tests/test_juniu.py"""
 import glob
 import io
@@ -65,7 +65,6 @@ class Script:
         self.full = 0
         self.full_t = []
         self.partial = []
-        self.dash = []
 
     def board(self):
         b = perfect()
@@ -82,7 +81,7 @@ def run(script, seconds=40, upgrade=True):
     clock.now = BASE
     buf = io.StringIO()
     old = sys.stdout
-    old_fns = (J.Classifier, J.read_cells, J.Dash, B.upgrade_ok)
+    old_fns = (J.Classifier, J.read_cells, B.upgrade_ok)
 
     class FakeClf:
         def __init__(self, *a, **k):
@@ -98,14 +97,7 @@ def run(script, seconds=40, upgrade=True):
         script.partial.append(sorted(idxs))
         return {i: b[i] for i in idxs}
 
-    class CountDash:
-        def __init__(self, *a, **k):
-            pass
-
-        def update(self, im, board, keepers, acts, timers):
-            script.dash.append(time.time() - BASE)
-
-    J.Classifier, J.read_cells, J.Dash = FakeClf, fake_cells, CountDash
+    J.Classifier, J.read_cells = FakeClf, fake_cells
     B.upgrade_ok = (lambda im, k: True) if upgrade else (lambda im, k: False)
     J._WD = None
     sys.stdout = buf
@@ -113,7 +105,7 @@ def run(script, seconds=40, upgrade=True):
         J.main(["--seconds", str(seconds)])
     finally:
         sys.stdout = old
-        J.Classifier, J.read_cells, J.Dash, B.upgrade_ok = old_fns
+        J.Classifier, J.read_cells, B.upgrade_ok = old_fns
         sim.restore_time()
     lines = []
     for ln in buf.getvalue().splitlines():
@@ -153,12 +145,6 @@ def test_enter_maintenance():
     ups = [t - BASE for k, a, t in log if k == "tap" and a[1] == c.UPGRADE_Y and t - BASE > enter[0] + 0.5]
     assert 2 <= len(ups) <= 5, ups
     assert all(b - a >= 9.9 for a, b in zip(ups, ups[1:])), ups
-    # 面板 2 秒一次（進維持期之後）
-    d = [t for t in s.dash if t > enter[0] + 1]
-    assert all(b - a >= 1.99 for a, b in zip(d, d[1:])), d
-    assert 12 <= len(d) <= 20, len(d)
-    # 排版期面板每輪更新
-    assert len([t for t in s.dash if t <= enter[0]]) >= 4
 
 
 def test_not_enter_when_unknown_or_wrong():

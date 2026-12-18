@@ -3,6 +3,7 @@
 用法：先進練習模式，盤面清空，然後執行 python collect.py
 """
 import os
+os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")
 
 import numpy as np
 
@@ -20,6 +21,7 @@ def clear_board():
 
 
 def main():
+    c.force_layout("practice")
     os.makedirs(OUT, exist_ok=True)
     clear_board()
     for _ in range(7):

@@ -10,7 +10,7 @@
 - c.screencap 依序讀資料夾的幀：虛擬時鐘跟著幀時間走，回傳「時間 <= 現在」的最新一張。
   mon4 的檔名就是 unix 時間戳；其他資料夾（m###.png、f###.png）沒有時間，用 --spacing 秒排（預設 1 秒，mon3 預設 10 秒）。
 - time.time／time.sleep／time.strftime 用虛擬時鐘；c.tap／swipe／drag_cell／shell／_service 只記錄不送出。
-- Dash 關掉（不寫 dash/state.json）、不降低程序優先權、不寫 logs/、recover.Watchdog 換成假的。
+- 不降低程序優先權、不寫 logs/、recover.Watchdog 換成假的。
 - in_battle、boss_info、field 等辨識照真的算（模擬器只換掉輸入輸出）。
 跑完會刪掉 logs/ 裡的 bot_1970*.log、juniu_1970*.log。
 """
@@ -86,14 +86,6 @@ class Frames:
         return self._img
 
 
-class FakeDash:
-    def __init__(self, *a, **k):
-        pass
-
-    def update(self, *a, **k):
-        pass
-
-
 class FakeWatchdog:
     """假的 recover.Watchdog：不碰 adb／雷電。"""
     ticks = 0
@@ -151,9 +143,6 @@ def install(frames, cost, record_dir, mods):
     c.reconnect = lambda: None
     c._MONKEY.run = lambda lines, gaps=None: False
     for m in mods:
-        for name in ("Dash",):
-            if hasattr(m, name):
-                setattr(m, name, FakeDash)
         for name in ("_tee_log", "_prune_files", "_prune_logs"):
             if hasattr(m, name):
                 setattr(m, name, lambda: None)

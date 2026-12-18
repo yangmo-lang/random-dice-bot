@@ -10,8 +10,8 @@ import core as c
 
 def invincible_on(img):
     """「ON」是綠字；OFF 時這區沒有綠色。"""
-    px = img[40:68, 178:222].reshape(-1, 3).astype(int)
-    return ((px[:, 1] > 180) & (px[:, 0] < 120)).sum() > 10
+    px = img[40:68, 178:222, :3]
+    return int(((px[:, :, 1] > 180) & (px[:, :, 0] < 120)).sum()) > 10
 
 
 def leave():
@@ -23,8 +23,8 @@ def leave():
 def rdtv_open(img):
     """大廳的「RD TV」公告（YouTube 影片連結）開著：右上白色 X 鈕亮、下方對戰／合作鈕被蓋暗。
     2026-12-18：雷電重開後會跳出來，盲點會點到影片連結開瀏覽器。"""
-    x = img[55:85, 467:497].reshape(-1, 3).astype(int).mean(0)
-    coop = img[740:790, 300:500].reshape(-1, 3).astype(int).mean(0)
+    x = img[55:85, 467:497, :3].mean(axis=(0, 1))
+    coop = img[740:790, 300:500, :3].mean(axis=(0, 1))
     return x.min() > 180 and coop.max() < 70
 
 
@@ -59,13 +59,13 @@ def enter():
 
 def screen_state(img):
     """practice = 練習模式畫面（上半部藍綠色），lobby = 大廳（深紫），其他 = 載入／結算中。"""
-    r, g, b = img[100:250, 300:500].reshape(-1, 3).astype(int).mean(0)
+    r, g, b = img[100:250:2, 300:500:2, :3].mean(axis=(0, 1))
     if g > 55 and b > 80 and g > r + 30:
         return "practice"
     # 大廳：下方橘色「對戰模式」＋藍色「合作模式」按鈕（2026-12-18 實測 (235,145,51)／(91,147,198)）。
     # 舊判斷（上方深紫）會把「正在載入」的紫色畫面也當成大廳 → 盲點到公告的影片連結開了瀏覽器
-    pvp = img[740:790, 40:250].reshape(-1, 3).astype(int).mean(0)
-    coop = img[740:790, 300:500].reshape(-1, 3).astype(int).mean(0)
+    pvp = img[740:790:2, 40:250:2, :3].mean(axis=(0, 1))
+    coop = img[740:790:2, 300:500:2, :3].mean(axis=(0, 1))
     if pvp[0] > 200 and pvp[2] < 100 and coop[2] > coop[0] + 60 and coop[2] > 150:
         return "lobby"
     return "other"
@@ -85,9 +85,15 @@ def wait_state(want, timeout=60):
     return False
 
 
+_CLF = None
+
+
 def empty_count():
-    from vision import Classifier
-    return sum(d[0] == "empty" for d in Classifier().read_board(c.screencap()).values())
+    global _CLF
+    if _CLF is None:
+        from vision import Classifier
+        _CLF = Classifier()
+    return sum(d[0] == "empty" for d in _CLF.read_board(c.screencap()).values())
 
 
 def fresh(tries=3):

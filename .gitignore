@@ -9,8 +9,6 @@ trial/
 logs/
 soul_digits/
 soul_test/
-dash/state.json
-dash/screen.png
 *.log
 now*.png
 __pycache__/

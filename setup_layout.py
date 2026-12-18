@@ -1,6 +1,9 @@
 """練習模式：照 bot.LAYOUT_GRID 把整盤擺成 7 點，用來測試腳本。
 巨石擺下去紅藍是隨機的，擺了就不動（不丟掉重擺）。
 """
+import os as _os
+_os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")
+
 import core as c
 from bot import WANT, DICE
 from vision import Classifier
@@ -10,6 +13,7 @@ PALETTE = {w: DICE.index(n) for w, n in WANT_NAME.items()}   # 調色盤順序 =
 
 
 def main(pip=7):
+    c.force_layout("practice")
     clf = Classifier()
     for _ in range(7):
         c.tap(*c.PIP_MINUS)

@@ -58,7 +58,7 @@ def is_charged(crop):
     return float(((r < 60) & (b > 60) & (b < 170)).mean()) >= 0.22
 
 
-def boulder_color(crop):
+def boulder_color(crop, charged=None):
     """巨石外觀：'red'（攻擊）或 'blue'（充電）。"""
     x = crop[8:-8, 8:-8].astype(np.int16)
     r, g, b = x[:, :, 0], x[:, :, 1], x[:, :, 2]
@@ -68,7 +68,9 @@ def boulder_color(crop):
     cool = int((b > r + 25).sum())
     if warm > cool and warm > 100:
         return "red"
-    return "charged" if is_charged(crop) else "blue"
+    if charged is None:
+        charged = is_charged(crop)
+    return "charged" if charged else "blue"
 
 
 def degrade(crop):
@@ -198,13 +200,18 @@ class Classifier:
             if want is not None and i not in want:
                 continue
             crop = c.crop_cell(img, x, y)
-            sig = crop[::2, ::2, :3].astype(np.int16)
+            sub = crop[::2, ::2, :3]
             hit = cache.get((i, y))
-            if hit is not None and np.abs(sig - hit[0]).max() <= CACHE_TOL:
-                board[i] = hit[1]
-                continue
+            if hit is not None and hit[2] == CACHE_TOL:
+                lo, hi = hit[0], hit[1]
+                if not (sub > hi).any() and not (sub < lo).any():
+                    board[i] = hit[3]
+                    continue
             name, pip = self.predict(crop)
             color = boulder_color(crop) if name == "boulder" else None
             board[i] = (name, pip, color)
-            cache[(i, y)] = (sig, board[i])
+            s16 = sub.astype(np.int16)
+            cache[(i, y)] = (np.maximum(s16 - CACHE_TOL, 0).astype(np.uint8),
+                             np.minimum(s16 + CACHE_TOL, 255).astype(np.uint8),
+                             CACHE_TOL, board[i])
         return board

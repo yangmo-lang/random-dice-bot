@@ -10,12 +10,20 @@ import time
 from PIL import Image
 
 import core as c
-from bot import show, split_board
+import bot as B
 from vision import Classifier
 
+
+def _spawn(script, secs, extra, log_path, mode):
+    with open(log_path, mode, encoding="utf-8") as log_f:
+        return subprocess.Popen([sys.executable, "-X", "utf8", script, "--seconds", str(secs)] + extra,
+                                stdout=log_f, stderr=subprocess.STDOUT,
+                                cwd=os.path.dirname(__file__) or ".", creationflags=c.NOWIN)
+
+
 def main():
+    import restart_practice
     if "--fresh" in sys.argv:          # 先重開成空盤練習（啟動器「練習測試」用）
-        import restart_practice
         if not restart_practice.fresh():
             sys.exit(1)
         # fresh() 的點擊在這支程式開了 monkey 連線；不關掉的話，下面開的 bot 連到的會是這條佔著的，
@@ -27,34 +35,36 @@ def main():
     nums = [a for a in sys.argv[1:] if not a.startswith("--")]
     secs = float(nums[0]) if nums else 300
     extra = ["--practice-sp"] if ("--fresh" in sys.argv or "--practice-sp" in sys.argv) else []
-    p = subprocess.Popen([sys.executable, "-X", "utf8", "bot.py", "--seconds", str(secs)] + extra,
-                         stdout=open(os.path.join(OUT, "bot.log"), "w", encoding="utf-8"),
-                         stderr=subprocess.STDOUT, cwd=os.path.dirname(__file__) or ".",
-                         creationflags=c.NOWIN)
+    script = "juniu.py" if B.DECK_NAME == "巨扭" else "bot.py"
+    log_path = os.path.join(OUT, "bot.log")
+    p = _spawn(script, secs, extra, log_path, "w")
     clf = Classifier()
+    c.force_layout("practice" if restart_practice.screen_state(c.screencap()) == "practice" else "coop")
     t0 = time.time()
     k = 0
     restarts = 0
-    while True:
-        if p.poll() is not None:
-            left = secs - (time.time() - t0)
-            if p.returncode != 0 and left > 30 and restarts < 5:
-                restarts += 1
-                print(f"[{int(time.time() - t0)}s] bot 意外結束（代碼 {p.returncode}），重開第 {restarts} 次", flush=True)
-                p = subprocess.Popen([sys.executable, "-X", "utf8", "bot.py", "--seconds", str(int(left))] + extra,
-                                     stdout=open(os.path.join(OUT, "bot.log"), "a", encoding="utf-8"),
-                                     stderr=subprocess.STDOUT, cwd=os.path.dirname(__file__) or ".",
-                                     creationflags=c.NOWIN)
-            else:
-                break
-        time.sleep(30)
-        img = c.screencap()
-        b = clf.read_board(img)
-        keep, _, _ = split_board(b)
-        Image.fromarray(img).save(os.path.join(OUT, f"snap{k:02d}.png"))
-        print(f"[{int(time.time() - t0)}s] 位置正確 {len(keep)}/15", flush=True)
-        print(show(b), flush=True)
-        k += 1
+    try:
+        while True:
+            if p.poll() is not None:
+                left = secs - (time.time() - t0)
+                if p.returncode != 0 and left > 30 and restarts < 5:
+                    restarts += 1
+                    print(f"[{int(time.time() - t0)}s] {script} 意外結束（代碼 {p.returncode}），重開第 {restarts} 次", flush=True)
+                    p = _spawn(script, int(left), extra, log_path, "a")
+                else:
+                    break
+            time.sleep(30)
+            img = c.screencap()
+            c.set_layout(img)
+            b = clf.read_board(img)
+            keep, _, _ = B.split_board(b)
+            Image.fromarray(img).save(os.path.join(OUT, f"snap{k:02d}.png"))
+            print(f"[{int(time.time() - t0)}s] 位置正確 {len(keep)}/15", flush=True)
+            print(B.show(b), flush=True)
+            k += 1
+    finally:
+        if p.poll() is None:
+            p.terminate()
 
 
 if __name__ == "__main__":

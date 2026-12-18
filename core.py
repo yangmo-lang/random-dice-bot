@@ -247,9 +247,17 @@ class _WinCap:
         if self._gdi is None or self._gdi[:3] != (self.hwnd, w, h):
             self.close()
             hdc = u.GetDC(self.hwnd)
+            if not hdc:
+                raise OSError("無法取得雷電視窗 DC")
             try:
                 mdc = g.CreateCompatibleDC(hdc)
-                bmp = g.CreateCompatibleBitmap(hdc, w, h)
+                bmp = g.CreateCompatibleBitmap(hdc, w, h) if mdc else 0
+                if not mdc or not bmp:
+                    if bmp:
+                        g.DeleteObject(bmp)
+                    if mdc:
+                        g.DeleteDC(mdc)
+                    raise OSError("建立視窗擷取點陣圖失敗")
                 old = g.SelectObject(mdc, bmp)
             finally:
                 u.ReleaseDC(self.hwnd, hdc)
@@ -259,13 +267,15 @@ class _WinCap:
         _, _, _, mdc, bmp, _, bi = self._gdi
         u.PrintWindow(self.hwnd, mdc, 2)          # PW_RENDERFULLCONTENT：被別的視窗蓋住也抓得到
         g.GetDIBits(mdc, bmp, 0, h, self.buf, ct.byref(bi), 0)
-        img = np.frombuffer(self.buf, np.uint8).reshape(h, w, 4)[:, :, 2::-1].copy()   # BGRA → RGB
-        if img[::16, ::16].max() < 8:
+        raw = np.frombuffer(self.buf, np.uint8).reshape(h, w, 4)
+        if raw[::16, ::16, :3].max() < 8:
             raise OSError("雷電視窗擷取到全黑（最小化？）")
         if scaled:
-            img = np.asarray(Image.fromarray(img).resize((540, 960), SCALE_METHOD))
+            im = Image.frombuffer("RGB", (w, h), self.buf, "raw", "BGRX", 0, 1)
+            img = np.asarray(im.resize((540, 960), SCALE_METHOD))
             STATS["scaled"] += 1
-        return img
+            return img
+        return raw[:, :, 2::-1].copy()   # BGRA → RGB
 
 
 _WIN = None
@@ -356,13 +366,21 @@ class _Monkey:
         adb("forward", f"tcp:{self.PORT_PC}", f"tcp:{self.PORT_DEV}")
         for _ in range(20):                    # 等 monkey 開好 port
             time.sleep(0.15)
+            sock = f = None
             try:
-                self.sock = socket.create_connection(("127.0.0.1", self.PORT_PC), timeout=3)
-                self.f = self.sock.makefile("rw")
+                sock = socket.create_connection(("127.0.0.1", self.PORT_PC), timeout=3)
+                f = sock.makefile("rw")
+                self.sock, self.f = sock, f
                 if self._send("wake"):
                     return
             except OSError:
                 pass
+            self.sock = self.f = None
+            for x in (f, sock):
+                try:
+                    x and x.close()
+                except OSError:
+                    pass
         raise OSError("monkey 連不上")
 
     def _send(self, line):
