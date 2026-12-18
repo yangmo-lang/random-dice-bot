@@ -357,9 +357,12 @@ def main(argv=None):
             wave_n = wave_n + 1 if wr == wave_raw else 1
             wave_raw = wr
             keep = B.BOSS_KEEP_LATE if B.late_mode(img) else B.BOSS_KEEP_CHARGED
-            if wave_n >= 2 and wr != wave_state:
+            # 連 2 張才換狀態；但「boss 前一回合 → boss 回合」看的是右上卡牌（每張都一樣、很穩），1 張就換：
+            # 騎士在回合一開始就出生、約 1 秒轉盤面，多等一張（0.5–0.8 秒）就來不及（2026-12-18 mon4 第 15 回合）
+            if (wave_n >= 2 or (wr == "boss" and wave_state == "pre")) and wr != wave_state:
                 if wr == "pre":
-                    knight_next = bool(k_gray)
+                    # 下一隻是騎士：圖示認得出來，或這場已經數到第 2 隻（下一隻是第 3 隻＝第 15 回合騎士）
+                    knight_next = bool(k_gray) or (boss_count + 1 in B.KNIGHT_BOSS_NO and not B.late_mode(img))
                     acts.append(f"boss 快到了：留 {keep} 顆充滿的藍巨石")
                 elif wr == "minion":
                     knight_next = False        # boss 回合結束：騎士標記別帶到下一隻
@@ -579,8 +582,8 @@ def main(argv=None):
         busy = any(not a.startswith("升級") for a in acts)
         idle = 0 if busy else idle + 1
         cap = B.IDLE_MAX_BOULDER if B.BOULDER_TRIGGER else B.IDLE_MAX
-        if boss_wave and not boss_out:
-            time.sleep(0.15)       # 等 boss 出生：騎士 1 秒就轉盤面，要看得很勤
+        if (boss_wave and not boss_out) or (hold and knight_next):
+            time.sleep(0.15)       # 等 boss 出生／下一隻是騎士的前一回合：騎士 1 秒就轉盤面，要看得很勤
         elif not any(a.startswith("巨石觸發") for a in acts):   # 剛觸發過就馬上再看一次
             time.sleep(min(cap, B.TICK + 0.25 * idle))
 

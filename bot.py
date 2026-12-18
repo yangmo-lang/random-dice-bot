@@ -337,7 +337,8 @@ def boss_info(img):
                 _BOSS[k] = _icon_feat(np.load(p))
     p1 = img[29:34, 266:271, :3].reshape(-1, 3).astype(int).mean(0)
     p2 = img[29:34, 280:285, :3].reshape(-1, 3).astype(int).mean(0)
-    if p1[2] - p1[0] > 40 and abs(p2[2] - p2[0]) < 12:
+    late = p1[2] - p1[0] > 40 and abs(p2[2] - p2[0]) < 12
+    if late:
         # 45 回合後：每 2 回合一次雙 boss（47、49、51…），上方只剩 1 顆圓點（x 282）＋「+?」。
         # 雙 boss 回合圓點純白（75 百分位實測都是 255）；小怪回合圓點灰、慢慢填（實測最亮 230）。
         # 換算成前期的說法：boss 回合 = 4 顆白，小怪回合 = boss 前一回合（3 顆白）
@@ -347,11 +348,25 @@ def boss_info(img):
         dots = [img[28:35, x - 3:x + 4, :3].mean() for x in (268, 289, 310, 331)]
         top = max(dots)
         white = sum(d >= top - 10 for d in dots) if top > 180 else 0   # 填色中的那顆是灰白（快滿時差 12 左右），不算
-    g = img[8:58, 345:395, :3].astype(np.float32).mean(2)
-    f = _icon_feat(g)
-    gray = "knight_gray" in _BOSS and float(f @ _BOSS["knight_gray"]) > 0.9
-    lit = ("knight_lit" in _BOSS and float(f @ _BOSS["knight_lit"]) > 0.85
-           and g.mean() > 140)      # 換回合時整個畫面變暗，暗的圖示會誤配到亮騎士
+    if "knight_gray" not in _BOSS:
+        return white, False, False
+    if late:
+        # 45 回合後 boss 隨機（騎士也可能出現），圖示移到 x≈290–340（只顯示第一隻，第二隻是「+?」看不到）。
+        # 位置沒精確量過 → ±6 px 找最像的。2026-12-18 mon3 24 張後期畫面（都不是騎士）最高 0.52
+        cands = [(dy, dx) for dy in range(-6, 7, 2) for dx in range(-6, 7, 2)]
+        x0 = 290
+    else:
+        cands, x0 = [(0, 0)], 345
+    gray = lit = False
+    for dy, dx in cands:
+        y, x = 8 + dy, x0 + dx
+        g = img[max(0, y):y + 50, x:x + 50, :3].astype(np.float32).mean(2)
+        if g.shape != (50, 50):
+            continue
+        f = _icon_feat(g)
+        gray = gray or float(f @ _BOSS["knight_gray"]) > 0.9
+        lit = lit or ("knight_lit" in _BOSS and float(f @ _BOSS["knight_lit"]) > 0.85
+                      and g.mean() > 140)      # 換回合時整個畫面變暗，暗的圖示會誤配到亮騎士
     return white, gray, lit
 
 
@@ -884,9 +899,12 @@ def main():
             wave_n = wave_n + 1 if raw == wave_raw else 1
             wave_raw = raw
             keep = BOSS_KEEP_LATE if late_mode(img) else BOSS_KEEP_CHARGED
-            if wave_n >= 2 and raw != wave_state:
+            # 連 2 張才換狀態；但「boss 前一回合 → boss 回合」看的是右上卡牌（每張都一樣、很穩），1 張就換：
+            # 騎士在回合一開始就出生、約 1 秒轉盤面，多等一張（0.5–0.8 秒）就來不及（2026-12-18 mon4 第 15 回合）
+            if (wave_n >= 2 or (raw == "boss" and wave_state == "pre")) and raw != wave_state:
                 if raw == "pre":
-                    knight_next = bool(k_gray)
+                    # 下一隻是騎士：圖示認得出來，或這場已經數到第 2 隻（下一隻是第 3 隻＝第 15 回合騎士）
+                    knight_next = bool(k_gray) or (boss_count + 1 in KNIGHT_BOSS_NO and not late_mode(img))
                     acts.append(f"boss 快到了：留 {keep} 顆充滿的藍巨石")
                     pre_icon = None
                 elif raw == "minion":
@@ -1128,8 +1146,8 @@ def main():
         busy = any(not a.startswith("升級") for a in acts)
         idle = 0 if busy else idle + 1
         cap = IDLE_MAX_BOULDER if BOULDER_TRIGGER else IDLE_MAX
-        if boss_wave and not boss_out:
-            time.sleep(0.15)       # 等 boss 出生：騎士 1 秒就轉盤面，要看得很勤
+        if (boss_wave and not boss_out) or (hold and knight_next):
+            time.sleep(0.15)       # 等 boss 出生／下一隻是騎士的前一回合：騎士 1 秒就轉盤面，要看得很勤
         elif not any(a.startswith("巨石觸發") for a in acts):   # 剛觸發過就馬上再看一次
             time.sleep(min(cap, TICK + 0.25 * idle))
 
