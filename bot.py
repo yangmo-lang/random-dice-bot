@@ -330,9 +330,9 @@ _BOSS = {}
 
 
 def _icon_feat(a):
-    a = a.astype(np.float32)
-    a -= a.mean()
-    return a.ravel() / (np.linalg.norm(a) + 1e-6)
+    v = a.astype(np.float32).ravel()
+    v -= v.sum() / v.size
+    return v / (float(v @ v) ** 0.5 + 1e-6)
 
 
 def boss_info(img, check_icon=True):

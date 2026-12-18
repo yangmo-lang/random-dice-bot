@@ -1,5 +1,6 @@
 """骰子辨識：最近鄰比對 templates/ 裡的模板。"""
 import glob
+import math
 import os
 
 import numpy as np
@@ -18,31 +19,49 @@ CENTER_DEGRADED = False   # 退化模板是否也進 center（實測會把 mon3 
 CHARGED_DEGRADED = False
 UNKNOWN_SIM = 0.7   # 最像的模板相似度低於這個就回報 unknown（實測王技能雜訊 0.47–0.66，正常 ≥0.8）
 
+# 預先計算固定尺寸（40→24 雙線性縮放、24x24 Sobel 邊緣）的線性矩陣，免每格呼叫 Pillow 與 scipy.ndimage
+_BILIN_W = np.stack([
+    np.asarray(Image.fromarray(np.eye(40, dtype=np.float32)[i:i + 1].T).resize((1, FEAT), Image.BILINEAR),
+               dtype=np.float32).ravel()
+    for i in range(40)
+], axis=1)
+_BILIN_WT = np.ascontiguousarray(_BILIN_W.T)
+_I24 = np.eye(24, dtype=np.float32)
+_SOBEL_D = np.ascontiguousarray(np.stack([ndimage.correlate1d(_I24[:, j], [-1, 0, 1], mode="reflect") for j in range(24)], axis=1))
+_SOBEL_S = np.ascontiguousarray(np.stack([ndimage.correlate1d(_I24[:, j], [1, 2, 1], mode="reflect") for j in range(24)], axis=1))
+_SOBEL_DT = np.ascontiguousarray(_SOBEL_D.T)
+_SOBEL_ST = np.ascontiguousarray(_SOBEL_S.T)
+del _I24
+
 
 def feature(crop):
     """裁掉外框，縮成 24x24，正規化亮度。"""
     inner = crop[6:-6, 6:-6]
-    im = Image.fromarray(inner).resize((FEAT, FEAT), Image.BILINEAR)
-    v = np.asarray(im, dtype=np.float32).ravel()
-    v -= v.mean()
-    n = np.linalg.norm(v)
+    if inner.shape[:2] == (40, 40) and inner.shape[2] == 3:
+        x = np.moveaxis(inner.astype(np.float32), 2, 0)         # (3, 40, 40)
+        v = (_BILIN_W @ x @ _BILIN_WT).transpose(1, 2, 0).ravel()
+    else:
+        im = Image.fromarray(inner).resize((FEAT, FEAT), Image.BILINEAR)
+        v = np.asarray(im, dtype=np.float32).ravel()
+    v -= v.sum() / v.size
+    n = math.sqrt(float(v @ v))
     return v / n if n else v
 
 
 def center_feature(crop):
     """骰面中央 24x24 的邊緣強度，用來分 1 點圓點和 7 點星星。"""
-    g = crop[14:38, 14:38].astype(np.float32).mean(2)
-    e = np.hypot(ndimage.sobel(g, 0), ndimage.sobel(g, 1)).ravel()
-    e -= e.mean()
-    return e / (np.linalg.norm(e) + 1e-6)
+    g = crop[14:38, 14:38].astype(np.float32).sum(2) * (1.0 / 3.0)
+    e = np.hypot(_SOBEL_D @ g @ _SOBEL_ST, _SOBEL_S @ g @ _SOBEL_DT).ravel()
+    e -= e.sum() / e.size
+    return e / (math.sqrt(float(e @ e)) + 1e-6)
 
 
 def edge_feature(crop):
-    g = crop[6:-6, 6:-6].astype(np.float32).mean(2)
+    g = crop[6:-6, 6:-6].astype(np.float32).sum(2) * (1.0 / 3.0)
     e = Image.fromarray(np.hypot(ndimage.sobel(g, 0), ndimage.sobel(g, 1)))
     v = np.array(e.resize((20, 20), Image.BILINEAR), dtype=np.float32).ravel()
-    v -= v.mean()
-    return v / (np.linalg.norm(v) + 1e-6)
+    v -= v.sum() / v.size
+    return v / (math.sqrt(float(v @ v)) + 1e-6)
 
 
 def is_blocked(crop):
@@ -118,10 +137,20 @@ class Classifier:
                     self.charged.append((edge_feature(cr), int(pip)))
         self.X = np.stack(feats)
         self.y = labels
-        self._center_mat = {
-            name: (np.stack([f for f, _ in items]), [p for _, p in items])
-            for name, items in self.center.items()
-        }
+        self._center_mat = {}
+        for name, items in self.center.items():
+            ordered = sorted(items, key=lambda t: t[1])
+            mat = np.stack([f for f, _ in ordered])
+            slices = []
+            a = 0
+            while a < len(ordered):
+                p = ordered[a][1]
+                b = a + 1
+                while b < len(ordered) and ordered[b][1] == p:
+                    b += 1
+                slices.append((p, a, b))
+                a = b
+            self._center_mat[name] = (mat, slices)
         self._charged_mat = (
             (np.stack([f for f, _ in self.charged]), [p for _, p in self.charged])
             if self.charged else None
@@ -131,24 +160,29 @@ class Classifier:
             for name, pip in set(labels)
         }
 
-    def predict(self, crop):
-        """種類用模板最近鄰；點數 7（星星）看模板，其餘數點位。"""
-        # 空格內部幾乎單色而且偏暗（就算被扭曲範圍染成青色也一樣）；
-        # 剛放完電的藍巨石也是一片單色，但很亮，不算空格
-        inner = crop[10:-10, 10:-10].astype(np.float32)
-        if inner.std(axis=(0, 1)).mean() < 25 and inner.mean() < 110:
-            return ("blocked", 0) if is_blocked(crop) else ("empty", 0)
-        d = self.X @ feature(crop)
+    @staticmethod
+    def _quick_empty(crop):
+        """空格內部幾乎單色而且偏暗（剛放完電的藍巨石一片單色但很亮，不算空格）。
+        先看亮度（便宜）再看標準差，亮格直接短路。"""
+        inner = crop[10:-10, 10:-10]
+        if float(inner.mean()) < 110:
+            if inner.astype(np.float32).std(axis=(0, 1)).mean() < 25:
+                return ("blocked", 0) if is_blocked(crop) else ("empty", 0)
+        return None
+
+    def _predict_from_scores(self, crop, d):
+        """由模板相似度向量 d 決定 (name, pip, charged_flag)。"""
         j0 = int(np.argmax(d))
         name = self.y[j0][0]
         if d[j0] < UNKNOWN_SIM:
             # 跟所有模板都不像：王技能的雜訊、變身中的骰子… 不猜，交給 bot 跳過
-            return ("unknown", 0)
+            return ("unknown", 0, None)
         if name == "empty":
-            return ("empty", 0)
+            return ("empty", 0, None)
         if is_blocked(crop):
-            return ("blocked", 0)
-        if name == "boulder" and is_charged(crop) and self._charged_mat is not None:
+            return ("blocked", 0, None)
+        charged = is_charged(crop) if name == "boulder" else None
+        if charged and self._charged_mat is not None:
             # 充電巨石的點排在三角形上，改用充電模板投票
             x = edge_feature(crop)
             mat, ps = self._charged_mat
@@ -160,7 +194,7 @@ class Classifier:
             for idx in top:
                 p = ps[idx]
                 votes[p] = votes.get(p, 0) + 1
-            return (name, max(votes, key=votes.get))
+            return (name, max(votes, key=votes.get), True)
         n = pips.count_pips(crop)
         # 跟某個模板幾乎一模一樣（>0.96），且明顯比別的點數像 → 信模板的點數。
         # 金色天上聖劍是橘點配黃底，數點位會錯，靠這個
@@ -174,28 +208,34 @@ class Classifier:
         cm = self._center_mat.get(name)
         if cm is not None:
             x = center_feature(crop)
-            mat, ps = cm
+            mat, slices = cm
             scores = mat @ x
-            sims = {}
-            for s_val, p in zip(scores.tolist(), ps):
-                if s_val > sims.get(p, -1.0):
-                    sims[p] = s_val
+            sims = {p: float(scores[a:b].max()) for p, a, b in slices}
             if sims:
                 top = max(sims, key=sims.get)
                 if top == 7 and sims[7] >= STAR_SIM:
                     n = 7
                 elif top == 1 and n != 1 and sims[1] - sims.get(n, -1.0) > 0.15:
                     n = 1
+        return (name, n, charged)
+
+    def predict(self, crop):
+        """種類用模板最近鄰；點數 7（星星）看模板，其餘數點位。"""
+        quick = self._quick_empty(crop)
+        if quick is not None:
+            return quick
+        name, n, _ = self._predict_from_scores(crop, self.X @ feature(crop))
         return (name, n)
 
     def read_board(self, img, idxs=None):
         """回傳盤面 dict：{index: (name, pip, color)}，空格 name='empty'。
         idxs=None 讀全部 15 格；指定 idxs 時只讀那幾格（維持期讀巨石格用），共用同一份快取。
         省 CPU：格子畫面跟上一次幾乎一樣（隔點取樣，每個像素差都 ≤ CACHE_TOL）就沿用上次的結果；
-        充電變色、點數變、被特效蓋到都會超過門檻而重新辨識。"""
+        未命中的非空格合併成一次矩陣乘法（SGEMM），只讀一次模板矩陣。"""
         board = {}
         cache = self.__dict__.setdefault("_cache", {})
         want = None if idxs is None else set(idxs)
+        pending = []
         for i, x, y in c.cells():
             if want is not None and i not in want:
                 continue
@@ -207,11 +247,25 @@ class Classifier:
                 if not (sub > hi).any() and not (sub < lo).any():
                     board[i] = hit[3]
                     continue
-            name, pip = self.predict(crop)
-            color = boulder_color(crop) if name == "boulder" else None
-            board[i] = (name, pip, color)
-            s16 = sub.astype(np.int16)
-            cache[(i, y)] = (np.maximum(s16 - CACHE_TOL, 0).astype(np.uint8),
-                             np.minimum(s16 + CACHE_TOL, 255).astype(np.uint8),
-                             CACHE_TOL, board[i])
+            quick = self._quick_empty(crop)
+            if quick is not None:
+                res = (quick[0], quick[1], None)
+                board[i] = res
+                s16 = sub.astype(np.int16)
+                cache[(i, y)] = (np.maximum(s16 - CACHE_TOL, 0).astype(np.uint8),
+                                 np.minimum(s16 + CACHE_TOL, 255).astype(np.uint8),
+                                 CACHE_TOL, res)
+                continue
+            pending.append((i, y, sub, crop, feature(crop)))
+        if pending:
+            D = self.X @ np.stack([p[4] for p in pending]).T   # (N_tpl, M) 單次 SGEMM
+            for idx, (i, y, sub, crop, _) in enumerate(pending):
+                name, pip, charged = self._predict_from_scores(crop, D[:, idx])
+                color = boulder_color(crop, charged=charged) if name == "boulder" else None
+                res = (name, pip, color)
+                board[i] = res
+                s16 = sub.astype(np.int16)
+                cache[(i, y)] = (np.maximum(s16 - CACHE_TOL, 0).astype(np.uint8),
+                                 np.minimum(s16 + CACHE_TOL, 255).astype(np.uint8),
+                                 CACHE_TOL, res)
         return board
