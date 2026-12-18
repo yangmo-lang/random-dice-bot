@@ -1064,6 +1064,8 @@ def main():
                 charged = sum(1 for i, d in board.items()
                               if i not in no_trig and d[0] == "boulder" and d[2] == "charged")
                 moves = moves[:max(0, charged - keep)]
+            if boss_wave and (not boss_out or boss_shots > 0):
+                out_since = None   # boss 處理中：小怪「等進扭曲範圍」的計時歸零，boss 放完再重新算
             if boss_wave and not boss_out:
                 moves = []         # boss 回合、boss 還沒出來：一顆都不放（使用者 2026-12-16）
             elif boss_wave and boss_shots > 0:
