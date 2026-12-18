@@ -370,9 +370,9 @@ def main(argv=None):
                     and now - last_sword > B.SWORD_EVERY
                     and any(d[0] == "sword" for d in board.values())):
                 decomp_pending = {decomp[0]} if decomp else set()
-                v = B.pick_sword_victim(board, fodder - fired - decomp_pending, keepers, fodder)
-                if v is not None and has_empty and board[v][1] < 2:
-                    v = None      # 盤沒滿：1 點的砍了會消失、要花 SP 補位 → 留給合成
+                # 盤沒滿時先篩出 2 點以上再挑目標（避免中後期挑到 1 點後丟棄、放著高點錯位骰不砍）
+                sword_pool = {i for i in fodder - fired - decomp_pending if not has_empty or board[i][1] >= 2}
+                v = B.pick_sword_victim(board, sword_pool, keepers, fodder)
                 if v is not None:
                     ok = B.sword_pick(v)
                     last_sword = now if ok else (now - B.SWORD_EVERY + 2.0)   # 沒點開／已取消：2 秒後即可重試
@@ -410,7 +410,7 @@ def main(argv=None):
                         if (not has_empty or can_summon) else None))
             # ↑ 有空格又叫不起骰子時不合成：合了只會少一顆骰子、DPS 掉、SP 更少
             if (not move or move[2].startswith("巨石觸發")) and not has_empty:
-                move = B.plan_unstuck(board, keepers, fodder - ban) or move
+                move = B.plan_unstuck(board, keepers, fodder - ban, fodder) or move
             # 巨石觸發幾乎每輪都有，不能擋住分解
             # 分解冷卻好了就用（不必等盤面滿）；不分解這輪要拖的骰子
             # 盤沒滿也分解 2 點以上的錯位骰（pick_decompose 會篩），60 秒才一次，SP 負擔小

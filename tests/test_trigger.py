@@ -95,8 +95,55 @@ def t_high_pip_blue_first():
     check("高點藍巨石優先觸發", len(moves) == 2 and moves[0][0] == 11 and moves[1][0] == 1)
 
 
+def t_boss_shot_settle_no_dump():
+    """Boss 放完 keep 顆後，BOSS_SHOT_SETTLE 秒內不把剩餘巨石倒光；滿 1 秒若 Boss 還在才補放。"""
+    import numpy as np
+    wb = B.WaveBossTracker()
+    wb.wave_state, wb.boss_out, wb.boss_shots = "boss", True, 1
+    b = {i: ("boulder", 5, "red") for i in range(15)}
+    b[1] = ("boulder", 7, "charged")
+    b[2] = ("boulder", 6, "charged")
+    img = np.zeros((960, 540, 3), np.uint8)
+    old_field, old_drag = B.field, B.c.drag_cell
+    drags = []
+    B.field = lambda im, **k: (True, True, False)
+    B.c.drag_cell = lambda x, y, ms=250: drags.append((x, y))
+    try:
+        wb.trigger_boulders(img, b, FRESH, {}, 10.0, hold=False, boss_wave=True, keep=1)
+        check("Boss 剛進範圍只放 keep=1 顆", len(drags) == 1 and drags[0][0] == 1)
+        b[1] = ("boulder", 7, "blue")   # 格 1 已放電
+        wb.trigger_boulders(img, b, FRESH, {}, 10.2, hold=False, boss_wave=True, keep=1)
+        check("結算緩衝內不倒光剩餘巨石", len(drags) == 1)
+        wb.trigger_boulders(img, b, FRESH, {}, 10.0 + B.BOSS_SHOT_SETTLE + 0.1, hold=False, boss_wave=True, keep=1)
+        check("緩衝後 Boss 還在範圍內才補放", len(drags) == 2 and drags[1][0] == 2)
+    finally:
+        B.field, B.c.drag_cell = old_field, old_drag
+
+
+def t_layout_logic_fixes():
+    """驗證 plan_unstuck 不複製 7 點與保留魔劍、plan_joker 優先格 10。"""
+    B.apply_deck("巨扭")
+    # 1. plan_unstuck：不複製 7 點小丑、不複製唯一保留的 1 點魔劍
+    b = {i: ("boulder", 5, "red") if B.WANT[i].startswith("boulder") else ("warp", 5, None) for i in range(15)}
+    b[1] = ("joker", 7, None)
+    b[2] = ("transfer", 7, None)
+    b[4] = ("joker", 1, None)
+    b[5] = ("sword", 1, None)   # 唯一 1 點魔劍，會被 kept_swords 保留
+    keepers, fodder, _ = B.split_board(b)
+    check("plan_unstuck 不複製 7 點也不複製保留魔劍", B.plan_unstuck(b, keepers, fodder, fodder) is None)
+    # 2. plan_joker：優先格 10（左下扭曲）優先於一般格
+    b2 = {i: ("boulder", 3, "red") for i in range(15)}
+    b2[0] = ("warp", 3, None)
+    b2[1] = ("joker", 3, None)   # 一般格要巨石
+    b2[10] = ("joker", 3, None)  # 優先格要扭曲
+    keepers2, fodder2, need2 = B.split_board(b2)
+    mv = B.plan_joker(b2, fodder2, need2)
+    check("plan_joker 優先複製格 10（PRIORITY_CELLS）", mv is not None and mv[0] == 10 and mv[1] == 0)
+
+
 if __name__ == "__main__":
     for f in (t_two_fails_ban, t_success_resets, t_swap_is_success, t_stale_ignored, t_not_seen_waits,
-              t_expired_banned_dict_ignored, t_high_pip_blue_first):
+              t_expired_banned_dict_ignored, t_high_pip_blue_first,
+              t_boss_shot_settle_no_dump, t_layout_logic_fixes):
         f()
     print("全部通過")

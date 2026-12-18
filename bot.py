@@ -84,6 +84,7 @@ BOSS_FALLBACK = 15.0     # boss 回合開始幾秒還沒偵測到出場，就當
 BOSS_KEEP_CHARGED = 1   # boss 前一回合留幾顆充滿的藍巨石（多的照常放）：一顆就秒 boss（使用者 2026-12-16，
                         # 巨石 12 階＋扭曲 15 階 = 當前血量 180%，boss 要在扭曲範圍內）
 BOSS_KEEP_LATE = 2      # 45 回合後雙 boss：留 2 顆
+BOSS_SHOT_SETTLE = 1.0  # boss 放完 keep 顆巨石後等幾秒讓傷害結算（免得 0.03 秒後下一幀把剩餘巨石全倒光）
 KNIGHT_WAVES = (15,)    # 騎士在第幾回合（左上「回合 N」讀得到時用這個，比數 boss 準：中途開跑、出錯重來都不會亂）
 KNIGHT_BOSS_NO = (3,)   # 合作第幾隻 boss 是騎士（第 15 回合；2026-12-16 三場都一樣）
 KNIGHT_HOLD = True      # 騎士 boss（合作第 15 回合）前留著充滿的藍巨石不放，騎士出現再一次全放秒掉
@@ -899,6 +900,7 @@ class WaveBossTracker:
         self.boss_since = 0.0
         self.boss_out = True
         self.boss_shots = 0
+        self.boss_fired_at = 0.0
         self.boss_seen = None
         self.boss_gone_n = 0
         self.knight_next = False
@@ -943,10 +945,13 @@ class WaveBossTracker:
                     self.knight_next = bool(k_gray) or (
                         wave_no + 1 in KNIGHT_WAVES if wave_no is not None
                         else self.boss_count + 1 in KNIGHT_BOSS_NO and not late)
+                    self.boss_shots = 0
+                    self.boss_fired_at = 0.0
                     acts.append(f"boss 快到了：留 {keep} 顆充滿的藍巨石")
                 elif wr == "minion":
                     self.knight_next = False        # boss 回合結束：騎士標記與未用完砲數別帶到下一隻
                     self.boss_shots = 0
+                    self.boss_fired_at = 0.0
                 elif wr == "boss":
                     self.boss_count += 1
                     if (wave_no in KNIGHT_WAVES if wave_no is not None
@@ -954,6 +959,7 @@ class WaveBossTracker:
                         self.knight_next = True     # 合作模式第 3 隻 boss（第 15 回合）實測三場都是騎士
                     acts.append(f"boss 回合（第 {self.boss_count} 隻{f'、回合 {wave_no}' if wave_no is not None else ''}）：等 boss 出場" + ("（騎士）" if self.knight_next else ""))
                     self.boss_since, self.boss_out, self.boss_seen, self.boss_gone_n = now, False, None, 0
+                    self.boss_shots, self.boss_fired_at = 0, 0.0
                 self.wave_state = wr
             if self.wave_state == "pre":
                 self.knight_next = (self.knight_next or bool(k_gray)   # boss 前一回合只要有一張認出騎士圖示就記住
@@ -1021,6 +1027,10 @@ class WaveBossTracker:
             elif boss_wave and self.boss_shots > 0:
                 moves = moves[:self.boss_shots]     # boss 出場：一次放 keep 顆（一顆就秒），點數高的紅先
                 self.boss_shots -= len(moves)
+                if moves and self.boss_shots == 0:
+                    self.boss_fired_at = now
+            elif boss_wave and now - self.boss_fired_at < BOSS_SHOT_SETTLE:
+                moves = []              # 剛放完 boss 巨石：等傷害結算，免得 0.03 秒後把剩餘巨石全倒光
             elif in_warp or leaking:
                 self.out_since = None
                 # 小怪在扭曲範圍內（傷害 180%）或快漏到出口：能放的全放（使用者 2026-12-16：一直漏怪）
@@ -1090,10 +1100,13 @@ def plan_boulder(board, ban=()):
 
 
 def plan_joker(board, fodder, need, ban=()):
-    """小丑複製成「自己這格」要的骰子（同點數才複製得到）。"""
-    for j, dj in board.items():
-        if dj[0] != "joker" or j not in need or j in ban:   # 小丑那格被封鎖（拖了沒反應）也不要用
-            continue
+    """小丑複製成「自己這格」要的骰子（同點數才複製得到）；優先處理 PRIORITY_CELLS 與高點數小丑。"""
+    jokers = sorted(
+        (j for j, dj in board.items() if dj[0] == "joker" and j in need and j not in ban),
+        key=lambda j: (0 if j in PRIORITY_CELLS else 1, -board[j][1]),
+    )
+    for j in jokers:
+        dj = board[j]
         want = need[j]
         cand = [i for i, d in board.items()
                 if i != j and i not in ban and d[1] == dj[1] and kind(d) == want]
@@ -1127,14 +1140,18 @@ def plan_merge(board, fodder):
     return None
 
 
-def plan_unstuck(board, keepers, fodder):
-    """盤面滿又沒得合：放錯位置的小丑複製同點材料，湊一對下一輪合掉。"""
+def plan_unstuck(board, keepers, fodder, all_fodder=None):
+    """盤面滿又沒得合：放錯位置的小丑複製同點材料，湊一對下一輪合掉。
+    不複製 7 點（無法合成）、不複製保留的魔劍／轉換（複製完仍不能合），有其他選擇時避開轉換。"""
+    skip = kept_transfers(board, keepers) | kept_swords(board, keepers, all_fodder)
     for j in sorted(fodder):
         dj = board[j]
-        if dj[0] != "joker":
+        if dj[0] != "joker" or dj[1] >= 7:
             continue
-        cand = [i for i in fodder if i != j and board[i][1] == dj[1] and board[i][0] != "joker"]
+        cand = [i for i in fodder if i != j and i not in skip
+                and board[i][1] == dj[1] and board[i][0] != "joker"]
         if cand:
+            cand.sort(key=lambda i: (1 if board[i][0] == "transfer" else 0, i))
             return (j, cand[0], f"卡住，小丑複製 {label(board[cand[0]])} 湊對")
     return None
 
@@ -1428,9 +1445,9 @@ def main():
                     and now - last_sword > SWORD_EVERY
                     and any(d[0] == "sword" for d in board.values())):
                 decomp_pending = {decomp[0]} if decomp else set()
-                v = pick_sword_victim(board, fodder - fired - decomp_pending, keepers, fodder)
-                if v is not None and has_empty and board[v][1] < 2:
-                    v = None      # 盤沒滿：1 點的砍了會消失、要花 SP 補位 → 留給合成
+                # 盤沒滿時先篩出 2 點以上再挑目標（避免中後期挑到 1 點後丟棄、放著高點錯位骰不砍）
+                sword_pool = {i for i in fodder - fired - decomp_pending if not has_empty or board[i][1] >= 2}
+                v = pick_sword_victim(board, sword_pool, keepers, fodder)
                 if v is not None:
                     ok = sword_pick(v)
                     last_sword = now if ok else (now - SWORD_EVERY + 2.0)   # 沒點開／已取消：2 秒後即可重試
@@ -1471,7 +1488,7 @@ def main():
                         if (not has_empty or can_summon) else None))
             # ↑ 有空格又叫不起骰子時不合成：合了只會少一顆骰子、DPS 掉、SP 更少
             if (not move or move[2].startswith("巨石觸發")) and not has_empty:
-                move = plan_unstuck(board, keepers, fodder - ban) or move
+                move = plan_unstuck(board, keepers, fodder - ban, fodder) or move
             # 巨石觸發幾乎每輪都有，不能擋住分解
             # 分解冷卻好了就用（不必等盤面滿）；不分解這輪要拖的骰子
             # 盤沒滿也分解 2 點以上的錯位骰（pick_decompose 會篩），60 秒才一次，SP 負擔小
