@@ -88,7 +88,7 @@ def adb(*args, binary=False, tries=4):
                 pass
 
 
-_BUF = bytearray(540 * 960 * 4 + 4096)   # 截圖固定用這塊記憶體，不要每張都重新配置（系統記憶體吃緊時會 MemoryError）
+_BUF = None   # ADB screencap 專用緩衝區：延遲配置（視窗擷取不佔這 2.1 MB）
 
 
 def _service_into(service, buf, timeout=15):
@@ -135,6 +135,9 @@ def _service(service, timeout=15):
 
 def screencap_raw():
     """原始截圖（16 位元組表頭 + RGBA），走 socket。"""
+    global _BUF
+    if _BUF is None:
+        _BUF = bytearray(540 * 960 * 4 + 4096)
     for k in range(3):
         try:
             n = _service_into("exec:screencap", _BUF)

@@ -75,7 +75,7 @@ def t_expired_banned_dict_ignored():
     img = np.zeros((960, 540, 3), np.uint8)
     old_field, old_drag = B.field, B.c.drag_cell
     drags = []
-    B.field = lambda im: (True, True, False)
+    B.field = lambda im, **k: (True, True, False)
     B.c.drag_cell = lambda a, b, ms=250: drags.append((a, b))
     old_kh = B.KNIGHT_HOLD
     B.KNIGHT_HOLD = False

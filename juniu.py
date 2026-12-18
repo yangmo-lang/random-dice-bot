@@ -250,15 +250,31 @@ def main(argv=None):
             last_move = decomp = None
             maint, ok_since, last_board = False, None, None   # 換場／重開後重新排版
             wrong_n.clear()
-        mode_before = list(c.ROWS_Y)
-        c.set_layout(img)
-        if c.ROWS_Y != mode_before:
-            print(f"盤面座標切換 → {c.ROWS_Y}", flush=True)
-            seen.clear()
-            maint, ok_since, last_board = False, None, None
-            wrong_n.clear()
-        # ---- 讀盤 ----
+        if not maint:
+            mode_before = list(c.ROWS_Y)
+            c.set_layout(img)
+            if c.ROWS_Y != mode_before:
+                print(f"盤面座標切換 → {c.ROWS_Y}", flush=True)
+                seen.clear()
+                maint, ok_since, last_board = False, None, None
+                wrong_n.clear()
+        # ---- 維持期等 Boss 出生快速通道：不讀 12 格，只看 Boss 進度，出生當幀再立刻讀並放巨石 ----
         tnow = time.time()
+        wave_done = None
+        if maint and MAINT_PARTIAL and wb.waiting_boss() and last_board is not None and tnow - last_full < MAINT_FULL_EVERY:
+            w_acts, hold, boss_wave, keep = wb.update_wave(img, tnow)
+            record_late(img, tnow, wb.wave_state)
+            if wb.waiting_boss():
+                wb.out_since = None
+                if w_acts:
+                    print(stamp(), "；".join(w_acts), flush=True)
+                critical = True
+                if args.seconds and time.time() - start > args.seconds:
+                    break
+                time.sleep(0.15)
+                continue
+            wave_done = (w_acts, hold, boss_wave, keep)
+        # ---- 讀盤 ----
         if maint and MAINT_PARTIAL and last_board is not None and tnow - last_full < MAINT_FULL_EVERY:
             raw = read_cells(clf, img, boulder_cells)       # 維持期：只讀 12 顆巨石格
         else:
@@ -298,8 +314,15 @@ def main(argv=None):
                 print(stamp(), "版面排好，進入維持期", flush=True)
 
         # 巨石觸發最優先：每輪一開始就把所有充滿的藍巨石各拖到一顆紅巨石（回合高時王前搖短，要快）
-        fired, acts, critical = wb.step(img, board, fresh, banned, now, allow_trigger=True)
-        record_late(img, now, wb.wave_state)
+        if wave_done is not None:
+            acts, hold, boss_wave, keep = wave_done
+            fired, trig_acts = wb.trigger_boulders(img, board, fresh, banned, now, hold, boss_wave, keep, allow_trigger=True)
+            if trig_acts:
+                acts.extend(trig_acts)
+            critical = (boss_wave and not wb.boss_out) or (hold and wb.knight_next)
+        else:
+            fired, acts, critical = wb.step(img, board, fresh, banned, now, allow_trigger=True)
+            record_late(img, now, wb.wave_state)
         if not maint:
             has_empty = any(d[0] == "empty" for d in board.values())
             can_summon = B.summon_ready(img)

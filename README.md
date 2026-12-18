@@ -29,7 +29,7 @@
 
 ## 使用
 ```powershell
-pip install numpy pillow scipy psutil
+pip install numpy pillow psutil
 python -X utf8 launcher.py          # 或雙擊 啟動器.bat
 python -X utf8 juniu.py             # 巨扭專用主程式（直接跑）
 python -X utf8 bot.py --deck 月劍魂  # 其他牌組用通用主程式

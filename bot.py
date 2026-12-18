@@ -293,19 +293,25 @@ def _avail_commit_mb():
     return None
 
 
+_BOT_PRIO_DONE = False
+_HEALTH_N = 0
+
+
 def lower_priority():
     """降低 bot 與雷電的 CPU 優先權（重開就恢復，所以啟動時跟每次健康檢查都套一次）。回傳說明字串。"""
+    global _BOT_PRIO_DONE
     out = []
     try:
         import psutil
     except ImportError:
         return "沒有 psutil，略過"
-    if BOT_LOW_PRIORITY:
+    if BOT_LOW_PRIORITY and not _BOT_PRIO_DONE:
         try:
             me = psutil.Process()
             if me.nice() != psutil.BELOW_NORMAL_PRIORITY_CLASS:
                 me.nice(psutil.BELOW_NORMAL_PRIORITY_CLASS)
             out.append("bot 低優先" + ("＋效率模式" if _eco(me.pid) else ""))
+            _BOT_PRIO_DONE = True
         except (psutil.Error, OSError):
             pass
     if LD_LOW_PRIORITY or LD_AFFINITY:
@@ -325,9 +331,12 @@ def lower_priority():
 
 def health(ticks, since, errors_box):
     """每 HEALTH_EVERY 秒印一行：截圖方式、每秒幾輪、雷電記憶體、系統可用提交記憶體、錯誤次數。"""
+    global _HEALTH_N
     now = time.time()
+    _HEALTH_N += 1
     lower_priority()                 # 雷電可能重開過，再套一次
-    _prune_files()                   # 長時間跑：分解除錯圖每分鐘一張，只在啟動時清會一直堆
+    if _HEALTH_N % 6 == 0:           # 每 30 分鐘清一次除錯檔（啟動時已清過，省背景磁碟掃描）
+        _prune_files()
     st = dict(c.STATS)
     msg = (f"健康：每秒 {ticks / max(1e-6, now - since):.1f} 輪｜截圖 視窗 {st['window']}（其中放大 {st.get('scaled', 0)}）、adb {st['adb']}"
            f"｜視窗還原 {st['restored']}、調大小 {st.get('resized', 0)}｜出錯重來 {errors_box[0]}"
@@ -458,6 +467,50 @@ _WAVE_T = []
 _WAVE_LAST = [None, None, None]   # (上次二值圖, WAVE_DIGIT_MAX, 結果)：同回合字樣不動，直接沿用
 
 
+def _label_cc(m):
+    """純 Python 4-連通元件標記（取代 scipy.ndimage.label，免載入 scipy 省 ~28 MB 記憶體）。"""
+    h, w = m.shape
+    vis = np.zeros((h, w), dtype=np.bool_)
+    ys, xs = np.nonzero(m)
+    comps = []
+    for y0, x0 in zip(ys.tolist(), xs.tolist()):
+        if vis[y0, x0]:
+            continue
+        vis[y0, x0] = True
+        stack = [(y0, x0)]
+        pts = [(y0, x0)]
+        miny = maxy = y0
+        minx = maxx = x0
+        while stack:
+            y, x = stack.pop()
+            if y > 0 and m[y - 1, x] and not vis[y - 1, x]:
+                vis[y - 1, x] = True
+                stack.append((y - 1, x))
+                pts.append((y - 1, x))
+                if y - 1 < miny:
+                    miny = y - 1
+            if y + 1 < h and m[y + 1, x] and not vis[y + 1, x]:
+                vis[y + 1, x] = True
+                stack.append((y + 1, x))
+                pts.append((y + 1, x))
+                if y + 1 > maxy:
+                    maxy = y + 1
+            if x > 0 and m[y, x - 1] and not vis[y, x - 1]:
+                vis[y, x - 1] = True
+                stack.append((y, x - 1))
+                pts.append((y, x - 1))
+                if x - 1 < minx:
+                    minx = x - 1
+            if x + 1 < w and m[y, x + 1] and not vis[y, x + 1]:
+                vis[y, x + 1] = True
+                stack.append((y, x + 1))
+                pts.append((y, x + 1))
+                if x + 1 > maxx:
+                    maxx = x + 1
+        comps.append((miny, maxy + 1, minx, maxx + 1, pts))
+    return comps
+
+
 def wave_number(img):
     """左上「回合 N」的 N（白字黑框）。讀不到（換畫面、被遮住）回 None。
     數字模板 templates_boss/wave_digits.npy（0–9，8x14），2026-12-18 用 mon4 依時間自動標註建的：
@@ -471,15 +524,16 @@ def wave_number(img):
     m = img[14:52, 140:258, :3].min(axis=2) > 200
     if _WAVE_LAST[0] is not None and _WAVE_LAST[1] == WAVE_DIGIT_MAX and np.array_equal(m, _WAVE_LAST[0]):
         return _WAVE_LAST[2]
-    from scipy import ndimage
     from PIL import Image
-    lab, _ = ndimage.label(m)
     ds = []
-    for k, s in enumerate(ndimage.find_objects(lab)):
-        h, w = s[0].stop - s[0].start, s[1].stop - s[1].start
-        if 13 <= h <= 19 and 3 <= w <= 14 and 8 <= s[0].start <= 14 and s[1].start >= 45:
-            g = Image.fromarray((lab[s] == k + 1).astype(np.uint8) * 255).resize((8, 14), Image.BILINEAR)
-            ds.append((s[1].start, np.asarray(g, dtype=np.float32) / 255))
+    for y0, y1, x0, x1, pts in _label_cc(m):
+        h, w = y1 - y0, x1 - x0
+        if 13 <= h <= 19 and 3 <= w <= 14 and 8 <= y0 <= 14 and x0 >= 45:
+            patch = np.zeros((h, w), dtype=np.uint8)
+            for py, px in pts:
+                patch[py - y0, px - x0] = 255
+            g = Image.fromarray(patch).resize((8, 14), Image.BILINEAR)
+            ds.append((x0, np.asarray(g, dtype=np.float32) / 255))
     res = None
     if 1 <= len(ds) <= 3:
         n = 0
@@ -570,8 +624,8 @@ def _path_zones(img):
             )
         else:
             pre = None
-        _PATH_BG.extend([bg, ignore, pre])
-    pre = _PATH_BG[2]
+        _PATH_BG.append(pre)   # 建完輕量 uint8 上下界後不保留 3.6 MB 全圖 bg／ignore
+    pre = _PATH_BG[0]
     if pre is None or img.shape[:2] != pre[0]:
         return None
     banner = wave_banner(img)
@@ -614,20 +668,27 @@ def white_zones(img):
 WHITE_ON = 30      # 血量數字白點超過這個 = 有怪（2026-12-16 實測沒怪 0–6、有怪 150 以上）
 
 
-def field(img):
+def field(img, need_leaking=True):
     """場上怪物狀況：回傳 (有怪, 有怪在扭曲範圍, 有怪快到出口)。
     合作模式：背景相減（大隻、boss 準）或 血量白字（小隻小怪也抓得到）任一個有就算。
-    2026-12-18 mon4：一隻 142 血的小怪站在左路轉橫路的轉角，背景相減只有 591／256（低於門檻），白字抓得到。
+    need_leaking=False 時，只要白字已確認怪在扭曲範圍或出口段就直接返回，免算 path_zones 省 CPU。
     練習模式沒有背景圖，只看白字。"""
     w = white_zones(img)
-    z = path_zones(img) if c.ROWS_Y == c.ROWS_Y_COOP else None
+    w_warp = w["warp"] > WHITE_ON
+    w_exit = w["exit"] > WHITE_ON
+    if c.ROWS_Y != c.ROWS_Y_COOP:
+        m = w["left"] + w["band"] + w["exit"] > WHITE_ON
+        return m, m, False
+    if (w_warp and w_exit) or (not need_leaking and (w_warp or w_exit)):
+        return True, w_warp, w_exit
+    z = path_zones(img)
     if z is None:
         m = w["left"] + w["band"] + w["exit"] > WHITE_ON
         return m, m, False
     on = (z["left"] > 1500 or z["band"] > 400 or z["exit"] > 600
           or w["left"] + w["band"] + w["exit"] > WHITE_ON)
-    in_warp = z["warp"] > MINION_WARP_PX or w["warp"] > WHITE_ON
-    leaking = z["exit"] > 600 or w["exit"] > WHITE_ON
+    in_warp = z["warp"] > MINION_WARP_PX or w_warp
+    leaking = z["exit"] > 600 or w_exit
     return on, in_warp, leaking
 
 
@@ -800,9 +861,11 @@ class WaveBossTracker:
         self.trig_at = {}
         self.tw.reset()
 
-    def step(self, img, board, fresh, banned, now, allow_trigger=True):
-        """執行這輪的回合／boss 判斷與巨石觸發，回傳 (fired, acts, critical)。"""
-        fired = set()
+    def waiting_boss(self):
+        return self.wave_state == "boss" and not self.boss_out
+
+    def update_wave(self, img, now):
+        """更新回合／boss／騎士狀態機，回傳 (acts, hold, boss_wave, keep)。"""
         acts = []
         hold = False
         boss_wave = False
@@ -879,7 +942,13 @@ class WaveBossTracker:
                 if why:
                     self.boss_out, self.boss_shots = True, keep
                     acts.append(f"{why}：放 {keep} 顆巨石秒 boss")
-        on_field, in_warp, leaking = field(img) if BOULDER_TRIGGER else (False, False, False)
+        return acts, hold, boss_wave, keep
+
+    def trigger_boulders(self, img, board, fresh, banned, now, hold, boss_wave, keep, allow_trigger=True):
+        """依場上怪物與 boss 狀態決定並執行巨石觸發，回傳 (fired, acts)。"""
+        fired = set()
+        acts = []
+        on_field, in_warp, leaking = field(img, need_leaking=False) if BOULDER_TRIGGER else (False, False, False)
         if not on_field:
             self.out_since = None
         if BOULDER_TRIGGER and allow_trigger and on_field:
@@ -920,6 +989,14 @@ class WaveBossTracker:
                 fired |= {b, r}
                 self.trig_at[b] = now
                 self.tw.record(b, r, now)
+        return fired, acts
+
+    def step(self, img, board, fresh, banned, now, allow_trigger=True):
+        """執行這輪的回合／boss 判斷與巨石觸發，回傳 (fired, acts, critical)。"""
+        acts, hold, boss_wave, keep = self.update_wave(img, now)
+        fired, trig_acts = self.trigger_boulders(img, board, fresh, banned, now, hold, boss_wave, keep, allow_trigger)
+        if trig_acts:
+            acts.extend(trig_acts)
         critical = (boss_wave and not self.boss_out) or (hold and self.knight_next)
         return fired, acts, critical
 

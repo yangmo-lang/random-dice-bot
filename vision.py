@@ -1,11 +1,11 @@
 """骰子辨識：最近鄰比對 templates/ 裡的模板。"""
+import gc
 import glob
 import math
 import os
 
 import numpy as np
 from PIL import Image
-from scipy import ndimage
 
 import core as c
 import pips
@@ -19,19 +19,36 @@ CENTER_DEGRADED = False   # 退化模板是否也進 center（實測會把 mon3 
 CHARGED_DEGRADED = False
 UNKNOWN_SIM = 0.7   # 最像的模板相似度低於這個就回報 unknown（實測王技能雜訊 0.47–0.66，正常 ≥0.8）
 
-# 預先計算固定尺寸（40→24 雙線性縮放、24x24 Sobel 邊緣）的線性矩陣，免每格呼叫 Pillow 與 scipy.ndimage
-_BILIN_W = np.stack([
-    np.asarray(Image.fromarray(np.eye(40, dtype=np.float32)[i:i + 1].T).resize((1, FEAT), Image.BILINEAR),
-               dtype=np.float32).ravel()
-    for i in range(40)
-], axis=1)
-_BILIN_WT = np.ascontiguousarray(_BILIN_W.T)
-_I24 = np.eye(24, dtype=np.float32)
-_SOBEL_D = np.ascontiguousarray(np.stack([ndimage.correlate1d(_I24[:, j], [-1, 0, 1], mode="reflect") for j in range(24)], axis=1))
-_SOBEL_S = np.ascontiguousarray(np.stack([ndimage.correlate1d(_I24[:, j], [1, 2, 1], mode="reflect") for j in range(24)], axis=1))
-_SOBEL_DT = np.ascontiguousarray(_SOBEL_D.T)
-_SOBEL_ST = np.ascontiguousarray(_SOBEL_S.T)
-del _I24
+
+def _bilin_mat(src, dst):
+    """預先計算 1D 雙線性縮放矩陣（跟 Pillow Image.BILINEAR 完全一致），免每格進出 Pillow。"""
+    W = np.stack([
+        np.asarray(Image.fromarray(np.eye(src, dtype=np.float32)[i:i + 1].T).resize((1, dst), Image.BILINEAR),
+                   dtype=np.float32).ravel()
+        for i in range(src)
+    ], axis=1)
+    return np.ascontiguousarray(W), np.ascontiguousarray(W.T)
+
+
+def _sobel_mats(n):
+    """純 NumPy 建 n×n Sobel 矩陣（mode='reflect'，跟 scipy.ndimage.sobel 結果一致，免載入 scipy 省 ~28 MB）。"""
+    D = np.zeros((n, n), dtype=np.float32)
+    S = np.zeros((n, n), dtype=np.float32)
+    for i in range(n):
+        im = i - 1 if i > 0 else 0
+        ip = i + 1 if i < n - 1 else n - 1
+        D[i, im] -= 1.0
+        D[i, ip] += 1.0
+        S[i, im] += 1.0
+        S[i, i] += 2.0
+        S[i, ip] += 1.0
+    return np.ascontiguousarray(D), np.ascontiguousarray(S), np.ascontiguousarray(D.T), np.ascontiguousarray(S.T)
+
+
+_BILIN_W, _BILIN_WT = _bilin_mat(40, FEAT)
+_BILIN20_W, _BILIN20_WT = _bilin_mat(40, 20)
+_SOBEL_D, _SOBEL_S, _SOBEL_DT, _SOBEL_ST = _sobel_mats(24)
+_SOBEL40_D, _SOBEL40_S, _SOBEL40_DT, _SOBEL40_ST = _sobel_mats(40)
 
 
 def feature(crop):
@@ -58,8 +75,8 @@ def center_feature(crop):
 
 def edge_feature(crop):
     g = crop[6:-6, 6:-6].astype(np.float32).sum(2) * (1.0 / 3.0)
-    e = Image.fromarray(np.hypot(ndimage.sobel(g, 0), ndimage.sobel(g, 1)))
-    v = np.array(e.resize((20, 20), Image.BILINEAR), dtype=np.float32).ravel()
+    e = np.hypot(_SOBEL40_D @ g @ _SOBEL40_ST, _SOBEL40_S @ g @ _SOBEL40_DT)
+    v = (_BILIN20_W @ e @ _BILIN20_WT).ravel()
     v -= v.sum() / v.size
     return v / (math.sqrt(float(v @ v)) + 1e-6)
 
@@ -118,8 +135,7 @@ class Classifier:
         names = names or deck_dice()
         keep = None if names is None else set(names) | {"empty"}
         feats, labels = [], []
-        self.center = {}
-        self.charged = []
+        center, charged = {}, []
         for f in sorted(glob.glob(os.path.join(tpl_dir, "*.npy"))):
             crop = np.load(f)
             if is_blocked(crop) and not os.path.basename(f).startswith("empty"):
@@ -132,13 +148,13 @@ class Classifier:
                 feats.append(feature(cr))
                 labels.append((name, int(pip)))
                 if k == 0 or CENTER_DEGRADED:
-                    self.center.setdefault(name, []).append((center_feature(cr), int(pip)))
+                    center.setdefault(name, []).append((center_feature(cr), int(pip)))
                 if name == "boulder" and is_charged(cr) and (k == 0 or CHARGED_DEGRADED):
-                    self.charged.append((edge_feature(cr), int(pip)))
+                    charged.append((edge_feature(cr), int(pip)))
         self.X = np.stack(feats)
         self.y = labels
         self._center_mat = {}
-        for name, items in self.center.items():
+        for name, items in center.items():
             ordered = sorted(items, key=lambda t: t[1])
             mat = np.stack([f for f, _ in ordered])
             slices = []
@@ -152,13 +168,15 @@ class Classifier:
                 a = b
             self._center_mat[name] = (mat, slices)
         self._charged_mat = (
-            (np.stack([f for f, _ in self.charged]), [p for _, p in self.charged])
-            if self.charged else None
+            (np.stack([f for f, _ in charged]), [p for _, p in charged])
+            if charged else None
         )
         self._diff_pip_mask = {
             (name, pip): np.array([yn == name and yp != pip for yn, yp in labels], dtype=bool)
             for name, pip in set(labels)
         }
+        del feats, center, charged
+        gc.collect()
 
     @staticmethod
     def _quick_empty(crop):
