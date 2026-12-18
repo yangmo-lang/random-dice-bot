@@ -516,7 +516,7 @@ def plan_boulder(board, ban=()):
 def plan_joker(board, fodder, need, ban=()):
     """小丑複製成「自己這格」要的骰子（同點數才複製得到）。"""
     for j, dj in board.items():
-        if dj[0] != "joker" or j not in need:
+        if dj[0] != "joker" or j not in need or j in ban:   # 小丑那格被封鎖（拖了沒反應）也不要用
             continue
         want = need[j]
         cand = [i for i, d in board.items()
@@ -893,7 +893,8 @@ def main():
                 print(time.strftime("%H:%M:%S"), f"版面排完（15/15 連續 {STOP_CONFIRM:.0f} 秒），自動停止", flush=True)
                 if dash:
                     try:
-                        dash.update(img, board, keepers, ["版面排完，自動停止"], {})
+                        dash.update(img, board, keepers, ["版面排完，自動停止"], {
+                            "分解冷卻": 0.0, "魔劍冷卻": 0.0, "封鎖格": [], "可召喚": False})
                     except OSError:
                         pass
                 break
