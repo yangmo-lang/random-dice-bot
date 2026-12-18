@@ -223,7 +223,7 @@ def main():
     ap.add_argument("--last", type=int, default=None)
     ap.add_argument("--cost", type=float, default=0.03, help="每次截圖＋辨識的虛擬耗時（秒）")
     ap.add_argument("--boss", action="store_true", help="只印 boss／維持期相關行")
-    ap.add_argument("--degrade", action="store_true", help="幀先縮到 439x781 再放大回 540x960（模擬 125% 縮放的視窗擷取）")
+    ap.add_argument("--degrade", action="store_true", help="幀先縮到 439x781 再放大回 540x960（模擬 125%% 縮放的視窗擷取）")
     ap.add_argument("--late-dir", default=None, help="開 45 回合後錄影，存到這個資料夾")
     a = ap.parse_args()
     if a.target == "compare":

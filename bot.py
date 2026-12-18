@@ -1077,9 +1077,12 @@ def main():
             # 使用者指定：分解優先，分解冷卻中才用魔劍
             # 前期（正確 < SWORD_MID_AT）：魔劍優先，把 2 點以上的錯位骰砍到 1 點再拿去合
             early = len(keepers) < SWORD_MID_AT
+            # 等 boss 出生、或下一隻是騎士的前一回合：不用魔劍（一次卡 ~1.1 秒）、不分解（0.3 秒），
+            # 騎士出生約 1 秒就轉盤面，主迴圈不能被卡住（2026-12-18 mon2：騎士回合第一輪就在用魔劍）
+            critical = (boss_wave and not boss_out) or (hold and knight_next)
             decomp_ready = DECOMPOSE and now >= decomp_wait and not decomp
             # 這輪剛拖過巨石就不用魔劍：拖曳後馬上按魔劍鈕，選主人的點擊常被吃掉（選單卡住）
-            if (sword_phase(board) and (early or not decomp_ready) and not fired
+            if (sword_phase(board) and (early or not decomp_ready) and not fired and not critical
                     and now - last_sword > SWORD_EVERY
                     and any(d[0] == "sword" for d in board.values())):
                 v = pick_sword_victim(board, fodder - fired)
@@ -1135,7 +1138,7 @@ def main():
                     # 分解還在冷卻：15 秒後再試（每試一次就要先切 3 次，別太頻繁）
                     decomp_wait = time.time() + (15.0 if r == "cooldown" else DECOMPOSE_COOLDOWN)
                     move = None        # 盤面已經變了，這輪不再拖
-            if DECOMPOSE and now >= decomp_wait and not decomp and decompose_ready(img):
+            if DECOMPOSE and not critical and now >= decomp_wait and not decomp and decompose_ready(img):
                 # 分解會把骰子丟掉：只挑「連續 DECOMPOSE_CONFIRM 張都看到同一顆」的格子，
                 # 避免一張誤讀（例如雪球 1 被看成月 7）就把排好的骰子分解掉（使用者 2026-12-16 回報）
                 sure = {i for i in fodder - fired
