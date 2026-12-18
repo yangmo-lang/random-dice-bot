@@ -332,16 +332,16 @@ def main(argv=None):
                 last_full = now
                 print(stamp(), "版面排好，進入維持期", flush=True)
 
-        # 巨石觸發最優先：每輪一開始就把所有充滿的藍巨石配對觸發（維持期只用藍對藍、不動紅巨石）
+        # 巨石觸發最優先：滿藍 → 最高點紅巨石（實機驗證藍對藍無法觸發；紅巨石絕不作為拖曳來源）
         if wave_done is not None:
             acts, hold, boss_wave, keep = wave_done
             fired, trig_acts = wb.trigger_boulders(img, board, fresh, banned, now, hold, boss_wave, keep,
-                                                   allow_trigger=True, blue_only=maint)
+                                                   allow_trigger=True)
             if trig_acts:
                 acts.extend(trig_acts)
             critical = (boss_wave and (not wb.boss_out or wb.boss_active)) or (hold and (wb.knight_next or wb.is_late))
         else:
-            fired, acts, critical = wb.step(img, board, fresh, banned, now, allow_trigger=True, blue_only=maint)
+            fired, acts, critical = wb.step(img, board, fresh, banned, now, allow_trigger=True)
             record_late(img, now, wb.wave_state)
         if not maint:
             has_empty = any(d[0] == "empty" for d in board.values())

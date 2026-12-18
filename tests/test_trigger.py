@@ -220,9 +220,64 @@ def t_blue_only_maintenance():
         B.field, B.c.drag_cell = old_field, old_drag
 
 
+def t_stable_anti_leak_and_red_protection():
+    """驗證持久穩定機制：動態留藍不鎖死、快漏怪解除保留、紅巨石閃光仍可連發、配對封鎖不鎖唯一紅、保護最後紅巨石。"""
+    import numpy as np
+    wb = B.WaveBossTracker()
+    img = np.zeros((960, 540, 3), np.uint8)
+    old_field, old_drag = B.field, B.c.drag_cell
+    drags = []
+    B.c.drag_cell = lambda a, c_, ms=250: drags.append((a, c_))
+    try:
+        # 1. 盤面只有 5 藍 7 紅，pre 回合 keep=4 → 動態封頂留 3 顆、仍放 2 顆清怪不鎖死
+        b = {i: ("warp", 7, None) for i in range(15)}
+        for i in (1, 2, 5, 6, 9, 12, 14):
+            b[i] = ("boulder", 7, "red")
+        for i in (4, 7, 8, 11, 13):
+            b[i] = ("boulder", 7, "charged")
+        B.field = lambda im, **k: (True, True, False)
+        wb.trigger_boulders(img, b, FRESH, {}, 10.0, hold=True, boss_wave=False, keep=4)
+        check("5 藍留 4 時動態保留 3 顆、仍放 2 顆清怪", len(drags) == 2)
+
+        # 2. 快漏怪（leaking=True）時即使 hold=True 也解除保留全清保命
+        drags.clear()
+        wb.trig_at.clear()
+        B.field = lambda im, **k: (True, True, True)
+        wb.trigger_boulders(img, b, FRESH, {}, 20.0, hold=True, boss_wave=False, keep=4)
+        check("快漏怪時無視 hold 保留立刻全清", len(drags) == 5)
+
+        # 3. 唯一紅巨石（格 6）開火粉紅閃光暫時不在 fresh，仍可透過 seen 記憶被其他滿藍連續觸發
+        drags.clear()
+        wb.trig_at.clear()
+        b_one_red = {i: ("boulder", 7, "charged") for i in range(15)}
+        b_one_red[6] = ("boulder", 7, "red")
+        wb.trigger_boulders(img, b_one_red, FRESH - {6}, {}, 30.0, hold=False, boss_wave=True, keep=4)
+        check("紅巨石開火閃光（非 fresh）仍可作為目標連發", len(drags) == 1 and drags[0][1] == 6)
+
+        # 4. TriggerWatch 配對封鎖 (0, 6) 後，格 1 仍可打到唯一紅巨石格 6（不封死整顆紅）
+        drags.clear()
+        wb.trig_at.clear()
+        wb.tw.ban[(0, 6)] = 40.0
+        wb.trigger_boulders(img, b_one_red, FRESH, {}, 35.0, hold=False, boss_wave=True, keep=4)
+        check("配對封鎖 (0,6) 不會封死唯一紅巨石格 6", len(drags) == 1 and drags[0][0] != 0 and drags[0][1] == 6)
+    finally:
+        B.field, B.c.drag_cell = old_field, old_drag
+
+    # 5. 排版期場上紅巨石 ≤ 2 顆時，魔劍／分解／合成都保護紅巨石不清除
+    B.apply_deck("巨扭")
+    b_p = {i: ("boulder", 5, "blue") if B.WANT[i].startswith("boulder") else ("warp", 5, None) for i in range(15)}
+    b_p[0] = ("boulder", 5, "red")   # 落在扭曲格 0 的唯一紅巨石
+    b_p[3] = ("boulder", 5, "red")   # 落在扭曲格 3 的第 2 顆紅巨石
+    keepers, fodder, _ = B.split_board(b_p)
+    check("場上 ≤ 2 顆紅巨石時不魔劍清除", B.pick_sword_victim(b_p, fodder, keepers, fodder) is None)
+    check("場上 ≤ 2 顆紅巨石時不分解", B.pick_decompose(b_p, fodder, keepers, fodder) is None)
+    check("場上 ≤ 2 顆紅巨石時不合成", B.plan_merge(b_p, fodder) is None)
+
+
 if __name__ == "__main__":
     for f in (t_two_fails_ban, t_success_resets, t_swap_is_success, t_stale_ignored, t_not_seen_waits,
               t_expired_banned_dict_ignored, t_high_pip_blue_first,
-              t_boss_instant_burst, t_layout_logic_fixes, t_blue_only_maintenance):
+              t_boss_instant_burst, t_layout_logic_fixes, t_blue_only_maintenance,
+              t_stable_anti_leak_and_red_protection):
         f()
     print("全部通過")

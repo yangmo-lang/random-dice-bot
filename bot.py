@@ -82,8 +82,8 @@ BOSS_WARP_PX = 1200      # 左邊 y410–735＋橫路 x95–380 差這麼多（�
 BOSS_WARP_WAIT = 10.0    # 舊參數保留相容
 BOSS_GONE_PX = 1500     # boss 出生後左邊路線差異低於這個（加上橫路、出口也沒怪）= boss 沒了
 BOSS_FALLBACK = 15.0     # boss 回合開始幾秒還沒偵測到出場，就當作出來了（練習模式沒有背景圖）
-BOSS_KEEP_CHARGED = 3   # boss 前一回合留幾顆充滿的藍巨石（多的照常清小怪），boss 一出生立刻全灌死
-BOSS_KEEP_LATE = 5      # 45 回合後雙 boss：留 5 顆確保出生瞬間火力全開灌死
+BOSS_KEEP_CHARGED = 2   # boss 前一回合留幾顆充滿的藍巨石（依場上藍總數動態封頂，至少留藍清小怪）
+BOSS_KEEP_LATE = 4      # 45 回合後雙 boss：最多留 4 顆（至少留 1–2 顆清小怪，快漏怪時解除保留）
 BOSS_SHOT_SETTLE = 0.0  # 出生全灌模式不等結算緩衝（保留常數供測試／設定相容）
 KNIGHT_WAVES = (15,)    # 騎士在第幾回合（左上「回合 N」讀得到時用這個，比數 boss 準：中途開跑、出錯重來都不會亂）
 KNIGHT_BOSS_NO = (3,)   # 合作第幾隻 boss 是騎士（第 15 回合；2026-12-16 三場都一樣）
@@ -701,7 +701,7 @@ def _path_zones(img):
 def white_zones(img):
     """怪物底下的純白血量數字（白／淺灰、不偏色；路線的青白光不算），各區有幾個白點。
     left = 左邊直路 (x0–95, y60–800)、warp = 扭曲範圍那段 (左邊 y410–735 ＋ 中間橫路 x95–380)、
-    exit = 出口段 (x380–540, y372–450)。中間橫路 x160–380 只在沒有「回合 N」橫幅時才算。"""
+    exit = 警戒防漏段（無橫幅時提前到橫路中段 x280–540，離終點約 4 秒即可清怪；有橫幅時只看 x380–540）。"""
     ml = _white_mask(img, 60, 800, 0, 95)
     if wave_banner(img):
         band = int(_white_mask(img, 372, 450, 95, 160).sum())
@@ -709,7 +709,7 @@ def white_zones(img):
     else:
         mh = _white_mask(img, 372, 450, 95, 540)
         band = int(mh[:, :285].sum())
-        ex = int(mh[:, 285:].sum())
+        ex = int(mh[:, 185:].sum())     # x = 95 + 185 = 280 到 540：怪過橫路中段就判 leaking 立刻清場
     return {"left": int(ml.sum()), "warp": int(ml[350:675].sum()) + band, "band": band, "exit": ex}
 
 
@@ -823,18 +823,19 @@ def split_board(board):
 
 class TriggerWatch:
     """巨石觸發有沒有吃到：拖完 TRIG_CHECK 秒後那格還是「充滿的藍」＝沒觸發（被沉默 Silence／駭入 1x10 等）。
-    連續 TRIG_FAIL_N 次沒吃到 → 那對藍／紅暫停觸發 TRIG_BAN 秒（原本每秒重拖一次、迴圈也一直判成忙碌不休息）。"""
+    連續 TRIG_FAIL_N 次沒吃到 → 只暫停那對 (藍, 紅) 配對 TRIG_BAN 秒，不封鎖整顆紅巨石
+    （避免場上只剩 1 顆紅巨石時，因單次誤判把整張盤面鎖死 10 秒）。"""
 
     def __init__(self):
-        self.pending = {}     # 藍格 → (紅格, 拖的時間)
+        self.pending = {}     # 藍格 → (紅格, 拖的時間, both_charged)
         self.fails = {}       # 藍格 → 連續沒吃到幾次
-        self.ban = {}         # 格 → 暫停到的時間
+        self.ban = {}         # (藍格, 紅格) → 暫停到的時間
 
     def record(self, b, r, now, both_charged=False):
         self.pending[b] = (r, now, both_charged)
 
     def check(self, board, fresh, now):
-        """回傳這輪新暫停的 (藍, 紅/目標) 清單。"""
+        """回傳這輪新暫停的 (藍, 紅) 清單。"""
         out = []
         for b, item in list(self.pending.items()):
             r, t, both_charged = item
@@ -848,22 +849,25 @@ class TriggerWatch:
             dr = board[r]
             still_charged = d[0] == "boulder" and d[2] == "charged"
             if both_charged:
-                # 兩顆都是充滿藍時若觸發成功並發生 50% 換位，放電那顆會跑到 r；只有兩顆都仍充滿才算沒吃到
                 still_charged = still_charged and (dr[0] == "boulder" and dr[2] == "charged")
             if still_charged:
                 self.fails[b] = self.fails.get(b, 0) + 1
                 if self.fails[b] >= TRIG_FAIL_N:
-                    self.ban[b] = self.ban[r] = now + TRIG_BAN
+                    self.ban[(b, r)] = now + TRIG_BAN
                     self.fails[b] = 0
                     out.append((b, r))
             else:
                 self.fails[b] = 0
-        for i in [i for i, t in self.ban.items() if now > t]:
-            del self.ban[i]
+        for pair in [k for k, t in self.ban.items() if now > t]:
+            del self.ban[pair]
         return out
 
-    def banned(self):
+    def banned_pairs(self):
         return set(self.ban)
+
+    def banned(self):
+        """相容舊介面：回傳目前被暫停配對涉及的所有格子。"""
+        return {i for pair in self.ban for i in pair}
 
     def reset(self):
         self.pending.clear()
@@ -1001,11 +1005,10 @@ class WaveBossTracker:
 
     def trigger_boulders(self, img, board, fresh, banned, now, hold, boss_wave, keep,
                          allow_trigger=True, blue_only=False):
-        """依場上怪物與 boss 狀態決定並執行巨石觸發，回傳 (fired, acts)。
-        blue_only=True（維持期）：只讓藍巨石與藍巨石互觸發，完全不動紅巨石。"""
+        """依場上怪物與 boss 狀態決定並執行巨石觸發，回傳 (fired, acts)。"""
         fired = set()
         acts = []
-        on_field, in_warp, leaking = field(img, need_leaking=False) if BOULDER_TRIGGER else (False, False, False)
+        on_field, in_warp, leaking = field(img, need_leaking=hold) if BOULDER_TRIGGER else (False, False, False)
         if boss_wave and self.boss_out and self.boss_seen is not None and now - self.boss_seen < 0.5:
             on_field = True         # 剛偵測到 boss 露頭那瞬間直接放，不被 field() 的 1500 門檻擋掉
         self.boss_active = bool(boss_wave and self.boss_out and on_field)
@@ -1013,22 +1016,24 @@ class WaveBossTracker:
             self.out_since = None
         if BOULDER_TRIGGER and allow_trigger and on_field:
             # 場上沒怪就先別放（使用者 2026-12-16：有怪再放巨石技能）
-            # 只用這張圖真的看到的讀數觸發（沿用的舊讀數可能早就不是充滿電了），
-            # 同一顆藍巨石 TRIGGER_COOLDOWN 秒內不重複觸發（誤判充電時會整輪不睡、狂拖）
+            # 來源藍巨石必須是這張圖真的看到充滿電；目標紅巨石若因剛射雷射粉紅閃光暫時 unknown，
+            # 仍允許沿用 seen 記憶（不卡頓 1 秒），且 TriggerWatch 只暫停 (藍,紅) 配對不鎖死整顆紅。
             for b, r in self.tw.check(board, fresh, now):
                 acts.append(f"巨石觸發沒反應（被沉默？）：{self.fmt_cell(b)}／{self.fmt_cell(r)} 暫停 {TRIG_BAN:.0f} 秒")
             active_ban = {i for i, t in banned.items() if now <= t} if isinstance(banned, dict) else set(banned)
-            base_ban = active_ban | self.tw.banned() | (set(board) - fresh)
             cd = BOSS_TRIGGER_COOLDOWN if (boss_wave and self.boss_out) else TRIGGER_COOLDOWN
-            no_trig = base_ban | {i for i, t in self.trig_at.items() if now - t < cd}
-            # 剛放電的藍巨石不排除出目標格（base_ban），讓下一輪其他滿藍可立刻拖到它身上連發
-            moves = plan_boulders_all(board, no_trig, blue_only=blue_only, dst_ban=base_ban)
-            if hold:
-                # boss 前：留 keep 顆充滿的，多的照常清小怪；快漏出口時仍放 1 顆防漏
+            no_src = active_ban | (set(board) - fresh) | {i for i, t in self.trig_at.items() if now - t < cd}
+            no_dst = active_ban | {i for i in set(board) - fresh if kind(board[i]) != "boulder_red"}
+            moves = plan_boulders_all(board, no_src, blue_only=blue_only, dst_ban=no_dst,
+                                      ban_pairs=self.tw.banned_pairs())
+            if hold and not leaking:
+                # boss 前且怪還沒過橫路中段：動態封頂保留數（至少留 1–2 顆藍清小怪，絕不因藍少而鎖死）；
+                # 一旦怪越過橫路中段（leaking=True）立刻解除保留優先保命！
+                total_blues = sum(1 for d in board.values() if d[0] == "boulder" and d[2] in ("blue", "charged"))
+                eff_keep = min(keep, max(1, total_blues - 2)) if total_blues >= 4 else min(keep, max(0, total_blues - 1))
                 charged = sum(1 for i, d in board.items()
-                              if i not in no_trig and d[0] == "boulder" and d[2] == "charged")
-                allow_n = max(1 if leaking else 0, charged - keep)
-                moves = moves[:allow_n]
+                              if i not in no_src and d[0] == "boulder" and d[2] == "charged")
+                moves = moves[:max(0, charged - eff_keep)]
             if boss_wave and not self.boss_out:
                 self.out_since = None
                 moves = []              # boss 回合、boss 還沒出來：全部留著，絕不空放
@@ -1039,7 +1044,7 @@ class WaveBossTracker:
                     self.boss_fired_at = now
             elif in_warp or leaking:
                 self.out_since = None
-                # 小怪在扭曲範圍內（傷害 180%）或快漏到出口：能放的全放（使用者 2026-12-16：一直漏怪）
+                # 小怪在扭曲範圍內（傷害 180%）或已過橫路中段快到出口：能放的全放
                 pass
             else:
                 # 怪還沒走到扭曲範圍：先留著等它進範圍；等 MINION_WAIT_WARP 秒還沒進，才一次一顆、間隔 MINION_TRIGGER_GAP 秒
@@ -1068,15 +1073,14 @@ class WaveBossTracker:
 
 TRIG_CHECK = 0.4     # 拖完幾秒看有沒有觸發（實機練習：0.4 秒後 5/6 次已不是充滿）
 TRIG_FAIL_N = 2      # 連續幾次沒吃到才暫停
-TRIG_BAN = 10.0      # 暫停幾秒
+TRIG_BAN = 5.0       # 暫停該配對幾秒（不封整顆紅，縮為 5 秒更快恢復）
 
 
-def plan_boulders_all(board, ban=(), blue_only=False, dst_ban=None):
+def plan_boulders_all(board, ban=(), blue_only=False, dst_ban=None, ban_pairs=()):
     """所有充滿的藍巨石配對觸發：
-    - blue_only=False（排版期）：各配一顆不同的紅巨石（點數高的紅優先）。
-    - blue_only=True（維持期）：只讓藍巨石與藍巨石互觸發，完全不動紅巨石；
-      優先配未充滿的藍巨石（其次其他充滿的藍），並避開同點數 < 7 防止誤合成。
-    ban = 來源封鎖格；dst_ban = 目標封鎖格（預設同 ban，傳入 base_ban 時允許剛放電的藍當目標）。"""
+    - blue_only=False（標準規則）：各配一顆不同的紅巨石（點數高的紅優先，7 點紅一次打 7 隻）。
+    - blue_only=True（保留選配）：只配藍巨石。
+    ban = 來源封鎖格；dst_ban = 目標封鎖格；ban_pairs = 被暫停的 (來源, 目標) 配對。"""
     if dst_ban is None:
         dst_ban = ban
     # 高點數藍巨石充電較快：只放 1 顆時先放高點藍，避免高點藍滿電閒置浪費充能時間
@@ -1093,7 +1097,8 @@ def plan_boulders_all(board, ban=(), blue_only=False, dst_ban=None):
             if b in used:
                 continue
             d = board[b]
-            ok = [t for t in targets if t != b and t not in used and (d[1] == 7 or board[t][1] != d[1])]
+            ok = [t for t in targets if t != b and t not in used and (b, t) not in ban_pairs
+                  and (d[1] == 7 or board[t][1] != d[1])]
             if not ok:
                 continue
             t = ok[0]
@@ -1105,7 +1110,7 @@ def plan_boulders_all(board, ban=(), blue_only=False, dst_ban=None):
                   key=lambda i: -board[i][1])
     for b in blues:
         d = board[b]
-        ok = [r for r in reds if BOULDER_SAME_PIP_OK or board[r][1] != d[1] or d[1] == 7]
+        ok = [r for r in reds if (b, r) not in ban_pairs and (BOULDER_SAME_PIP_OK or board[r][1] != d[1] or d[1] == 7)]
         if not ok:
             continue
         r = ok[0]
@@ -1146,11 +1151,20 @@ def plan_joker(board, fodder, need, ban=()):
     return None
 
 
+def kept_red_boulders(board):
+    """保護紅巨石：當場上紅巨石 ≤ 2 顆時絕不魔劍清除／分解／合成掉，避免失去所有巨石技能觸發目標。"""
+    if not BOULDER_TRIGGER:
+        return set()
+    reds = {i for i, d in board.items() if kind(d) == "boulder_red"}
+    return reds if len(reds) <= 2 else set()
+
+
 def plan_merge(board, fodder):
-    """只合材料骰；版面骰不動。"""
+    """只合材料骰；版面骰與最後保留的紅巨石不動。"""
     rank = {k: n for n, k in enumerate(FODDER_ORDER)}
+    keep_r = kept_red_boulders(board)
     best = None
-    for a, b in itertools.combinations(sorted(fodder), 2):
+    for a, b in itertools.combinations(sorted(fodder - keep_r), 2):
         da, db = board[a], board[b]
         if da[0] == "joker" or kind(da) != kind(db) or da[1] != db[1] or da[1] >= 7:
             continue
@@ -1227,7 +1241,7 @@ def pick_sword_victim(board, fodder, keepers=None, all_fodder=None):
         all_fodder = f2 if all_fodder is None else all_fodder
     if only_swords_left(board, all_fodder):   # 其他都排好了 → 魔劍自己當主人，點數減半到 1 點後消失
         return min(fodder, key=lambda i: board[i][1], default=None)   # fodder 可能被這輪觸發的格子扣光
-    skip = kept_transfers(board, keepers) | kept_swords(board, keepers, all_fodder)
+    skip = kept_transfers(board, keepers) | kept_swords(board, keepers, all_fodder) | kept_red_boulders(board)
     cand = [i for i in fodder if i not in skip
             and board[i][0] not in ("empty", "blocked", "joker")]  # 小丑不當魔劍主人
     pri = [i for i in cand if i in PRIORITY_CELLS and board[i][1] >= 2]
@@ -1260,7 +1274,7 @@ def pick_decompose(board, fodder, keepers=None, all_fodder=None):
         k2, f2, _ = split_board(board)
         keepers = k2 if keepers is None else keepers
         all_fodder = f2 if all_fodder is None else all_fodder
-    keep_t = kept_transfers(board, keepers) | kept_swords(board, keepers, all_fodder)
+    keep_t = kept_transfers(board, keepers) | kept_swords(board, keepers, all_fodder) | kept_red_boulders(board)
     cand = [i for i in fodder if board[i][0] not in ("empty", "blocked") and i not in keep_t]
     pri = [i for i in cand if i in PRIORITY_CELLS]
     if pri:
