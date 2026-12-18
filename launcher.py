@@ -350,9 +350,11 @@ class App:
             self.write("秒數要是數字\n", "bad")
             return
         script = make(int(secs) if secs.is_integer() else secs)
+        if script[0] == "bot.py" and d[0] == "巨扭":
+            script[0] = "juniu.py"      # 巨扭用專用主程式（維持期、斷線恢復），參數照傳
         args = [sys.executable, "-X", "utf8", "-u"] + script
         env = dict(os.environ, RDBOT_DECK=d[1], PYTHONIOENCODING="utf-8")
-        if self.dash_var.get() and script[0] in ("bot.py", "trial.py") and "--dry" not in script:
+        if self.dash_var.get() and script[0] in ("bot.py", "juniu.py", "trial.py") and "--dry" not in script:
             self.open_dash(auto=True)
         self.write(f"\n━━ {title}｜牌組 {d[0]} ━━\n", "head")
         flags = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0

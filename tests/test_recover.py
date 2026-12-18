@@ -1,0 +1,181 @@
+"""recover.Watchdog 的 mock 測試：假 ldconsole／adb／假時鐘，不碰模擬器。
+執行：OPENBLAS_NUM_THREADS=1 python -X utf8 tests/test_recover.py"""
+import os
+import sys
+
+import numpy as np
+
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
+import recover
+
+
+class Clock:
+    def __init__(self):
+        self.t = 1000.0
+
+    def now(self):
+        return self.t
+
+    def sleep(self, s):
+        self.t += s
+
+
+class FakeBackend:
+    def __init__(self, clock):
+        self.clk = clock
+        self.alive = True
+        self.running = True
+        self.booted_after = 0.0       # launch 後幾秒才 boot_completed
+        self.launched_at = None
+        self.calls = []
+        self.front = True
+        self.moving = False           # adb 截圖畫面有沒有在動（True = 只是視窗擷取卡住）
+
+    def adb_alive(self, timeout=5):
+        self.calls.append("probe")
+        return self.alive
+
+    def adb_moving(self):
+        self.calls.append("adb_moving")
+        return self.moving
+
+    def shell(self, cmd):
+        self.calls.append("shell:" + ("LAUNCH" if cmd == recover.soul.LAUNCH else cmd))
+
+    def ld_running(self):
+        return self.running
+
+    def ld_quit(self):
+        self.calls.append("quit")
+        self.running = False
+
+    def ld_launch(self):
+        self.calls.append("launch")
+        self.running = True
+        self.alive = True
+        self.launched_at = self.clk.now()
+
+    def adb_connect(self):
+        self.calls.append("connect")
+
+    def booted(self):
+        return self.launched_at is not None and self.clk.now() - self.launched_at >= self.booted_after
+
+    def game_in_front(self):
+        return self.front
+
+    def reset_capture(self):
+        self.calls.append("reset_capture")
+
+
+def make():
+    clk = Clock()
+    be = FakeBackend(clk)
+    logs = []
+    wd = recover.Watchdog(log=logs.append, backend=be, clock=clk.now, sleep=clk.sleep)
+    return clk, be, logs, wd
+
+
+def frame(k):
+    img = np.zeros((960, 540, 3), np.uint8)
+    img[::8, ::8] = k % 250
+    return img
+
+
+def run(clk, wd, seconds, battle=True, frozen=False, step=1.0):
+    """跑 seconds 秒，每秒一輪；frozen 時送同一張圖。"""
+    fixed = frame(7)
+    for _ in range(int(seconds / step)):
+        clk.t += step
+        wd.tick(fixed if frozen else frame(int(clk.t)), battle)
+
+
+def check(name, cond):
+    print(("通過 " if cond else "失敗 ") + name)
+    if not cond:
+        raise SystemExit(1)
+
+
+def t_freeze_adb_alive():
+    clk, be, logs, wd = make()
+    run(clk, wd, 10)                       # 正常有動畫
+    run(clk, wd, 35, frozen=True)
+    check("凍結+adb 活：force-stop 後叫起遊戲、不重開雷電",
+          any("force-stop" in x for x in be.calls) and "shell:LAUNCH" in be.calls and "quit" not in be.calls
+          and wd.n_game == 1 and wd.n_ld == 0)
+
+
+def t_freeze_adb_dead():
+    clk, be, logs, wd = make()
+    run(clk, wd, 5)
+    be.alive = False
+    run(clk, wd, 35, frozen=True)
+    check("凍結+adb 死：重開雷電（quit→launch→LAUNCH→reset_capture）",
+          wd.n_ld == 1 and be.calls.index("quit") < be.calls.index("launch")
+          and "shell:LAUNCH" in be.calls and be.calls[-1] == "reset_capture")
+
+
+def t_adb_three_fails():
+    clk, be, logs, wd = make()
+    be.alive = False
+    # 每秒畫面都在動，只有 adb 探測失敗：60、120、180 秒三次
+    run(clk, wd, 125)
+    check("adb 連 2 次失敗還不重開", wd.n_ld == 0 and wd.n_adb == 2)
+    run(clk, wd, 60)
+    check("adb 連 3 次失敗：重開雷電", wd.n_ld == 1 and "quit" in be.calls)
+
+
+def t_ld_not_running():
+    clk, be, logs, wd = make()
+    be.running = False
+    run(clk, wd, 65)
+    check("雷電沒在跑：只 launch、不 quit", wd.n_ld == 1 and "launch" in be.calls and "quit" not in be.calls)
+
+
+def t_limit():
+    clk, be, logs, wd = make()
+    for _ in range(3):
+        be.alive = False
+        wd.restart_ld("測試")
+        clk.t += 600
+    check("3 次都執行", wd.n_ld == 3)
+    be.alive = False
+    before = list(be.calls)
+    run(clk, wd, 400, frozen=True)        # 凍結 + adb 死，但已達上限
+    check("1 小時超過 3 次：不再重開、有記 log", wd.n_ld == 3 and "quit" not in be.calls[len(before):]
+          and any("不再處理" in m for m in logs))
+    n = len(logs)
+    run(clk, wd, 100, frozen=True)        # 10 分鐘內不重複洗 log
+    clk.t += 3700                         # 1 小時後恢復
+    run(clk, wd, 40, frozen=True)
+    check("滿 1 小時後可再重開", wd.n_ld == 4)
+
+
+def t_away():
+    clk, be, logs, wd = make()
+    be.front = False
+    run(clk, wd, 100, battle=False)
+    check("遊戲不在前景 >60 秒：叫回", be.calls.count("shell:LAUNCH") == 1)
+
+
+def t_freeze_capture_stuck():
+    clk, be, logs, wd = make()
+    run(clk, wd, 5)
+    be.moving = True
+    run(clk, wd, 35, frozen=True)
+    check("凍結但 adb 畫面在動：只重抓視窗，不關遊戲、不重開雷電",
+          "reset_capture" in be.calls and not any("force-stop" in x for x in be.calls)
+          and wd.n_game == 0 and wd.n_ld == 0 and wd.n_cap == 1)
+
+
+def t_no_false_freeze():
+    clk, be, logs, wd = make()
+    run(clk, wd, 100, battle=False, frozen=True)       # 大廳畫面靜止不算凍結
+    check("非對戰靜止畫面不判凍結", wd.n_game == 0 and wd.n_ld == 0)
+
+
+if __name__ == "__main__":
+    for f in (t_freeze_adb_alive, t_freeze_adb_dead, t_adb_three_fails, t_ld_not_running, t_limit,
+              t_away, t_no_false_freeze, t_freeze_capture_stuck):
+        f()
+    print("全部通過")

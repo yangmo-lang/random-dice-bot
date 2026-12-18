@@ -1,0 +1,249 @@
+"""斷線／當機恢復：主迴圈每輪呼叫 Watchdog.tick(img, in_battle_now)。
+
+偵測：
+1. 畫面凍結：對戰中畫面一定有動畫。縮小圖雜湊連續 FREEZE_SEC 秒完全不變 → 探測 adb：
+   有回應：再用 adb 隔 1 秒截兩張，有變 = 只是視窗擷取卡住（重抓視窗）、沒變 = 遊戲當住（force-stop 再叫起）；
+   沒回應 = 重開雷電。
+2. adb 探測：每 PROBE_EVERY 秒 `echo ok`，連續 PROBE_FAILS 次失敗 → 重開雷電。
+   （視窗擷取在 Android 當掉時照樣有圖，不能只靠截圖成敗判斷。）
+3. 雷電沒在跑 → 啟動雷電。
+4. 遊戲不在前景超過 AWAY_SEC 秒 → 叫回遊戲。
+限制：1 小時內最多重開雷電 MAX_RESTARTS 次，超過只記 log、每 10 分鐘再檢查。
+"""
+import subprocess
+import time
+
+import core as c
+import soul
+
+LD_AUTO_RESTART = True
+FREEZE_SEC = 30.0        # 對戰中畫面完全不變幾秒算凍結
+PROBE_EVERY = 60.0       # adb 探測間隔
+PROBE_TIMEOUT = 5.0
+PROBE_FAILS = 3          # 連續幾次失敗就重開雷電
+AWAY_SEC = 60.0          # 遊戲不在前景幾秒就叫回
+FRONT_EVERY = 30.0       # 離開對戰畫面時多久查一次前景
+MAX_RESTARTS = 3         # 每小時最多重開雷電幾次
+RESTART_WINDOW = 3600.0
+LIMIT_RECHECK = 600.0    # 超過上限後多久再檢查
+QUIT_WAIT = 10.0
+BOOT_TIMEOUT = 180.0
+BOOT_POLL = 3.0
+AFTER_BOOT_WAIT = 10.0
+GAME_PKG = "com.percent.royaldice"
+
+
+class Backend:
+    """真的去碰雷電／adb 的函式都集中在這裡，測試時換成假的。"""
+
+    def adb_alive(self, timeout=PROBE_TIMEOUT):
+        try:
+            return b"ok" in c._service("shell:echo ok", timeout=timeout)
+        except (OSError, ValueError):
+            return False
+
+    def adb_moving(self):
+        """用 adb（不經過視窗）隔 1 秒截兩張，畫面有變 = 遊戲其實在動，是視窗擷取卡住。
+        adb 截圖每張會漏雷電約 2.3 MB，只在疑似凍結時用兩張。截不到回 None。"""
+        try:
+            a = c.screencap_raw()[::8, ::8].copy()
+            time.sleep(1.0)
+            b = c.screencap_raw()[::8, ::8]
+            return bool((a != b).any())
+        except (OSError, ValueError):
+            return None
+
+    def shell(self, cmd):
+        c.shell(cmd)
+
+    def ld_running(self):
+        try:
+            out = subprocess.run([c.LDCONSOLE, "isrunning", "--index", str(c.LD_INDEX)],
+                                 capture_output=True, timeout=15, creationflags=c.NOWIN)
+            return out.stdout.decode("utf-8", "replace").strip().lower() == "running"
+        except (OSError, subprocess.SubprocessError):
+            return True      # 查不到就當作在跑，免得誤殺
+
+    def ld_quit(self):
+        subprocess.run([c.LDCONSOLE, "quit", "--index", str(c.LD_INDEX)],
+                       capture_output=True, timeout=60, creationflags=c.NOWIN)
+
+    def ld_launch(self):
+        subprocess.run([c.LDCONSOLE, "launch", "--index", str(c.LD_INDEX)],
+                       capture_output=True, timeout=60, creationflags=c.NOWIN)
+
+    def adb_connect(self):
+        c.reconnect()
+
+    def booted(self):
+        try:
+            return c._service("shell:getprop sys.boot_completed", timeout=5).decode(errors="replace").strip() == "1"
+        except (OSError, ValueError):
+            return False
+
+    def game_in_front(self):
+        """查不到就當作是，免得誤判亂開。"""
+        try:
+            out = c._service("shell:dumpsys window | grep mCurrentFocus").decode("utf-8", "replace")
+        except OSError:
+            return True
+        return "royaldice" in out or not out.strip()
+
+    def reset_capture(self):
+        c.reset_capture()
+
+
+class Watchdog:
+    def __init__(self, log=print, backend=None, clock=time.time, sleep=time.sleep):
+        self._log = log
+        self.b = backend or Backend()
+        self.now = clock
+        self.sleep = sleep
+        t = clock()
+        self.last_hash = None
+        self.last_change = t
+        self.battle_at_change = False
+        self.next_probe = t + PROBE_EVERY
+        self.fails = 0
+        self.away_since = None
+        self.next_front = 0.0
+        self.restarts = []          # 重開雷電的時間
+        self.limit_until = 0.0
+        self.limit_logged = False
+        self.n_ld = self.n_game = self.n_adb = self.n_cap = 0
+
+    def log(self, msg):
+        self._log(time.strftime("%H:%M:%S") + " " + msg)
+
+    def summary(self):
+        return (f"重開雷電 {self.n_ld}、重開遊戲 {self.n_game}、adb 無回應 {self.n_adb}、"
+                f"重抓視窗 {self.n_cap}")
+
+    # ---- 主入口 ----
+    def tick(self, img, in_battle_now):
+        t = self.now()
+        h = hash(img[::8, ::8].tobytes()) if img is not None else None
+        if h != self.last_hash:
+            self.last_hash, self.last_change = h, t
+            self.battle_at_change = bool(in_battle_now)
+        if t < self.limit_until:
+            return           # 重開上限：先不處理，等下次檢查
+        # 1. 凍結
+        if self.battle_at_change and t - self.last_change >= FREEZE_SEC:
+            self.log(f"畫面凍結超過 {int(t - self.last_change)} 秒，探測 adb")
+            self.last_change = t
+            if self.b.adb_alive():
+                if self.b.adb_moving():
+                    # 誤判保護：Android 畫面在動，只是視窗擷取拿到舊圖 → 重抓視窗，不要關遊戲（會掉整場）
+                    self.n_cap += 1
+                    self.log("adb 截圖畫面有在動：是視窗擷取卡住，重新抓雷電視窗（不關遊戲）")
+                    self.b.reset_capture()
+                    return
+                self.log("adb 有回應、畫面也不動：遊戲當住，強制關閉後重新叫起")
+                self._relaunch_game()
+            else:
+                self.n_adb += 1
+                self.log("adb 無回應：重開雷電")
+                self.restart_ld("畫面凍結且 adb 無回應")
+            return
+        # 2./3. adb 探測與雷電是否在跑
+        if t >= self.next_probe:
+            self.next_probe = t + PROBE_EVERY
+            if not self.b.ld_running():
+                self.log("雷電沒在跑：啟動雷電")
+                self.restart_ld("雷電沒在跑", quit_first=False)
+                return
+            if self.b.adb_alive():
+                self.fails = 0
+            else:
+                self.fails += 1
+                self.n_adb += 1
+                self.log(f"adb 無回應（連續第 {self.fails} 次）")
+                if self.fails >= PROBE_FAILS:
+                    self.restart_ld(f"adb 連續 {self.fails} 次無回應")
+                    return
+        # 4. 前景
+        if in_battle_now:
+            self.away_since = None
+        elif t >= self.next_front:
+            self.next_front = t + FRONT_EVERY
+            if self.b.game_in_front():
+                self.away_since = None
+            elif self.away_since is None:
+                self.away_since = t
+            elif t - self.away_since > AWAY_SEC:
+                self.log(f"遊戲不在前景超過 {int(AWAY_SEC)} 秒，重新叫回遊戲")
+                self.b.shell(soul.LAUNCH)
+                self.away_since = None
+
+    def capture_failed(self, err):
+        """截圖丟例外（雷電關了、adb 斷了）：馬上查一次雷電與 adb，免得主程式一直重來。"""
+        self.log(f"截圖失敗：{err}")
+        t = self.now()
+        if t < self.limit_until:
+            self.sleep(3)
+            return
+        if not self.b.ld_running():
+            self.log("雷電沒在跑：啟動雷電")
+            self.restart_ld("雷電沒在跑", quit_first=False)
+        else:
+            self.sleep(3)
+
+    # ---- 動作 ----
+    def _relaunch_game(self):
+        self.n_game += 1
+        try:
+            self.b.shell(f"am force-stop {GAME_PKG}")
+            self.sleep(2)
+            self.b.shell(soul.LAUNCH)
+        except (OSError, subprocess.SubprocessError) as e:
+            self.log(f"重開遊戲失敗：{e}")
+        self.last_change = self.now()
+        self.away_since = None
+
+    def restart_ld(self, reason, quit_first=True):
+        """重開（或啟動）雷電並等開機、叫起遊戲。回傳是否執行。"""
+        t = self.now()
+        self.restarts = [x for x in self.restarts if t - x < RESTART_WINDOW]
+        if not LD_AUTO_RESTART:
+            self.log(f"需要重開雷電（{reason}），但 LD_AUTO_RESTART 關閉，只記錄")
+            self.limit_until = t + LIMIT_RECHECK
+            return False
+        if len(self.restarts) >= MAX_RESTARTS:
+            self.log(f"需要重開雷電（{reason}），但 1 小時內已重開 {len(self.restarts)} 次，"
+                     f"不再處理，{int(LIMIT_RECHECK // 60)} 分鐘後再檢查")
+            self.limit_until = t + LIMIT_RECHECK
+            return False
+        self.restarts.append(t)
+        self.n_ld += 1
+        self.log(f"{'重開' if quit_first else '啟動'}雷電（{reason}）")
+        try:
+            if quit_first:
+                self.b.ld_quit()
+                self.sleep(QUIT_WAIT)
+            self.b.ld_launch()
+            t0 = self.now()
+            ok = False
+            while self.now() - t0 < BOOT_TIMEOUT:
+                self.b.adb_connect()
+                if self.b.booted():
+                    ok = True
+                    break
+                self.sleep(BOOT_POLL)
+            if not ok:
+                self.log(f"等了 {int(BOOT_TIMEOUT)} 秒雷電仍未開機完成，仍繼續嘗試叫起遊戲")
+            else:
+                self.log("雷電開機完成")
+            self.sleep(AFTER_BOOT_WAIT)
+            self.b.shell(soul.LAUNCH)
+            self.b.reset_capture()
+        except (OSError, subprocess.SubprocessError) as e:
+            self.log(f"重開雷電過程出錯：{e}")
+        t = self.now()
+        self.last_change = t
+        self.last_hash = None
+        self.fails = 0
+        self.away_since = None
+        self.next_probe = t + PROBE_EVERY
+        self.log("雷電恢復流程結束")
+        return True

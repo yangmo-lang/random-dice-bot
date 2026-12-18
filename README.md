@@ -8,7 +8,11 @@
 ## 內容
 | 檔案 | 作用 |
 |---|---|
-| `bot.py` | 主迴圈：辨識盤面 → 巨石觸發／召喚／合成／分解／魔劍／升級 |
+| `bot.py` | 通用主迴圈：辨識盤面 → 巨石觸發／召喚／合成／分解／魔劍／升級（月劍魂、月劍扭用） |
+| `juniu.py` | 巨扭專用主程式（長時間掛機）：重用 bot.py 的辨識與規劃，拿掉卡魂／轉換／養魔劍，排好後進維持期（只留巨石觸發與 boss），45 回合後錄影到 `logs/late/`。啟動器選巨扭時跑這支 |
+| `recover.py` | 斷線／當機恢復 `Watchdog`：畫面凍結、adb 無回應、雷電沒在跑、遊戲不在前景 → 重開遊戲或雷電（bot.py、juniu.py 每輪呼叫） |
+| `sim.py` | 離線模擬器：拿錄影資料夾（如 `mon4/`）的畫面當截圖、虛擬時鐘，跑 juniu 或 bot 主迴圈，不碰雷電、不連 adb |
+| `tests/` | 離線測試（`test_recover.py`、`test_juniu.py`），不碰模擬器 |
 | `core.py` | ADB、點擊（常駐 `monkey`，2 ms）、截圖（直接擷取雷電視窗，13 ms、不漏記憶體） |
 | `vision.py`、`pips.py` | 模板比對辨識骰子種類與點數 |
 | `soul.py` | 卡魂（月劍魂）：魂數辨識、挑目標、切出遊戲 |
@@ -28,7 +32,9 @@
 ```powershell
 pip install numpy pillow scipy psutil
 python -X utf8 launcher.py          # 或雙擊 啟動器.bat
-python -X utf8 bot.py --deck 巨扭    # 直接跑
+python -X utf8 juniu.py             # 巨扭專用主程式（直接跑）
+python -X utf8 bot.py --deck 月劍魂  # 其他牌組用通用主程式
+python -X utf8 sim.py compare mon4  # 離線模擬：用錄影比較 juniu 與 bot 的 boss 判斷
 ```
 需求：雷電 9、ADB 偵錯開啟本地連線（`127.0.0.1:5555`）、**雷電視窗保持 100% 大小**（畫面 540×960，不要最小化），否則截圖退回 ADB，雷電主機端會慢慢漏記憶體。
 

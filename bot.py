@@ -28,6 +28,7 @@ import core as c
 from vision import Classifier
 from dash import Dash
 import soul
+import recover
 
 # ===== 規則設定 =====
 # 巨扭是合作打法：自己只負責排版面，升 7 點交給隊友用暗殺「殺」。
@@ -255,7 +256,8 @@ def health(ticks, since, errors_box):
     lower_priority()                 # 雷電可能重開過，再套一次
     st = dict(c.STATS)
     msg = (f"健康：每秒 {ticks / max(1e-6, now - since):.1f} 輪｜截圖 視窗 {st['window']}、adb {st['adb']}"
-           f"｜視窗還原 {st['restored']}、調大小 {st.get('resized', 0)}｜出錯重來 {errors_box[0]}")
+           f"｜視窗還原 {st['restored']}、調大小 {st.get('resized', 0)}｜出錯重來 {errors_box[0]}"
+           f"｜恢復：{WD.summary() if WD else '無'}")
     try:
         import psutil
         ld = sum(p.memory_info().private for p in psutil.process_iter(["name"])
@@ -276,13 +278,7 @@ def health(ticks, since, errors_box):
 HEALTH_ADB_WARN = {}
 
 
-def game_in_front():
-    """遊戲是不是在前景（閃退、被切到桌面時是 False）。查不到就當作是，免得誤判亂開。"""
-    try:
-        out = c._service("shell:dumpsys window | grep mCurrentFocus").decode("utf-8", "replace")
-    except OSError:
-        return True
-    return "royaldice" in out or not out.strip()
+WD = None    # 斷線／當機恢復（recover.Watchdog）；模組層級，出錯重來時沿用同一個，計數與重開次數限制才不會歸零
 
 
 def in_battle(img):
@@ -693,7 +689,7 @@ def main():
     dash = None if args.dry else Dash(WANT, ZH, COLOR_ZH)
     paused = False
     done_since = None      # 版面全對從什麼時候開始（STOP_WHEN_DONE 用）
-    ticks, health_at, focus_at, away_since = 0, time.time(), 0.0, None
+    ticks, health_at = 0, time.time()
     errors_box = ERRORS
     off = 0                # 連續幾張不是對戰畫面
     wave_raw, wave_n, wave_state = None, 0, None   # 這張圖讀到的回合類型、連續幾張、確定的類型
@@ -710,13 +706,28 @@ def main():
     import restart_practice
     c.force_layout("practice" if restart_practice.screen_state(first) == "practice" else "coop")
     print(f"盤面座標：{'練習' if c.ROWS_Y == c.ROWS_Y_PRACTICE else '合作'} {c.ROWS_Y}", flush=True)
+    global WD
+    if WD is None and not args.dry:
+        WD = recover.Watchdog(log=lambda m: print(m, flush=True))
     while True:
-        img = c.screencap()
+        try:
+            img = c.screencap()
+        except OSError as e:
+            if WD is None or args.dry:
+                raise
+            WD.capture_failed(e)         # 雷電關了就啟動；否則等一下再試，連續失敗才由例外外殼接手
+            try:
+                img = c.screencap()
+            except OSError:
+                raise e
         ticks += 1
         if not args.dry and time.time() - health_at >= HEALTH_EVERY:
             health_at = health(ticks, health_at, errors_box)
             ticks = 0
-        off = 0 if (args.dry or in_battle(img)) else off + 1
+        battle_now = args.dry or in_battle(img)
+        if WD is not None and not args.dry:
+            WD.tick(img, battle_now)     # 斷線／當機恢復（含暫停分支；需要時會在裡面阻塞處理）
+        off = 0 if battle_now else off + 1
         if off >= 3 or (paused and off):      # 特效偶爾蓋住 SP 圖示 → 連 3 張都不是才算離開對戰
             if not paused:
                 print(time.strftime("%H:%M:%S"), "不在對戰畫面，暫停動作", flush=True)
@@ -725,17 +736,6 @@ def main():
             if not args.dry and popup_ok(img):
                 c.tap(*POPUP_OK)
                 print(time.strftime("%H:%M:%S"), "按掉「通知」對話框（確認）", flush=True)
-            if not args.dry and time.time() - focus_at > 30:
-                focus_at = time.time()
-                if game_in_front():
-                    away_since = None
-                elif away_since is None:
-                    away_since = time.time()
-                elif time.time() - away_since > 60:
-                    # 遊戲閃退或被切走超過 1 分鐘 → 叫回來（跟點桌面圖示一樣的方式）
-                    c.shell(soul.LAUNCH)
-                    print(time.strftime("%H:%M:%S"), "遊戲不在前景超過 60 秒，重新叫回遊戲", flush=True)
-                    away_since = None
             if args.seconds and time.time() - start > args.seconds:
                 break
             time.sleep(2.0)

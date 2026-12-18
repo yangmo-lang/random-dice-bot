@@ -260,6 +260,18 @@ def screencap_window():
     return _WIN.grab()
 
 
+def reset_capture():
+    """雷電重開後：丟掉舊視窗 hwnd 快取（下次擷取重找視窗並重新調大小）、關掉舊的 monkey 連線。"""
+    global _WIN
+    _WIN = None
+    _MONKEY.close()
+    _MONKEY.dead_until = 0.0
+    try:
+        reconnect()
+    except Exception:
+        pass
+
+
 STATS = {"window": 0, "adb": 0, "restored": 0, "resized": 0, "win_err": ""}
 
 
