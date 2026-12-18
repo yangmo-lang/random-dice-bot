@@ -1,0 +1,48 @@
+{
+  "name": "月劍扭（二月三扭）",
+  "說明": "月亮開特性：2/4/6 顆月觸發額外增益，這版 2 月 3 扭。H=聖劍（金色天上聖劍也算） L=月 W=扭曲 P=狙擊鏡 X=雪球，自己視角。",
+  "strategy": "layout",
+  "dice": [
+    "holysword",
+    "moon",
+    "warp",
+    "scope",
+    "snowball"
+  ],
+  "layout": [
+    "P H W X W",
+    "H L H L H",
+    "W H P H P"
+  ],
+  "zh": {
+    "holysword": "聖劍",
+    "moon": "月",
+    "warp": "扭曲",
+    "scope": "狙擊",
+    "snowball": "雪球"
+  },
+  "codes": {
+    "H": "holysword",
+    "L": "moon",
+    "W": "warp",
+    "P": "scope",
+    "X": "snowball"
+  },
+  "settings": {
+    "BOULDER_TRIGGER": false,
+    "SWORD_CLEAR": false,
+    "KEEP_TRANSFERS": 0,
+    "SOUL_DUPE": false,
+    "UPGRADE_ORDER": [
+      0,
+      1,
+      2,
+      3
+    ],
+    "DECOMPOSE": true,
+    "PRIORITY_CELLS": [
+      10
+    ],
+    "STOP_WHEN_DONE": true
+  }
+}

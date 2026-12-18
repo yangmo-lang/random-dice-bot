@@ -1,0 +1,18 @@
+# 錄影、截圖、log、實驗輸出（含玩家暱稱、很大）
+mon/
+mon2/
+mon3/
+mon4/
+coop_cap/
+manual_cut/
+trial/
+logs/
+soul_digits/
+soul_test/
+dash/state.json
+dash/screen.png
+*.log
+now*.png
+__pycache__/
+*.pyc
+.claude/

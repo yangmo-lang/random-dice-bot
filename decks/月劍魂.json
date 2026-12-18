@@ -1,0 +1,47 @@
+{
+  "name": "月劍魂",
+  "說明": "排版面後卡魂（搜魂 bug，限 2 人以上合作）。H=聖劍（金色天上聖劍也算） L=月 S=搜魂 X=雪球 P=狙擊鏡，自己視角。草稿：骰子順序、升級順序待練習模式確認。",
+  "strategy": "layout",
+  "dice": [
+    "holysword",
+    "moon",
+    "soul",
+    "snowball",
+    "scope"
+  ],
+  "layout": [
+    "H P S H X",
+    "L S L H L",
+    "H P H P H"
+  ],
+  "zh": {
+    "holysword": "聖劍",
+    "moon": "月",
+    "soul": "搜魂",
+    "snowball": "雪球",
+    "scope": "狙擊"
+  },
+  "codes": {
+    "H": "holysword",
+    "L": "moon",
+    "S": "soul",
+    "X": "snowball",
+    "P": "scope"
+  },
+  "settings": {
+    "BOULDER_TRIGGER": false,
+    "SWORD_CLEAR": false,
+    "KEEP_TRANSFERS": 0,
+    "UPGRADE_ORDER": [
+      0,
+      1,
+      2,
+      4
+    ],
+    "DECOMPOSE": true,
+    "SOUL_DUPE": true,
+    "SOUL_DUPE_AT": 15,
+    "SOUL_CUT_DELAY": 1.35,
+    "SOUL_MIN_RECEIVERS": 1
+  }
+}

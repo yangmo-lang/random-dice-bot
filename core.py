@@ -1,0 +1,401 @@
+"""ADB 操作與畫面座標（雷電模擬器 540x960）。"""
+import io
+import socket
+import struct
+import subprocess
+import time
+
+import numpy as np
+from PIL import Image
+
+ADB = r"C:\LDPlayer\LDPlayer9\adb.exe"
+# 背景跑時（pythonw / 啟動器）每次開 adb 不要閃黑色視窗
+NOWIN = subprocess.CREATE_NO_WINDOW if hasattr(subprocess, "CREATE_NO_WINDOW") else 0
+DEVICE = "127.0.0.1:5555"
+
+# 棋盤 5 欄 x 3 列，格子中心座標
+COLS_X = [146, 209, 271, 334, 396]
+ROWS_Y = [561, 621, 682]
+ROWS_Y_PRACTICE = [561, 621, 682]   # 練習模式：上方是骰子調色盤，盤面偏下
+ROWS_Y_COOP = [514, 574, 634]       # 合作模式：上方是隊友盤面，自己的盤面往上 47px（2026-12-16 實測）
+CELL = 52  # 擷取格子影像的邊長
+_layout = {"mode": "practice", "vote": None, "n": 0}
+
+
+def set_layout(img):
+    """依畫面切換盤面座標（就地改 ROWS_Y，其他模組照用 c.ROWS_Y）。
+    連續 3 張都判成同一模式才切換，避免王技能特效閃一下就跳。回傳目前模式。"""
+    import restart_practice
+    mode = "practice" if restart_practice.screen_state(img) == "practice" else "coop"
+    if mode == _layout["mode"]:
+        _layout["n"] = 0
+    elif mode == _layout["vote"]:
+        _layout["n"] += 1
+    else:
+        _layout["vote"], _layout["n"] = mode, 1
+    if _layout["n"] >= 3:
+        _layout["mode"], _layout["n"] = mode, 0
+        ROWS_Y[:] = ROWS_Y_PRACTICE if mode == "practice" else ROWS_Y_COOP
+    return _layout["mode"]
+
+
+def force_layout(mode):
+    _layout["mode"], _layout["n"] = mode, 0
+    ROWS_Y[:] = ROWS_Y_PRACTICE if mode == "practice" else ROWS_Y_COOP
+
+SUMMON = (270, 785)          # 召喚鈕
+DECOMPOSE = (270, 818)       # 召喚鈕下方：把骰子拖到這裡會分解（有冷卻）
+SP_BOX = (95, 768, 190, 795)  # 左下 SP 數字區
+UPGRADE_X = [86, 178, 270, 362, 455]  # 底部 5 顆骰子升級鈕
+UPGRADE_Y = 887
+
+# 練習模式專用
+PALETTE_X = [145, 207, 269, 332, 395]
+PALETTE_Y = 318
+PIP_MINUS = (55, 315)
+PIP_PLUS = (485, 315)
+TRASH = (446, 193)
+
+
+def cells():
+    """回傳 15 格 (index, x, y)，index = row*5 + col。"""
+    return [(r * 5 + c, x, y) for r, y in enumerate(ROWS_Y) for c, x in enumerate(COLS_X)]
+
+
+def reconnect():
+    try:
+        subprocess.run([ADB, "connect", DEVICE], capture_output=True, timeout=10, creationflags=NOWIN)
+    except Exception:     # adb.exe 開不起來也別讓 bot 當掉，下一輪再試
+        pass
+
+
+def adb(*args, binary=False, tries=4):
+    """ADB 指令；斷線（長時間跑偶爾會掉）就重新 connect 再試。"""
+    for k in range(tries):
+        try:
+            out = subprocess.run([ADB, "-s", DEVICE, *args], capture_output=True, check=True,
+                                 timeout=20, creationflags=NOWIN)
+            if binary and not out.stdout:
+                raise subprocess.CalledProcessError(0, "adb", b"")
+            return out.stdout if binary else out.stdout.decode(errors="replace")
+        except (subprocess.CalledProcessError, subprocess.TimeoutExpired):
+            if k == tries - 1:
+                raise
+            time.sleep(1 + k)
+            try:
+                reconnect()
+            except subprocess.TimeoutExpired:
+                pass
+
+
+_BUF = bytearray(540 * 960 * 4 + 4096)   # 截圖固定用這塊記憶體，不要每張都重新配置（系統記憶體吃緊時會 MemoryError）
+_OUT = np.empty((960, 540, 3), dtype=np.uint8)
+
+
+def _service_into(service, buf, timeout=15):
+    """跟 _service 一樣，但讀進事先配好的 buf，回傳讀到幾個位元組。"""
+    def send(sock, msg):
+        b = msg.encode()
+        sock.sendall(b"%04x" % len(b) + b)
+        st = sock.recv(4)
+        if st != b"OKAY":
+            raise OSError(f"adb server 回 {st!r}：{msg}")
+    mv = memoryview(buf)
+    with socket.create_connection(("127.0.0.1", 5037), timeout=timeout) as sock:
+        send(sock, f"host:transport:{DEVICE}")
+        send(sock, service)
+        n = 0
+        while True:
+            if n >= len(buf):
+                raise ValueError("截圖比預期大")
+            k = sock.recv_into(mv[n:])
+            if not k:
+                return n
+            n += k
+
+
+def _service(service, timeout=15):
+    """直接跟 ADB server（127.0.0.1:5037）講話跑一個服務，不開 adb.exe。
+    長時間跑每張截圖都開一個 adb.exe，Windows 最後會拒絕再開（0xC0000142），所以改走 socket。"""
+    def send(sock, msg):
+        b = msg.encode()
+        sock.sendall(b"%04x" % len(b) + b)
+        st = sock.recv(4)
+        if st != b"OKAY":
+            raise OSError(f"adb server 回 {st!r}：{msg}")
+    with socket.create_connection(("127.0.0.1", 5037), timeout=timeout) as sock:
+        send(sock, f"host:transport:{DEVICE}")
+        send(sock, service)
+        buf = bytearray()
+        while True:
+            chunk = sock.recv(1 << 20)
+            if not chunk:
+                return bytes(buf)
+            buf += chunk
+
+
+def screencap_raw():
+    """原始截圖（16 位元組表頭 + RGBA），走 socket。"""
+    for k in range(3):
+        try:
+            n = _service_into("exec:screencap", _BUF)
+            w, h, _ = struct.unpack("<III", bytes(_BUF[:12]))
+            data = np.frombuffer(_BUF, dtype=np.uint8, count=w * h * 4, offset=n - w * h * 4)
+            px = data.reshape(h, w, 4)[:, :, :3]
+            if (h, w) == _OUT.shape[:2]:
+                np.copyto(_OUT, px)
+                return _OUT.copy()
+            return px.copy()
+        except (OSError, ValueError, struct.error):
+            time.sleep(1 + k)
+            reconnect()
+    raise OSError("截圖一直失敗，ADB 連不上")
+
+
+LDCONSOLE = r"C:\LDPlayer\LDPlayer9\ldconsole.exe"
+LD_INDEX = 0              # 雷電第幾個模擬器（127.0.0.1:5555 = 0 號）
+CAPTURE = "window"        # "window" = 直接擷取雷電視窗（不經過 Android）；"adb" = 舊的 Android screencap
+
+
+class _WinCap:
+    """直接從 Windows 擷取雷電的畫面子視窗（RenderWindow，540x960）。
+    2026-12-16 實測：Android `screencap` 每呼叫一次，雷電主機端就漏約 2.3 MB 記憶體（不管 raw／png），
+    跑幾小時就吃到 20 GB 以上，只有重開雷電才會放掉。擷取視窗不經過 Android，不會漏，
+    而且只要約 14 ms（adb 要 110–220 ms），像素跟 adb 截圖完全一樣。
+    視窗不能最小化（擷取到全黑就退回 adb）。"""
+
+    def __init__(self):
+        import ctypes
+        from ctypes import wintypes as W
+        self.ct, self.W = ctypes, W
+        self.u, self.g = ctypes.windll.user32, ctypes.windll.gdi32
+        # 不要宣告 DPI 感知：雷電自己也沒宣告，Windows 會把它整個放大 125% 顯示；
+        # 用同樣的「邏輯座標」去擷取，拿到的剛好是雷電原生 540x960 的畫面（跟 adb 截圖逐像素一樣）
+        self.hwnd = None
+        self.retry_at = 0.0
+        self.resize_at = 0.0
+        self.resize_left = 3
+
+        class BIH(ctypes.Structure):
+            _fields_ = [("biSize", W.DWORD), ("biWidth", W.LONG), ("biHeight", W.LONG), ("biPlanes", W.WORD),
+                        ("biBitCount", W.WORD), ("biCompression", W.DWORD), ("biSizeImage", W.DWORD),
+                        ("biXPelsPerMeter", W.LONG), ("biYPelsPerMeter", W.LONG), ("biClrUsed", W.DWORD),
+                        ("biClrImportant", W.DWORD)]
+        self.BIH = BIH
+        self.buf = None
+
+    def _find(self):
+        """用 ldconsole list2 找 0 號模擬器的畫面視窗（第 4 欄 = bind hwnd）。"""
+        out = subprocess.run([LDCONSOLE, "list2"], capture_output=True, timeout=10,
+                             creationflags=NOWIN).stdout.decode("utf-8", "replace")
+        for line in out.splitlines():
+            f = line.split(",")
+            if len(f) > 3 and f[0].strip() == str(LD_INDEX) and f[3].strip().isdigit() and int(f[3]):
+                return int(f[3])
+        return None
+
+    def grab(self):
+        ct, W, u, g = self.ct, self.W, self.u, self.g
+        if self.hwnd is None or not u.IsWindow(self.hwnd):
+            if time.time() < self.retry_at:
+                raise OSError("找不到雷電視窗")
+            self.hwnd = self._find()
+            if not self.hwnd:
+                self.retry_at = time.time() + 10
+                raise OSError("找不到雷電視窗")
+        main = u.GetAncestor(self.hwnd, 2)          # GA_ROOT：雷電主視窗
+        if main and u.IsIconic(main):
+            # 最小化時擷取不到畫面（會退回 adb、又開始漏記憶體）→ 還原但不搶焦點
+            u.ShowWindow(main, 4)                     # SW_SHOWNOACTIVATE
+            STATS["restored"] += 1
+            time.sleep(0.3)
+        r = W.RECT()
+        u.GetClientRect(self.hwnd, ct.byref(r))
+        w, h = r.right, r.bottom
+        if (w, h) != (540, 960) and main and time.time() >= self.resize_at and self.resize_left > 0:
+            # 視窗被縮放時擷取到的是縮小的畫面（判斷都不準）→ 把雷電主視窗調回畫面剛好 540x960
+            # （不移動位置、不搶焦點）。調不回來就退回 adb，10 秒後再試
+            self.resize_at = time.time() + 10
+            self.resize_left -= 1     # 最多試 3 次：調不回來（例如螢幕太小、雷電自己限制）就別一直跟使用者搶
+            mr = W.RECT()
+            u.GetWindowRect(main, ct.byref(mr))
+            dw, dh = (mr.right - mr.left) - w, (mr.bottom - mr.top) - h
+            u.SetWindowPos(main, 0, 0, 0, 540 + dw, 960 + dh, 0x0002 | 0x0004 | 0x0010)  # NOMOVE|NOZORDER|NOACTIVATE
+            STATS["resized"] += 1
+            time.sleep(0.4)
+            u.GetClientRect(self.hwnd, ct.byref(r))
+            w, h = r.right, r.bottom
+        if (w, h) != (540, 960):
+            raise OSError(f"雷電視窗大小 {w}x{h}，不是 540x960")
+        if self.buf is None:
+            self.buf = (ct.c_ubyte * (w * h * 4))()
+        hdc = u.GetDC(self.hwnd)
+        mdc = g.CreateCompatibleDC(hdc)
+        bmp = g.CreateCompatibleBitmap(hdc, w, h)
+        old = g.SelectObject(mdc, bmp)
+        try:
+            u.PrintWindow(self.hwnd, mdc, 2)          # PW_RENDERFULLCONTENT：被別的視窗蓋住也抓得到
+            bi = self.BIH()
+            bi.biSize, bi.biWidth, bi.biHeight, bi.biPlanes, bi.biBitCount = ct.sizeof(self.BIH), w, -h, 1, 32
+            g.GetDIBits(mdc, bmp, 0, h, self.buf, ct.byref(bi), 0)
+        finally:
+            g.SelectObject(mdc, old)
+            g.DeleteObject(bmp)
+            g.DeleteDC(mdc)
+            u.ReleaseDC(self.hwnd, hdc)
+        img = np.frombuffer(self.buf, np.uint8).reshape(h, w, 4)[:, :, 2::-1].copy()   # BGRA → RGB
+        if img[::16, ::16].max() < 8:
+            raise OSError("雷電視窗擷取到全黑（最小化？）")
+        return img
+
+
+_WIN = None
+
+
+def screencap_window():
+    global _WIN
+    if _WIN is None:
+        _WIN = _WinCap()
+    return _WIN.grab()
+
+
+STATS = {"window": 0, "adb": 0, "restored": 0, "resized": 0, "win_err": ""}
+
+
+def screencap():
+    if CAPTURE == "window":
+        try:
+            img = screencap_window()
+            STATS["window"] += 1
+            return img
+        except (OSError, ValueError, subprocess.SubprocessError) as e:
+            STATS["win_err"] = str(e)   # 退回 adb（會漏記憶體，但至少能跑）
+    STATS["adb"] += 1
+    try:
+        return screencap_raw()
+    except OSError:
+        pass
+    for k in range(3):
+        png = adb("exec-out", "screencap", "-p", binary=True)
+        try:
+            return np.asarray(Image.open(io.BytesIO(png)).convert("RGB"))
+        except Exception:      # 斷線時會拿到壞掉的 PNG
+            if k == 2:
+                raise
+            time.sleep(1)
+            reconnect()
+
+
+screencap_fast = screencap   # 舊名稱（soul.py 用）；socket 版本身就夠快
+
+
+def shell(cmd):
+    """跑一個 shell 指令並等它做完（走 socket，不開 adb.exe）；失敗就退回 adb.exe。"""
+    for k in range(3):
+        try:
+            _service("shell:" + cmd)
+            return
+        except OSError:
+            time.sleep(0.5 + k)
+            reconnect()
+    adb("shell", cmd)
+
+
+class _Monkey:
+    """快速點擊：手機上常駐 `monkey --port`，用文字指令送觸控（每個動作 1–30 ms）。
+    `input tap/swipe` 每次都要開一個 Java 程式，實測一次約 300 ms（2026-12-16）。
+    monkey 要有人一直開著那條 adb 連線才會活著 → 這裡自己抓著 hold。失敗就退回 input。"""
+    PORT_DEV, PORT_PC = 1080, 11080
+
+    def __init__(self):
+        self.hold = self.sock = self.f = None
+        self.dead_until = 0.0
+
+    def _start(self):
+        self.close()
+        hold = socket.create_connection(("127.0.0.1", 5037), timeout=10)
+        for m in (f"host:transport:{DEVICE}", f"shell:monkey --port {self.PORT_DEV} >/dev/null 2>&1"):
+            b = m.encode()
+            hold.sendall(b"%04x" % len(b) + b)
+            if hold.recv(4) != b"OKAY":
+                raise OSError("monkey 開不起來")
+        self.hold = hold
+        adb("forward", f"tcp:{self.PORT_PC}", f"tcp:{self.PORT_DEV}")
+        for _ in range(20):                    # 等 monkey 開好 port
+            time.sleep(0.15)
+            try:
+                self.sock = socket.create_connection(("127.0.0.1", self.PORT_PC), timeout=3)
+                self.f = self.sock.makefile("rw")
+                if self._send("wake"):
+                    return
+            except OSError:
+                pass
+        raise OSError("monkey 連不上")
+
+    def _send(self, line):
+        self.f.write(line + "\n")
+        self.f.flush()
+        return self.f.readline().startswith("OK")
+
+    def close(self):
+        for x in (self.f, self.sock, self.hold):
+            try:
+                x and x.close()
+            except OSError:
+                pass
+        self.hold = self.sock = self.f = None
+
+    def run(self, lines, gaps=None):
+        """送一串指令；成功回 True。gaps[i] = 第 i 個指令之後要等幾秒。"""
+        if time.time() < self.dead_until:
+            return False
+        for attempt in range(2):
+            try:
+                if self.f is None:
+                    self._start()
+                for i, ln in enumerate(lines):
+                    if not self._send(ln):
+                        raise OSError(ln)
+                    if gaps and gaps[i]:
+                        time.sleep(gaps[i])
+                return True
+            except (OSError, ValueError):
+                self.close()
+        self.dead_until = time.time() + 30    # 一直失敗：30 秒內先用 input
+        return False
+
+
+_MONKEY = _Monkey()
+USE_MONKEY = True
+
+
+def tap(x, y):
+    if not (USE_MONKEY and _MONKEY.run([f"tap {x} {y}"], [0.04])):
+        shell(f"input tap {x} {y}")
+
+
+def swipe(x1, y1, x2, y2, ms=250):
+    if USE_MONKEY:
+        n = max(2, int(ms / 16))               # 每 16 ms 移動一次，遊戲才認得是拖曳
+        pts = [(round(x1 + (x2 - x1) * k / n), round(y1 + (y2 - y1) * k / n)) for k in range(1, n + 1)]
+        lines = [f"touch down {x1} {y1}"] + [f"touch move {x} {y}" for x, y in pts] + [f"touch up {x2} {y2}"]
+        gaps = [0.016] * (len(lines) - 1) + [0.04]   # 放開後等一下，緊接著下一次拖曳遊戲才收得到（0 秒會漏）
+        if _MONKEY.run(lines, gaps):
+            return
+    shell(f"input swipe {x1} {y1} {x2} {y2} {ms}")
+
+
+def crop_cell(img, x, y, size=CELL):
+    h = size // 2
+    return img[y - h:y + h, x - h:x + h]
+
+
+def drag_cell(a, b, ms=250):
+    """把第 a 格的骰子拖到第 b 格。"""
+    ax, ay = COLS_X[a % 5], ROWS_Y[a // 5]
+    bx, by = COLS_X[b % 5], ROWS_Y[b // 5]
+    swipe(ax, ay, bx, by, ms)
+
+
+def sleep(s):
+    time.sleep(s)

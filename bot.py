@@ -1,0 +1,1017 @@
+"""Random Dice 巨扭牌組（巨石 扭曲 轉換 小丑 魔劍）自動腳本，雷電模擬器 540x960。
+
+用法：
+    python -X utf8 bot.py              # 開始跑，Ctrl+C 停止
+    python -X utf8 bot.py --dry        # 只辨識盤面並印出，不操作
+    python -X utf8 bot.py --seconds 60
+    python -X utf8 bot.py --basic      # 只做同種同點合成（不排版面），用來比較
+
+實測機制（練習模式）：
+- 藍巨石（充電）充滿時底色變深藍；把它拖到紅巨石（攻擊）上，紅巨石打出
+  依目標當前血量比例的傷害，藍巨石電量歸零。
+- 魔劍：按底部魔劍升級鈕 →「請選擇魔劍的主人」→ 點一顆骰子。
+  10 秒後主人點數減半、魔劍等級 +1。所以主人挑最不重要的骰子，循環養魔劍。
+- 轉換：拖到點數比它低的骰子上交換位置，被換的骰子吃攻擊增益。
+"""
+import os as _os
+_os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")   # 多執行緒時 OpenBLAS 偶爾要不到記憶體而當掉
+
+import argparse
+import itertools
+import json
+import os
+import time
+
+import numpy as np
+
+import core as c
+from vision import Classifier
+from dash import Dash
+import soul
+
+# ===== 規則設定 =====
+# 巨扭是合作打法：自己只負責排版面，升 7 點交給隊友用暗殺「殺」。
+# 位置正確的骰子留著不動；放錯位置的是材料，拿去合掉；小丑複製成自己那格要的骰子。
+# 最終版面（使用者給的目標位置圖，自己視角）：W=扭曲 R=紅巨石 B=藍巨石
+LAYOUT_GRID = [
+    "W R B W R",
+    "B B R R B",
+    "W B R R R",
+]
+CODE = {"W": "warp", "R": "boulder_red", "B": "boulder_blue"}
+WANT = {r * 5 + col: CODE[ch] for r, row in enumerate(LAYOUT_GRID) for col, ch in enumerate(row.split())}
+FODDER_ORDER = ["sword", "transfer", "joker", "boulder_blue", "boulder_red", "warp"]
+TRANSFER_TARGETS = ["boulder_red", "warp"]
+TRANSFER_EVERY = 0      # 秒；0 = 不用轉換當增益（會打亂版面）
+KEEP_TRANSFERS = 0       # 留幾顆轉換調整版面：拖到放錯位置的骰子上，把它換到轉換所在的格子
+# 轉換的被動會自己跟較低點數骰子隨機換位，會打亂排好的格子 → 不留，優先合掉或分解
+TRANSFER_RELEASE_AT = 12 # 版面正確格數到這個數就不留轉換，當材料處理掉
+BOULDER_TRIGGER = True   # 藍巨石充滿 → 拖到紅巨石放傷害
+TRIGGER_DRAG_MS = 60      # 巨石觸發拖曳時間（毫秒）：2026-12-16 實測 50ms 照樣觸發，換位率跟 150/400ms 一樣（約 50%）
+BOULDER_SAME_PIP_OK = True   # 2026-12-16 實測藍滿2→紅2 不會合成（只觸發＋紅藍換位）
+USE_SWORD_MASTER = False # 舊用法（養魔劍），不用
+SWORD_CLEAR = True       # 魔劍主人選放錯位置的 1 點骰子：10 秒後減半 → 消失，用來清版
+KEEP_SWORDS = 1          # 留幾顆魔劍在盤上才按得出魔劍鈕
+SWORD_FROM = 0           # 從前期就用魔劍清錯位骰（使用者 2026-12-16 改）
+SWORD_MID_AT = 8         # 正確格數未到這個數是前期：魔劍只打 2 點以上的錯位骰
+SWORD_EVERY = 11.0
+MASTER_ORDER = ["transfer", "joker", "sword", "boulder_blue", "warp", "boulder_red"]
+UPGRADE_ORDER = [0, 1]   # 盤面滿時每輪輪流升級：0=巨石 1=扭曲（魔劍鈕會跳選主人，別放）
+PRIORITY_CELLS = []       # 優先排好的格子（牌組設定檔指定）。巨扭、月劍扭用 [10]：格 10 左下扭曲的範圍蓋住左下出生點往上的路，boss 一出生就在範圍內（使用者 2026-12-16）
+DECOMPOSE = True         # 卡住時把放錯位置的骰子拖到召喚鈕下方分解
+DECOMPOSE_COOLDOWN = 60.0  # 分解冷卻 60 秒
+DECOMPOSE_CONFIRM = 3    # 分解前同一格要連續幾張讀到同一顆骰子
+DECOMPOSE_RETRY = 5.0    # 分解沒成功（冷卻計算有誤差）就等幾秒再試
+UNKNOWN_HOLD = 6.0       # 認不出來的格子沿用幾秒內的舊讀數
+SUMMON_TAPS = 2
+TICK = 0.5
+TRIGGER_COOLDOWN = 1.0  # 同一顆藍巨石觸發後幾秒內不再觸發
+MINION_WARP_PX = 600     # 扭曲範圍那段路跟背景差這麼多 = 有小怪在範圍內
+MINION_TRIGGER_GAP = 2.0  # 小怪回合巨石一次只放一顆，間隔幾秒（使用者 2026-12-16：小怪層慢慢放）
+BOSS_HOLD_ALL = True    # 每隻 boss 都留：boss 前一回合起不放巨石，boss 出來再一次全放（使用者 2026-12-16：等 boss 出來直接秒）
+BOSS_LIT_DELTA = 25      # boss 圖示比前一回合亮這麼多 = boss 出場了
+BOSS_SPAWN_PX = 2400     # 左上／左下出生區跟背景差這麼多像素 = boss 出生（沒怪 ≤450，boss 2400–5000）
+BOSS_WARP_PX = 2000      # 左邊 y470–720（格 0／10 扭曲範圍）差這麼多 = boss 在扭曲範圍內
+BOSS_WARP_WAIT = 10.0    # boss 出生後最多等幾秒走進扭曲範圍，等不到就直接放
+BOSS_FALLBACK = 15.0     # boss 回合開始幾秒還沒偵測到出場，就當作出來了（蛇的圖示不太會變亮）
+BOSS_KEEP_CHARGED = 1   # boss 前一回合留幾顆充滿的藍巨石（多的照常放）：一顆就秒 boss（使用者 2026-12-16，
+                        # 巨石 12 階＋扭曲 15 階 = 當前血量 180%，boss 要在扭曲範圍內）
+BOSS_KEEP_LATE = 2      # 45 回合後雙 boss：留 2 顆
+KNIGHT_BOSS_NO = (3,)   # 合作第幾隻 boss 是騎士（第 15 回合；2026-12-16 三場都一樣）
+KNIGHT_HOLD = True      # 騎士 boss（合作第 15 回合）前留著充滿的藍巨石不放，騎士出現再一次全放秒掉
+KNIGHT_HOLD_DOTS = 3    # 上方 boss 進度圓點白了幾顆（= 再幾回合到 boss）就開始留；3 = 第 14 回合
+IDLE_MAX = 2.0         # 一直沒事做（只剩升級）時，截圖間隔慢慢拉長到這麼久，省模擬器資源
+IDLE_MAX_BOULDER = 0.8 # 有巨石觸發的牌組：回合高時王前搖短，不能睡太久
+STOP_WHEN_DONE = False   # 版面 15 格都排對就自動停止（月劍扭用）
+STOP_CONFIRM = 3.0       # 要連續全對幾秒才停（避免一張誤讀就停）
+SOUL_DUPE = False        # 卡魂（搜魂 bug，限合作 2 人以上）：月劍魂才開
+SOUL_DUPE_AT = 15        # 版面正確格數到這個數才開始卡魂
+SOUL_CUT_DELAY = 1.35    # 移除搜魂後幾秒切出遊戲：卡在鄰格正在吸收靈魂的瞬間（飛到鄰格約 1.2–1.5 秒）
+SOUL_MIN_RECEIVERS = 1   # 移除的搜魂 3x3 內至少幾顆搜魂接收（使用者：「兩顆以上搜魂」含被移除那顆，現版面 2 顆即可）
+DICE = ["boulder", "warp", "transfer", "joker", "sword"]  # 牌組順序 = 練習模式調色盤順序 = 底部升級鈕順序
+DECK_NAME = "巨扭"
+# ====================
+# 上面是預設值（巨扭）。牌組設定檔 decks/<名稱>.json 會蓋掉這些值：
+# 用 --deck 名稱，或環境變數 RDBOT_DECK（啟動器 launcher.py 會設）。
+
+DECK_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "decks")
+STRATEGIES = {"layout"}   # 目前只有「照版面排」這種打法
+
+
+def apply_deck(name_or_path):
+    """讀牌組設定檔，覆蓋上面的規則設定。"""
+    global LAYOUT_GRID, CODE, WANT, DICE, DECK_NAME
+    path = name_or_path if name_or_path.endswith(".json") else os.path.join(DECK_DIR, name_or_path + ".json")
+    with open(path, encoding="utf-8") as f:
+        deck = json.load(f)
+    if deck.get("strategy", "layout") not in STRATEGIES:
+        raise SystemExit(f"牌組 {deck.get('name')} 的打法 {deck.get('strategy')} 還沒寫")
+    DECK_NAME = deck.get("name", os.path.basename(path)[:-5])
+    DICE = deck.get("dice", DICE)
+    ZH.update(deck.get("zh", {}))
+    LAYOUT_GRID = deck.get("layout", LAYOUT_GRID)
+    CODE = deck.get("codes", CODE)
+    WANT = {r * 5 + col: CODE[ch] for r, row in enumerate(LAYOUT_GRID) for col, ch in enumerate(row.split())}
+    g = globals()
+    for k, v in deck.get("settings", {}).items():
+        if k not in g or not k.isupper():
+            raise SystemExit(f"牌組設定檔有不認得的設定：{k}")
+        g[k] = v
+    return deck
+
+
+ZH = {"boulder": "巨石", "warp": "扭曲", "transfer": "轉換", "joker": "小丑",
+      "sword": "魔劍", "empty": "空", "blocked": "擋"}
+COLOR_ZH = {"red": "紅", "blue": "藍", "charged": "滿"}
+
+if os.environ.get("RDBOT_DECK"):      # 要放在 ZH 定義之後
+    apply_deck(os.environ["RDBOT_DECK"])
+
+
+PRACTICE_SP_BTN = (60, 53)
+
+
+def now_sp_ok(img):
+    """確認是練習模式畫面（左上有 SP +10000 鈕）才按。"""
+    import restart_practice
+    return restart_practice.screen_state(img) == "practice"
+
+
+class _Tee:
+    def __init__(self, *fs):
+        self.fs = fs
+
+    def write(self, x):
+        for f in self.fs:
+            try:
+                f.write(x)
+                f.flush()
+            except (OSError, ValueError):
+                pass
+
+    def flush(self):
+        pass
+
+
+def _prune_files():
+    """除錯檔只留最新的一批（每次啟動清一次），免得越堆越多。"""
+    import glob
+    here = os.path.dirname(os.path.abspath(__file__))
+    for pattern, keep in (("logs/bot_*.log", 30), ("logs/decomp_*.png", 200),
+                          ("soul_digits/pick_*.png", 50), ("soul_digits/u_*.npy", 200)):
+        fs = sorted(glob.glob(os.path.join(here, pattern)), key=os.path.getmtime)
+        for f in fs[:-keep]:
+            try:
+                os.remove(f)
+            except OSError:
+                pass
+
+
+def _tee_log():
+    """輸出同時存到 logs/bot_日期_時間.log（啟動器關掉後還能查）。"""
+    import sys
+    if isinstance(sys.stdout, _Tee):     # 出錯重來時不要再開一份
+        return
+    d = os.path.join(os.path.dirname(os.path.abspath(__file__)), "logs")
+    os.makedirs(d, exist_ok=True)
+    f = open(os.path.join(d, time.strftime("bot_%Y%m%d_%H%M%S.log")), "a", encoding="utf-8")
+    sys.stdout = _Tee(sys.stdout, f)
+
+
+POPUP_OK = (270, 592)   # 「通知」對話框的黃色確認鈕
+
+
+def popup_ok(img):
+    """遊戲的「通知」對話框（例如卡魂切出去後的「網路連線不穩定，遊戲將重新連線」）：
+    中間淺灰面板 + 下方黃色確認鈕。位置從 2026-12-16 使用者截圖換算。"""
+    if img.shape[0] < 960:
+        return False
+    px = img[565:620, 200:340, :3].astype(int)
+    yellow = ((px[:, :, 0] > 230) & (px[:, :, 1] > 150) & (px[:, :, 1] < 200) & (px[:, :, 2] < 80)).mean()
+    panel = img[400:520, 80:460, :3].mean()
+    return yellow > 0.5 and panel > 190
+
+
+HEALTH_EVERY = 300.0     # 幾秒記一次健康狀況
+ERRORS = [0]             # 出錯重來的次數（__main__ 會加）
+
+
+def health(ticks, since, errors_box):
+    """每 HEALTH_EVERY 秒印一行：截圖方式、每秒幾輪、雷電記憶體、系統可用提交記憶體、錯誤次數。"""
+    now = time.time()
+    st = dict(c.STATS)
+    msg = (f"健康：每秒 {ticks / max(1e-6, now - since):.1f} 輪｜截圖 視窗 {st['window']}、adb {st['adb']}"
+           f"｜視窗還原 {st['restored']}、調大小 {st.get('resized', 0)}｜出錯重來 {errors_box[0]}")
+    try:
+        import psutil
+        ld = sum(p.memory_info().private for p in psutil.process_iter(["name"])
+                 if p.info["name"] == "Ld9BoxHeadless.exe") / 2**20
+        vm, sw = psutil.virtual_memory(), psutil.swap_memory()
+        msg += f"｜雷電 {ld:.0f} MB｜可用記憶體約 {(vm.available + sw.free) / 2**20:.0f} MB"
+    except Exception:
+        pass
+    print(time.strftime("%H:%M:%S"), msg, flush=True)
+    if st["adb"] > HEALTH_ADB_WARN.get("last", 0):
+        print(time.strftime("%H:%M:%S"),
+              f"警告：有 {st['adb'] - HEALTH_ADB_WARN.get('last', 0)} 張改用 adb 截圖（會漏雷電記憶體）："
+              f"{st['win_err'] or '原因不明'}。雷電視窗別最小化。", flush=True)
+        HEALTH_ADB_WARN["last"] = st["adb"]
+    return now
+
+
+HEALTH_ADB_WARN = {}
+
+
+def game_in_front():
+    """遊戲是不是在前景（閃退、被切到桌面時是 False）。查不到就當作是，免得誤判亂開。"""
+    try:
+        out = c._service("shell:dumpsys window | grep mCurrentFocus").decode("utf-8", "replace")
+    except OSError:
+        return True
+    return "royaldice" in out or not out.strip()
+
+
+def in_battle(img):
+    """對戰畫面才有左下 SP 圖示（實測固定色 133,201,204；練習、合作都一樣）。
+    大廳、商店、結算、Android 桌面都沒有 → 不要動作，免得點到別的東西。"""
+    px = img[795:812, 75:100, :3].reshape(-1, 3).astype(int).mean(0)
+    return bool(np.abs(px - (133, 201, 204)).max() < 25)
+
+
+BOSS_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "templates_boss")
+_BOSS = {}
+
+
+def _icon_feat(a):
+    a = a.astype(np.float32)
+    a -= a.mean()
+    return a.ravel() / (np.linalg.norm(a) + 1e-6)
+
+
+def boss_info(img):
+    """畫面上方 boss 進度：回傳 (白點數 0–4, 下一隻是騎士?, 騎士亮了=騎士回合?)。
+    4 顆圓點（x 268/289/310/331, y 31）每過一回合白一顆；右邊圖示是下一隻 boss，boss 回合時變亮。
+    圖示模板在 templates_boss/（2026-12-16 合作實錄：騎士灰色相似度 1.00、其他 boss ≤0.78）。"""
+    if not _BOSS:
+        for k in ("knight_gray", "knight_lit"):
+            p = os.path.join(BOSS_DIR, k + ".npy")
+            if os.path.exists(p):
+                _BOSS[k] = _icon_feat(np.load(p))
+    p1 = img[29:34, 266:271, :3].reshape(-1, 3).astype(int).mean(0)
+    p2 = img[29:34, 280:285, :3].reshape(-1, 3).astype(int).mean(0)
+    if p1[2] - p1[0] > 40 and abs(p2[2] - p2[0]) < 12:
+        # 45 回合後：每 2 回合一次雙 boss（47、49、51…），上方只剩 1 顆圓點（x 282）＋「+?」。
+        # 雙 boss 回合圓點純白（75 百分位實測都是 255）；小怪回合圓點灰、慢慢填（實測最亮 230）。
+        # 換算成前期的說法：boss 回合 = 4 顆白，小怪回合 = boss 前一回合（3 顆白）
+        dot = np.percentile(img[27:36, 278:287, :3].min(axis=2), 75)
+        white = 4 if dot >= 250 else 3   # 小怪回合快結束時灰點會到 230 左右
+    else:
+        dots = [img[28:35, x - 3:x + 4, :3].mean() for x in (268, 289, 310, 331)]
+        top = max(dots)
+        white = sum(d >= top - 10 for d in dots) if top > 180 else 0   # 填色中的那顆是灰白（快滿時差 12 左右），不算
+    g = img[8:58, 345:395, :3].astype(np.float32).mean(2)
+    f = _icon_feat(g)
+    gray = "knight_gray" in _BOSS and float(f @ _BOSS["knight_gray"]) > 0.9
+    lit = ("knight_lit" in _BOSS and float(f @ _BOSS["knight_lit"]) > 0.85
+           and g.mean() > 140)      # 換回合時整個畫面變暗，暗的圖示會誤配到亮騎士
+    return white, gray, lit
+
+
+def monsters_on_field(img):
+    """場上有沒有怪：怪物底下都有純白血量數字。
+    怪走左邊直路（x 0–95）和中間橫路（y 372–450）；中間 x 160–380 會跳「回合 N」白字橫幅，不算。
+    2026-12-16 合作實錄：沒怪的畫面白點 0–6，有怪 150 以上。"""
+    def white(y0, y1, x0, x1):
+        px = img[y0:y1, x0:x1, :3]
+        lo, hi = px.min(axis=2), px.max(axis=2)
+        return int(((lo > 215) & (hi - lo < 25)).sum())   # 白／淺灰字；路徑的青白光不算
+    # 先切區域再算（原本整張圖算 min/max，一次 19 ms）
+    return white(60, 800, 0, 95) + white(372, 450, 95, 160) + white(372, 450, 380, 540) > 30
+
+
+_CARD = {}
+
+
+def card_bonus(img):
+    """右上角卡牌「+N」：boss 回合 +3（45 回合後 +6），小怪回合 +1／+2。認不出來回 None。
+    實測 4 種圖案每張畫面都一模一樣（13x13 二值），比圓點穩：圓點在 boss 前一回合會一閃一閃。"""
+    if not _CARD:
+        for d in (1, 2, 3, 6):
+            p = os.path.join(BOSS_DIR, f"card_{d}.npy")
+            if os.path.exists(p):
+                _CARD[d] = np.load(p)
+    if not _CARD:
+        return None
+    b = img[21:34, 457:470, :3].min(axis=2) > 170
+    d, diff = min(((d, int((b != t).sum())) for d, t in _CARD.items()), key=lambda x: x[1])
+    return d if diff <= 12 else None
+
+
+_PATH_BG = []
+
+
+def path_zones(img):
+    """合作模式左邊怪物路線上幾個區域跟「沒怪的背景」差多少（像素數）：
+    top = 左上出生點 (y 0–120)、bottom = 左下出生點 (y 720–800)、
+    warp = 格 0／格 10 扭曲範圍蓋到的那段路 (y 470–720)。
+    背景是 templates_boss/path_bg_coop.png（119 張合作畫面取中位數）。
+    實測（2026-12-16 錄影 mon4）：沒怪 0–450；boss 2400–5000；boss 走在扭曲段 2000–3200。"""
+    if not _PATH_BG:
+        from PIL import Image
+        p = os.path.join(BOSS_DIR, "path_bg_coop.png")
+        _PATH_BG.append(np.asarray(Image.open(p).convert("RGB")).astype(np.int16) if os.path.exists(p) else None)
+    bg = _PATH_BG[0]
+    if bg is None or img.shape[:2] != bg.shape[:2]:
+        return None
+    def zone(y0, y1, x0=0, x1=95):
+        d = np.abs(img[y0:y1, x0:x1, :3].astype(np.int16) - bg[y0:y1, x0:x1])
+        return int((d.max(axis=2) > 70).sum())
+    # 扭曲範圍：左下出生的 boss 往上走會經過格 10／格 0 的範圍（左邊 y470–720）；
+    # 左上出生的 boss 往下走到 y≈410 就轉右，經過的是格 0／格 3 蓋到的中間橫路（x95–380, y380–440）
+    return {"top": zone(0, 120), "bottom": zone(720, 800),
+            "warp": zone(470, 720) + zone(380, 440, 95, 380),
+            "left": zone(0, 800), "band": zone(372, 452, 95, 380), "exit": zone(372, 452, 380, 540)}
+
+
+def field(img):
+    """場上怪物狀況（合作模式用背景比對，涵蓋整條路；練習模式退回白色血量字）：
+    回傳 (有怪, 有怪在扭曲範圍, 有怪快到出口)。
+    合作實測沒怪：左邊路 ~600、中間橫路 10–65、出口段 ~250（mon4 87 張）。"""
+    z = path_zones(img) if c.ROWS_Y == c.ROWS_Y_COOP else None
+    if z is None:
+        m = monsters_on_field(img)
+        return m, m, False
+    on = z["left"] > 1500 or z["band"] > 400 or z["exit"] > 600
+    return on, z["warp"] > MINION_WARP_PX, z["exit"] > 600
+
+
+def boss_wave_flag_lit(wave_state, k_lit):
+    return wave_state == "boss" and bool(k_lit)
+
+
+def late_mode(img):
+    """45 回合後（上方只剩 1 顆圓點＋「+?」，雙 boss）。"""
+    p1 = img[29:34, 266:271, :3].reshape(-1, 3).astype(int).mean(0)
+    return p1[2] - p1[0] > 40
+
+
+def boss_icon_level(img):
+    """上方 boss 圖示的平均亮度（45 回合前在 x 345–395，之後在 x 296–336）。"""
+    ic = img[10:52, 296:336, :3] if late_mode(img) else img[8:58, 345:395, :3]
+    return float(ic.mean())
+
+
+def partner_dice(img):
+    """合作模式上方隊友盤面有幾顆骰子（列中心 y 177/237/297，欄同自己盤面）。0 = 隊友離開了。"""
+    n = 0
+    for y in (177, 237, 297):
+        for x in c.COLS_X:
+            p = img[y - 15:y + 15, x - 15:x + 15, :3].astype(np.float32)
+            if p.std(axis=(0, 1)).mean() > 25 or p.mean() > 110:
+                n += 1
+    return n
+
+
+def decompose_ready(img):
+    """召喚鈕下方的藍色高亮 = 分解冷卻好了（使用者 2026-12-16）。
+    實測召喚鈕左側 (x190–230, y800–850) 平均色：好了約 (84,132,182)；剛分解完 (99,105,88)，
+    冷卻快結束時藍色慢慢變亮（2 秒前約 (75,117,163)），所以門檻抓嚴一點。"""
+    r, g, b = img[800:850, 190:230, :3].reshape(-1, 3).astype(int).mean(0)
+    return b >= 165 and b - r >= 70       # 合作月劍魂實測好了時 (92,122,176)
+
+
+def upgrade_ok(img, k):
+    """第 k 顆骰子的升級鈕能不能按：下方 SP 圖示青色 = 可以；灰色 = 滿級 MAX 或升不起。
+    實測青色約 (131,195,198)，MAX 灰色約 (120,120,120)。"""
+    x = c.UPGRADE_X[k]
+    r, g, b = img[936:948, x - 31:x - 19, :3].reshape(-1, 3).astype(int).mean(0)
+    return g - r > 40
+
+
+def summon_ready(img):
+    """召喚鈕亮白 = 按得下去；SP 不夠（或盤面滿）時鈕變灰。
+    實測：可按時區域內近白像素約 66%，灰掉時 <2%。"""
+    r = img[760:800, 245:295, :3]
+    return (r.min(axis=2) > 200).mean() > 0.2
+
+
+def kind(d):
+    name, _, color = d
+    if name != "boulder":
+        return name
+    return "boulder_red" if color == "red" else "boulder_blue"
+
+
+def label(d):
+    return ZH.get(d[0], d[0]) + COLOR_ZH.get(d[2], "") + (str(d[1]) if d[1] else "")
+
+
+def fits(i, d):
+    """第 i 格的骰子是否符合版面。巨石觸發有 50% 會紅藍換位，所以巨石格不分顏色。"""
+    want = WANT[i]
+    if want.startswith("boulder"):
+        return d[0] == "boulder"
+    return kind(d) == want
+
+
+def split_board(board):
+    """回傳 (keepers, fodder, need)：
+    keepers = 位置正確、留給隊友殺的骰子
+    fodder  = 位置不對的骰子，可以合掉
+    need    = 還沒排好的格子 {格: 要的種類}"""
+    skip = ("empty", "blocked", "unknown")   # unknown = 認不出來（王技能雜訊），不動它
+    keepers = {i for i, d in board.items() if d[0] not in skip and fits(i, d)}
+    fodder = {i for i, d in board.items() if d[0] not in skip and i not in keepers}
+    need = {i: WANT[i] for i in board if i not in keepers}
+    return keepers, fodder, need
+
+
+def plan_boulders_all(board, ban=()):
+    """所有充滿的藍巨石，各配一顆不同的紅巨石。
+    傷害是紅巨石（攻擊型）打的：對隨機目標造成當前血量百分比傷害，目標數依紅巨石點數 → 先配點數高的紅。
+    每顆紅只配一顆藍：觸發有約 50% 換位（2026-12-16 練習實測 178 次 41%），換過去那格變成藍，
+    同一輪再拖一顆同點數藍上去就變合成了。"""
+    reds = sorted((i for i, d in board.items() if kind(d) == "boulder_red" and i not in ban),
+                  key=lambda i: -board[i][1])
+    moves = []
+    for b, d in board.items():
+        if b in ban or d[0] != "boulder" or d[2] != "charged":
+            continue
+        ok = [r for r in reds if BOULDER_SAME_PIP_OK or board[r][1] != d[1] or d[1] == 7]
+        if not ok:
+            continue
+        r = ok[0]
+        reds.remove(r)
+        moves.append((b, r, f"巨石觸發 {label(d)} → {label(board[r])}"))
+    return moves
+
+
+def plan_boulder(board, ban=()):
+    """充滿電的藍巨石 → 拖到紅巨石放傷害（實測 7 點對 7 點也安全，不會合成；50% 紅藍換位）。"""
+    reds = [i for i, d in board.items() if kind(d) == "boulder_red" and i not in ban]
+    for b, d in board.items():
+        if b not in ban and d[0] == "boulder" and d[2] == "charged":
+            # 同點數可能會被當成合成（只驗證過 7 對 7 安全）→ 先避開
+            ok = [r for r in reds if BOULDER_SAME_PIP_OK or board[r][1] != d[1] or d[1] == 7]
+            if ok:
+                r = ok[0]
+                return (b, r, f"巨石觸發 {label(d)} → {label(board[r])}")
+    return None
+
+
+def plan_joker(board, fodder, need, ban=()):
+    """小丑複製成「自己這格」要的骰子（同點數才複製得到）。"""
+    for j, dj in board.items():
+        if dj[0] != "joker" or j not in need:
+            continue
+        want = need[j]
+        cand = [i for i, d in board.items()
+                if i != j and i not in ban and d[1] == dj[1] and kind(d) == want]
+        if not cand and want.startswith("boulder"):
+            cand = [i for i, d in board.items()
+                    if i != j and i not in ban and d[1] == dj[1] and d[0] == "boulder"]
+        if cand:
+            return (j, cand[0], f"小丑（格 {j}）複製 {label(board[cand[0]])}")
+    return None
+
+
+def plan_merge(board, fodder):
+    """只合材料骰；版面骰不動。"""
+    rank = {k: n for n, k in enumerate(FODDER_ORDER)}
+    best = None
+    for a, b in itertools.combinations(sorted(fodder), 2):
+        da, db = board[a], board[b]
+        if da[0] == "joker" or kind(da) != kind(db) or da[1] != db[1] or da[1] >= 7:
+            continue
+        score = (0 if (a in PRIORITY_CELLS or b in PRIORITY_CELLS) else 1, da[1], rank.get(kind(da), 99))
+        if best is None or score < best[0]:
+            best = (score, a, b)
+    if best:
+        _, a, b = best
+        # 合成後新骰子出現在被拖到的那格（b）：讓它落在要扭曲的格子（扭曲格少、小丑也難湊）
+        if WANT[a] == "warp" and WANT[b] != "warp":
+            a, b = b, a
+        if a in PRIORITY_CELLS and b not in PRIORITY_CELLS:
+            a, b = b, a        # 合成結果落在優先格
+        return (a, b, f"合成 {label(board[a])}")
+    return None
+
+
+def plan_unstuck(board, keepers, fodder):
+    """盤面滿又沒得合：放錯位置的小丑複製同點材料，湊一對下一輪合掉。"""
+    for j in sorted(fodder):
+        dj = board[j]
+        if dj[0] != "joker":
+            continue
+        cand = [i for i in fodder if i != j and board[i][1] == dj[1] and board[i][0] != "joker"]
+        if cand:
+            return (j, cand[0], f"卡住，小丑複製 {label(board[cand[0]])} 湊對")
+    return None
+
+
+def kept_transfers(board):
+    """留著調位置的轉換（點數高的優先，點數高才換得動更多骰子）。"""
+    keepers = split_board(board)[0]
+    if len(keepers) >= TRANSFER_RELEASE_AT:
+        return set()
+    ts = sorted((i for i, d in board.items() if d[0] == "transfer"), key=lambda i: -board[i][1])
+    return set(ts[:KEEP_TRANSFERS])
+
+
+def sword_phase(board):
+    return SWORD_CLEAR and len(split_board(board)[0]) >= SWORD_FROM
+
+
+def only_swords_left(board):
+    """除了魔劍以外全部排好（錯位的只剩魔劍）。"""
+    fodder = split_board(board)[1]
+    return bool(fodder) and all(board[i][0] == "sword" for i in fodder)
+
+
+def kept_swords(board):
+    if not sword_phase(board) or only_swords_left(board):
+        return set()
+    # 只留 1 點的魔劍當「按魔劍鈕用」；2 點以上放錯位置的照樣分解或砍
+    ss = sorted((i for i, d in board.items() if d[0] == "sword" and d[1] == 1))
+    return set(ss[:KEEP_SWORDS])
+
+
+def pick_sword_victim(board, fodder):
+    """魔劍主人：放錯位置的骰子，點數低的優先（不選留著的轉換、魔劍、小丑）。"""
+    if only_swords_left(board):   # 其他都排好了 → 魔劍自己當主人，點數減半到 1 點後消失
+        return min(fodder, key=lambda i: board[i][1], default=None)   # fodder 可能被這輪觸發的格子扣光
+    skip = kept_transfers(board) | kept_swords(board)
+    cand = [i for i in fodder if i not in skip
+            and board[i][0] not in ("empty", "blocked", "joker")]  # 小丑不當魔劍主人
+    pri = [i for i in cand if i in PRIORITY_CELLS and board[i][1] >= 2]
+    if pri:
+        return pri[0]          # 優先格放錯、2 點以上：先砍
+    if len(split_board(board)[0]) < SWORD_MID_AT:
+        # 前期：只打 2 點以上的錯位骰（點數高的先），1 點的留著合成
+        cand = [i for i in cand if board[i][1] >= 2]
+        return max(cand, key=lambda i: board[i][1], default=None)
+    # 中後期：1 點直接消失最划算，其次點數低的（減半次數少）
+    return min(cand, key=lambda i: board[i][1], default=None)
+
+
+def plan_transfer_layout(board, fodder):
+    """轉換 T 在格 q；把 T 拖到「q 格要的種類、但放錯位置、點數比 T 低」的骰子 X 上，
+    交換後 X 就到了 q 格。"""
+    for t in sorted(kept_transfers(board), key=lambda i: -board[i][1]):
+        tp = board[t][1]
+        cand = [x for x in fodder if x != t and board[x][0] not in ("transfer", "joker")
+                and board[x][1] < tp and fits(t, board[x])]
+        if cand:
+            x = max(cand, key=lambda x: board[x][1])
+            return (t, x, f"轉換調位：{label(board[x])} 換到格 {t}")
+    return None
+
+
+def pick_decompose(board, fodder):
+    """分解目標：轉換優先（會自己亂換位），其次放錯位置的骰子裡點數最高的。"""
+    keep_t = kept_transfers(board) | kept_swords(board)
+    cand = [i for i in fodder if board[i][0] not in ("empty", "blocked") and i not in keep_t]
+    pri = [i for i in cand if i in PRIORITY_CELLS]
+    if pri:
+        return pri[0]          # 優先格放錯：先分解它（不管前期規則）
+    if SWORD_CLEAR and "sword" in DICE and len(split_board(board)[0]) < SWORD_MID_AT:
+        # 前期（有魔劍的牌組）：2 點以上交給魔劍砍成 1 點，分解只拿轉換（會亂換位）
+        cand = [i for i in cand if board[i][0] == "transfer"]
+    elif any(d[0] == "empty" for d in board.values()):
+        # 盤面還沒滿：只分解轉換和 2 點以上的（1 點的留給合成、魔劍）
+        cand = [i for i in cand if board[i][0] == "transfer" or board[i][1] >= 2]
+    return max(cand, key=lambda i: (board[i][0] == "transfer", board[i][1]), default=None)
+
+
+def plan_transfer(board):
+    transfers = sorted((i for i, d in board.items() if d[0] == "transfer"), key=lambda i: -board[i][1])
+    for t in transfers:
+        for target in TRANSFER_TARGETS:
+            cand = [i for i, d in board.items() if kind(d) == target and d[1] < board[t][1]]
+            if cand:
+                i = max(cand, key=lambda i: board[i][1])
+                return (t, i, f"轉換 {label(board[t])} → {label(board[i])}")
+    return None
+
+
+def pick_master(board):
+    rank = {k: n for n, k in enumerate(MASTER_ORDER)}
+    cand = [i for i, d in board.items() if d[0] not in ("empty", "blocked")]
+    if not cand:
+        return None
+    return min(cand, key=lambda i: (rank.get(kind(board[i]), 99), board[i][1]))
+
+
+def show(board):
+    return "\n".join(
+        " ".join(label(board[r * 5 + col]).ljust(4, "　") for col in range(5)) for r in range(3))
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--dry", action="store_true")
+    ap.add_argument("--basic", action="store_true")
+    ap.add_argument("--seconds", type=float, default=0)
+    ap.add_argument("--deck", help="牌組名稱（decks/ 裡的檔名）或 .json 路徑")
+    ap.add_argument("--practice-sp", action="store_true",
+                    help="練習模式測試用：SP 不夠召喚時按左上「SP +10000」")
+    args = ap.parse_args()
+    if not args.dry:
+        _prune_files()
+        _tee_log()
+    if args.deck:
+        apply_deck(args.deck)
+    print(f"牌組：{DECK_NAME}", flush=True)
+
+    clf = Classifier()
+    start = time.time()
+    last_transfer = last_sword = 0.0
+    up_i = 0
+    last_move = None   # (a, b, 拖之前的 a, 拖之前的 b, 時間)
+    banned = {}        # 格 → 封鎖到的時間（被沉默等原因，拖了沒反應）
+    decomp = None          # (格, 當時的骰子, 時間)：上次分解，下一輪檢查有沒有成功
+    decomp_wait = 0.0      # 冷卻到這個時間前不分解
+    last_sp = 0.0
+    seen = {}              # 格 → (最後一次認得出來的骰子, 時間)
+    stable = {}            # 格 → (骰子, 連續幾張都讀到它)
+    idle = 0               # 連續沒事做的輪數（拿來拉長截圖間隔）
+    dash = None if args.dry else Dash(WANT, ZH, COLOR_ZH)
+    paused = False
+    done_since = None      # 版面全對從什麼時候開始（STOP_WHEN_DONE 用）
+    ticks, health_at, focus_at, away_since = 0, time.time(), 0.0, None
+    errors_box = ERRORS
+    off = 0                # 連續幾張不是對戰畫面
+    wave_raw, wave_n, wave_state = None, 0, None   # 這張圖讀到的回合類型、連續幾張、確定的類型
+    pre_icon = None        # boss 前一回合的 boss 圖示亮度（拿來判斷 boss 出場）
+    boss_since, boss_out = 0.0, True
+    boss_shots = 0         # boss 出場後還要一次放幾顆
+    boss_seen = None       # 這個 boss 回合看到 boss 出生的時間
+    knight_next = False    # 下一隻 boss 是騎士
+    boss_count = 0         # 這場第幾隻 boss（回到對戰畫面、而且中間停超過 15 秒 = 新的一場，歸零）
+    paused_at = 0.0
+    last_trig = 0.0        # 上次巨石觸發時間（小怪回合限速用）
+    trig_at = {}           # 藍巨石格 → 上次觸發時間（同一格 TRIGGER_COOLDOWN 秒內不再觸發）
+    first = c.screencap()
+    import restart_practice
+    c.force_layout("practice" if restart_practice.screen_state(first) == "practice" else "coop")
+    print(f"盤面座標：{'練習' if c.ROWS_Y == c.ROWS_Y_PRACTICE else '合作'} {c.ROWS_Y}", flush=True)
+    while True:
+        img = c.screencap()
+        ticks += 1
+        if not args.dry and time.time() - health_at >= HEALTH_EVERY:
+            health_at = health(ticks, health_at, errors_box)
+            ticks = 0
+        off = 0 if (args.dry or in_battle(img)) else off + 1
+        if off >= 3 or (paused and off):      # 特效偶爾蓋住 SP 圖示 → 連 3 張都不是才算離開對戰
+            if not paused:
+                print(time.strftime("%H:%M:%S"), "不在對戰畫面，暫停動作", flush=True)
+                paused = True
+                paused_at = time.time()
+            if not args.dry and popup_ok(img):
+                c.tap(*POPUP_OK)
+                print(time.strftime("%H:%M:%S"), "按掉「通知」對話框（確認）", flush=True)
+            if not args.dry and time.time() - focus_at > 30:
+                focus_at = time.time()
+                if game_in_front():
+                    away_since = None
+                elif away_since is None:
+                    away_since = time.time()
+                elif time.time() - away_since > 60:
+                    # 遊戲閃退或被切走超過 1 分鐘 → 叫回來（跟點桌面圖示一樣的方式）
+                    c.shell(soul.LAUNCH)
+                    print(time.strftime("%H:%M:%S"), "遊戲不在前景超過 60 秒，重新叫回遊戲", flush=True)
+                    away_since = None
+            if args.seconds and time.time() - start > args.seconds:
+                break
+            time.sleep(2.0)
+            continue
+        if off:                 # 可能是特效閃一下：這輪先不動作
+            time.sleep(TICK)
+            continue
+        if paused:
+            print(time.strftime("%H:%M:%S"), "回到對戰畫面，繼續", flush=True)
+            paused = False
+            if time.time() - paused_at > 15:
+                boss_count = 0             # 停很久 = 換了一場
+                knight_next = False
+                wave_raw, wave_n, wave_state = None, 0, None
+            seen.clear()
+            stable.clear()                 # 連續讀數也作廢（換場後同一格可能剛好同樣讀數）
+            last_move = decomp = None
+        mode_before = list(c.ROWS_Y)
+        c.set_layout(img)
+        if c.ROWS_Y != mode_before:
+            print(f"盤面座標切換 → {c.ROWS_Y}", flush=True)
+            seen.clear()
+        board = clf.read_board(img)
+        fresh = {i for i, d in board.items() if d[0] != "unknown"}   # 這張圖真的看到的格子
+        for i, d in board.items():           # 同一格連續幾張讀到一樣（分解前確認用）
+            if i in fresh:
+                prev = stable.get(i)
+                stable[i] = (d, prev[1] + 1) if prev and prev[0] == d else (d, 1)
+            # 認不出來（unknown）的那張不算數、也不歸零：搜魂的靈魂飄在格子上會一直遮住，
+            # 歸零的話那格永遠湊不到 3 張，錯的骰子就一直不分解（使用者 2026-12-16 回報）
+        # 狙擊鏡的準星圖示、特效閃一下就會讓骰子暫時認不出來 → 沿用幾秒內最後一次的讀數
+        tnow = time.time()
+        for i, d in board.items():
+            if d[0] == "unknown" and i in seen and tnow - seen[i][1] < UNKNOWN_HOLD:
+                board[i] = seen[i][0]
+            elif d[0] != "unknown":
+                seen[i] = (d, tnow)
+        if args.dry:
+            print(show(board))
+            return
+        now = time.time()
+        acts = []
+        # 巨石觸發最優先：每輪一開始就把所有充滿的藍巨石各拖到一顆紅巨石（回合高時王前搖短，要快）
+        fired = set()          # 這輪觸發過的格子，其他動作不要碰（盤面讀數已經舊了）
+        hold = False
+        boss_wave = False
+        if BOULDER_TRIGGER and KNIGHT_HOLD:
+            white, k_gray, k_lit = boss_info(img)
+            cb = card_bonus(img)
+            if cb is None:
+                raw = wave_raw                      # 認不出來（被遮住、換畫面）：維持原判斷
+            elif cb in (3, 6):
+                raw = "boss"
+            elif white >= KNIGHT_HOLD_DOTS and (k_gray or BOSS_HOLD_ALL):
+                raw = "pre"                         # boss 前一回合（45 回合後每個小怪回合都是）
+            else:
+                raw = "minion"
+            # 連 2 張讀到一樣才換狀態（圓點填色、換回合變暗時會跳來跳去）
+            wave_n = wave_n + 1 if raw == wave_raw else 1
+            wave_raw = raw
+            keep = BOSS_KEEP_LATE if late_mode(img) else BOSS_KEEP_CHARGED
+            if wave_n >= 2 and raw != wave_state:
+                if raw == "pre":
+                    knight_next = bool(k_gray)
+                    acts.append(f"boss 快到了：留 {keep} 顆充滿的藍巨石")
+                    pre_icon = None
+                elif raw == "minion":
+                    knight_next = False        # boss 回合結束：騎士標記別帶到下一隻
+                elif raw == "boss":
+                    boss_count += 1
+                    if boss_count in KNIGHT_BOSS_NO:
+                        knight_next = True     # 合作模式第 3 隻 boss（第 15 回合）實測三場都是騎士
+                    acts.append(f"boss 回合（第 {boss_count} 隻）：等 boss 出場" + ("（騎士）" if knight_next else ""))
+                    boss_since, boss_out, boss_seen = now, False, None
+                wave_state = raw
+            lvl = boss_icon_level(img)
+            if wave_state == "pre":
+                pre_icon = lvl if pre_icon is None else 0.7 * pre_icon + 0.3 * lvl
+                knight_next = knight_next or bool(k_gray)   # boss 前一回合只要有一張認出騎士圖示就記住
+            if boss_wave_flag_lit(wave_state, k_lit):
+                knight_next = True                          # boss 回合圖示亮起是亮的騎士
+            boss_wave = wave_state == "boss"
+            hold = wave_state == "pre"
+            if boss_wave and not boss_out:
+                # boss 從左上或左下出生點出來（畫面跟沒怪背景差很多）才算出場；
+                # 騎士：出生約 1 秒就轉盤面 → 一出生就放；其他 boss：等走進格 0／10 扭曲範圍（傷害 180%）再放。
+                # 2026-12-16：原本看 boss 圖示變亮，會比 boss 實際出生早 1 秒，巨石打到小怪、騎士照樣轉盤面
+                z = path_zones(img) or {"top": 0, "bottom": 0, "warp": 0}   # 練習模式沒有背景 → 靠逾時
+                if boss_seen is None and max(z["top"], z["bottom"]) >= BOSS_SPAWN_PX:
+                    boss_seen = now
+                    acts.append("boss 出生" + ("（騎士：立刻放）" if knight_next else "，等它走進扭曲範圍"))
+                why = None
+                if boss_seen is not None and knight_next:
+                    why = "騎士出生"
+                elif boss_seen is not None and z["warp"] >= BOSS_WARP_PX:
+                    why = "boss 進扭曲範圍"
+                elif boss_seen is not None and now - boss_seen > BOSS_WARP_WAIT:
+                    why = f"出生 {BOSS_WARP_WAIT:.0f} 秒還沒進扭曲範圍"
+                elif now - boss_since > BOSS_FALLBACK:
+                    why = "逾時"
+                if why:
+                    boss_out, boss_shots = True, keep
+                    acts.append(f"{why}：放 {keep} 顆巨石秒 boss")
+        on_field, in_warp, leaking = field(img) if BOULDER_TRIGGER else (False, False, False)
+        if BOULDER_TRIGGER and not args.basic and on_field:
+            # 場上沒怪就先別放（使用者 2026-12-16：有怪再放巨石技能）
+            # 只用這張圖真的看到的讀數觸發（沿用的舊讀數可能早就不是充滿電了），
+            # 同一顆藍巨石 TRIGGER_COOLDOWN 秒內不重複觸發（誤判充電時會整輪不睡、狂拖）
+            no_trig = set(banned) | (set(board) - fresh) | {
+                i for i, t in trig_at.items() if now - t < TRIGGER_COOLDOWN}
+            moves = plan_boulders_all(board, no_trig)
+            if hold:
+                # boss 前：留 BOSS_KEEP_CHARGED 顆充滿的，多的照常放（使用者 2026-12-16）
+                charged = sum(1 for i, d in board.items()
+                              if i not in no_trig and d[0] == "boulder" and d[2] == "charged")
+                moves = moves[:max(0, charged - keep)]
+            if boss_wave and not boss_out:
+                moves = []         # boss 回合、boss 還沒出來：一顆都不放（使用者 2026-12-16）
+            elif boss_wave and boss_shots > 0:
+                moves = moves[:boss_shots]     # boss 出場：一次放 keep 顆（一顆就秒），點數高的紅先
+                boss_shots -= len(moves)
+            elif in_warp or leaking:
+                # 小怪在扭曲範圍內（傷害 180%）或快漏到出口：能放的全放（使用者 2026-12-16：一直漏怪）
+                pass
+            else:
+                # 怪還沒走到扭曲範圍：慢慢放，一次一顆，間隔 MINION_TRIGGER_GAP 秒
+                moves = moves[:1] if now - last_trig >= MINION_TRIGGER_GAP else []
+            for b, r, msg in moves:
+                last_trig = now
+                c.drag_cell(b, r, TRIGGER_DRAG_MS)
+                acts.append(msg)
+                fired |= {b, r}
+                trig_at[b] = now
+        has_empty = any(d[0] == "empty" for d in board.values())
+        can_summon = summon_ready(img)
+        if (args.practice_sp and has_empty and not can_summon and now_sp_ok(img)
+                and time.time() - last_sp > 3):
+            c.tap(*PRACTICE_SP_BTN)            # 只在練習模式畫面才按（正式對局沒有這顆）
+            last_sp = time.time()
+            acts.append("練習補 SP")
+            c.sleep(0.3)
+            img = c.screencap()
+            can_summon = summon_ready(img)
+        if has_empty and can_summon:
+            for _ in range(SUMMON_TAPS):
+                c.tap(*c.SUMMON)
+            acts.append("召喚")
+
+        keepers, fodder, need = split_board(board)
+        if STOP_WHEN_DONE and not args.dry:
+            # 版面排完就自己停：15 格都是這張圖真的看到（不是沿用的舊讀數）而且位置正確，連續 STOP_CONFIRM 秒
+            full = all(i in fresh and fits(i, board[i]) for i in range(15))
+            done_since = (done_since or now) if full else None
+            if done_since and now - done_since >= STOP_CONFIRM:
+                print(time.strftime("%H:%M:%S"), f"版面排完（15/15 連續 {STOP_CONFIRM:.0f} 秒），自動停止", flush=True)
+                if dash:
+                    try:
+                        dash.update(img, board, keepers, ["版面排完，自動停止"], {})
+                    except OSError:
+                        pass
+                break
+        move = None
+        if args.basic:
+            move = plan_merge(board, {i for i, d in board.items() if d[0] not in ("empty", "blocked")})
+        else:
+            if (USE_SWORD_MASTER and now - last_sword > SWORD_EVERY
+                    and any(d[0] == "sword" for d in board.values())):
+                m = pick_master(board)
+                if m is not None:
+                    c.tap(c.UPGRADE_X[DICE.index("sword")], c.UPGRADE_Y)
+                    c.sleep(0.5)
+                    c.tap(c.COLS_X[m % 5], c.ROWS_Y[m // 5])
+                    last_sword = now
+                    acts.append(f"魔劍主人 {label(board[m])}")
+                    c.sleep(0.3)
+                    board = clf.read_board(c.screencap())
+                    keepers, fodder, need = split_board(board)
+            # 魔劍本身不花 SP，但骰子消失後補位要召喚（費用越來越高）。
+            # 實測前期一直清 1 點骰，SP 被補位吃光、盤面清空 → 盤沒滿時只砍 2 點以上（減半不會消失）
+            # 使用者指定：分解優先，分解冷卻中才用魔劍
+            # 前期（正確 < SWORD_MID_AT）：魔劍優先，把 2 點以上的錯位骰砍到 1 點再拿去合
+            early = len(keepers) < SWORD_MID_AT
+            decomp_ready = DECOMPOSE and now >= decomp_wait and not decomp
+            if (sword_phase(board) and (early or not decomp_ready)
+                    and now - last_sword > SWORD_EVERY
+                    and any(d[0] == "sword" for d in board.values())):
+                v = pick_sword_victim(board, fodder - fired)
+                if v is not None and has_empty and board[v][1] < 2:
+                    v = None      # 盤沒滿：1 點的砍了會消失、要花 SP 補位 → 留給合成
+                if v is not None:
+                    c.tap(c.UPGRADE_X[DICE.index("sword")], c.UPGRADE_Y)
+                    c.sleep(0.5)
+                    c.tap(c.COLS_X[v % 5], c.ROWS_Y[v // 5])
+                    last_sword = now
+                    acts.append(f"魔劍清除 {label(board[v])}（格 {v}）")
+                    c.sleep(0.3)
+                    board = clf.read_board(c.screencap())
+                    keepers, fodder, need = split_board(board)
+            if not move and TRANSFER_EVERY and now - last_transfer > TRANSFER_EVERY:
+                move = plan_transfer(board)
+                if move:
+                    last_transfer = now
+            # 上一次拖曳後兩格都沒變 → 失敗（例如被王沉默）：目標格封鎖 15 秒、來源格 3 秒
+            if last_move and now - last_move[4] > 0.8:
+                la, lb, da, db, _ = last_move
+                if board[la] == da and board[lb] == db:
+                    banned[lb] = now + 15
+                    banned[la] = now + 3
+                    acts.append(f"格 {lb} 沒反應，暫停 15 秒")
+                last_move = None
+            for i in [i for i, t in banned.items() if now > t]:
+                del banned[i]
+            ban = set(banned) | fired
+            usable = fodder - ban
+            move = (move or plan_transfer_layout(board, usable) or plan_joker(board, usable, need, ban)
+                    or (plan_merge(board, usable - kept_transfers(board) - kept_swords(board))
+                        if (not has_empty or can_summon) else None))
+            # ↑ 有空格又叫不起骰子時不合成：合了只會少一顆骰子、DPS 掉、SP 更少
+            if (not move or move[2].startswith("巨石觸發")) and not has_empty:
+                move = plan_unstuck(board, keepers, fodder - ban) or move
+            if decomp and now - decomp[2] > 1.0:
+                i, before, _ = decomp
+                if board[i] == before:      # 骰子還在：分解冷卻中
+                    decomp_wait = now + DECOMPOSE_RETRY
+                    acts.append("分解冷卻中")
+                decomp = None
+            # 巨石觸發幾乎每輪都有，不能擋住分解
+            # 分解冷卻好了就用（不必等盤面滿）；不分解這輪要拖的骰子
+            # 盤沒滿也分解 2 點以上的錯位骰（pick_decompose 會篩），60 秒才一次，SP 負擔小
+            # 卡魂：版面排好後，用分解移除一顆搜魂、在靈魂往下掉時切出遊戲（見 soul.py）
+            if SOUL_DUPE:
+                soul.observe(img, board)   # 記下讀得到的魂數（挑最高魂用）
+            # 分解冷卻要看畫面（召喚鈕下方高亮）：bot 剛開跑時不知道上次分解的時間（使用者 2026-12-16 回報）
+            # 注意：隊友盤面空的不代表隊友離開（使用者 2026-12-16：對面在），所以不看隊友盤面
+            if (SOUL_DUPE and not has_empty and len(keepers) >= SOUL_DUPE_AT
+                    and now >= decomp_wait and not decomp and decompose_ready(img)):
+                t = soul.pick_target(board, img, SOUL_MIN_RECEIVERS)
+                if t is not None and t not in fired:
+                    r = soul.dupe(t, SOUL_CUT_DELAY, log=lambda m: acts.append(m), board=board)
+                    # 分解還在冷卻：15 秒後再試（每試一次就要先切 3 次，別太頻繁）
+                    decomp_wait = time.time() + (15.0 if r == "cooldown" else DECOMPOSE_COOLDOWN)
+                    move = None        # 盤面已經變了，這輪不再拖
+            if DECOMPOSE and now >= decomp_wait and not decomp and decompose_ready(img):
+                # 分解會把骰子丟掉：只挑「連續 DECOMPOSE_CONFIRM 張都看到同一顆」的格子，
+                # 避免一張誤讀（例如雪球 1 被看成月 7）就把排好的骰子分解掉（使用者 2026-12-16 回報）
+                sure = {i for i in fodder - fired
+                        if i in stable and stable[i][0] == board[i] and stable[i][1] >= DECOMPOSE_CONFIRM}
+                i = pick_decompose(board, sure)
+                if i is not None and not (move and i in move[:2]):
+                    try:      # 除錯：存下分解那格的畫面（logs/decomp_時間_格.png）
+                        from PIL import Image
+                        cx, cy = c.COLS_X[i % 5], c.ROWS_Y[i // 5]
+                        Image.fromarray(img[cy - 40:cy + 40, cx - 40:cx + 40, :3]).resize((160, 160)).save(
+                            os.path.join(os.path.dirname(os.path.abspath(__file__)), "logs",
+                                         time.strftime("decomp_%H%M%S_") + f"{i}.png"))
+                    except (OSError, ValueError):
+                        pass
+                    c.swipe(c.COLS_X[i % 5], c.ROWS_Y[i // 5], *c.DECOMPOSE, 300)
+                    decomp = (i, board[i], now)
+                    decomp_wait = now + DECOMPOSE_COOLDOWN
+                    acts.append(f"分解 {label(board[i])}（格 {i}）")
+            if not has_empty and UPGRADE_ORDER:
+                # 滿級（MAX）或升不起的鈕，下面 SP 圖示會變灰 → 跳過，全灰就不點
+                for _ in range(len(UPGRADE_ORDER)):
+                    k = UPGRADE_ORDER[up_i % len(UPGRADE_ORDER)]
+                    up_i += 1
+                    if upgrade_ok(img, k):
+                        c.tap(c.UPGRADE_X[k], c.UPGRADE_Y)
+                        acts.append("升級")
+                        break
+        if move:
+            a, b, msg = move
+            last_move = (a, b, board[a], board[b], now)
+            c.drag_cell(a, b)
+            acts.append(msg)
+            fired |= {a, b}
+        if decomp and decomp[2] == now:
+            fired.add(decomp[0])
+        for i in fired:            # 動過的格子：舊讀數作廢，下次要重新看到才算
+            seen.pop(i, None)
+            stable.pop(i, None)
+        if acts:
+            print(time.strftime("%H:%M:%S"), "；".join(acts), flush=True)
+        if dash:
+            try:
+                dash.update(img, board, split_board(board)[0], acts, {
+                    "分解冷卻": round(max(0.0, decomp_wait - now), 1),
+                    "魔劍冷卻": round(max(0.0, SWORD_EVERY - (now - last_sword)), 1),
+                    "封鎖格": sorted(banned), "可召喚": bool(can_summon)})
+            except OSError:
+                pass   # 面板讀檔時剛好撞到，下一輪再寫
+        if args.seconds and time.time() - start > args.seconds:
+            break
+        # 有實際動作（不只升級）就回到最快；閒著就每輪多睡 0.25 秒，上限 IDLE_MAX
+        busy = any(not a.startswith("升級") for a in acts)
+        idle = 0 if busy else idle + 1
+        cap = IDLE_MAX_BOULDER if BOULDER_TRIGGER else IDLE_MAX
+        if boss_wave and not boss_out:
+            time.sleep(0.15)       # 等 boss 出生：騎士 1 秒就轉盤面，要看得很勤
+        elif not any(a.startswith("巨石觸發") for a in acts):   # 剛觸發過就馬上再看一次
+            time.sleep(min(cap, TICK + 0.25 * idle))
+
+
+if __name__ == "__main__":
+    import sys
+    import traceback
+    crashes = []
+    while True:
+        try:
+            main()
+            break
+        except KeyboardInterrupt:
+            print("停止")
+            break
+        except SystemExit:
+            raise
+        except Exception:
+            # 長時間跑偶爾會遇到 ADB 斷線之類的例外：記下來、等幾秒重來，別整個停掉
+            traceback.print_exc(file=sys.stdout)
+            crashes = [t for t in crashes if time.time() - t < 300] + [time.time()]
+            try:
+                _mod = sys.modules.get("__main__")
+                if _mod is not None and hasattr(_mod, "ERRORS"):
+                    _mod.ERRORS[0] += 1
+            except Exception:
+                pass
+            if "--dry" in sys.argv or "--seconds" in sys.argv:
+                raise          # 測試模式（trial.py 自己會重啟）→ 真的停
+            mem = "MemoryError" in traceback.format_exc()
+            # 長時間跑不放棄：5 分鐘內錯太多次、或系統記憶體用光 → 等久一點再來；之後 ADB 斷線也會自己重連
+            wait = 60 if (len(crashes) > 5 or mem) else 5
+            print(time.strftime("%H:%M:%S"), f"出錯（5 分鐘內第 {len(crashes)} 次），{wait} 秒後重新開始"
+                  + ("：系統記憶體不足" if mem else ""), flush=True)
+            time.sleep(wait)
