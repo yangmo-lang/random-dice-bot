@@ -30,10 +30,14 @@ class FakeBackend:
         self.calls = []
         self.front = True
         self.moving = False           # adb 截圖畫面有沒有在動（True = 只是視窗擷取卡住）
+        self.mem = 2000.0             # 雷電記憶體（MB）
 
     def adb_alive(self, timeout=5):
         self.calls.append("probe")
         return self.alive
+
+    def ld_mem_mb(self):
+        return self.mem
 
     def adb_moving(self):
         self.calls.append("adb_moving")
@@ -180,6 +184,36 @@ def t_freeze_capture_stuck():
           and wd.n_game == 0 and wd.n_ld == 0 and wd.n_cap == 1)
 
 
+def t_mem_restart_outside_battle():
+    clk, be, logs, wd = make()
+    run(clk, wd, 250)                               # 對戰 250 秒：滿 180 秒後記基準 2000
+    check("對戰中滿 3 分鐘才記記憶體基準", wd.mem_base == 2000.0)
+    be.mem = 3600.0                                 # +1600 > 1536
+    run(clk, wd, 120)                               # 還在對戰：不重開
+    check("記憶體過高但還在對戰：不重開", wd.mem_high and wd.n_ld == 0)
+    run(clk, wd, 20, battle=False)                  # 離開對戰 20 秒：還不到 30 秒
+    check("離開對戰不到 30 秒：還不重開", wd.n_ld == 0)
+    run(clk, wd, 15, battle=False)
+    check("離開對戰滿 30 秒：重開雷電", wd.n_ld == 1 and wd.n_mem == 1 and "quit" in be.calls)
+    check("重開後基準重記", wd.mem_base is None and not wd.mem_high)
+
+
+def t_mem_below_limit():
+    clk, be, logs, wd = make()
+    run(clk, wd, 250)
+    be.mem = 3400.0                                 # +1400 < 1536
+    run(clk, wd, 120)
+    run(clk, wd, 60, battle=False)
+    check("比基準多不到 1.5 GB：不重開", wd.n_ld == 0 and not wd.mem_high)
+
+
+def t_mem_no_base_before_battle():
+    clk, be, logs, wd = make()
+    be.mem = 500.0
+    run(clk, wd, 300, battle=False)                 # 一直在大廳（剛開機記憶體偏低）
+    check("沒對戰過不記基準（避免剛開機偏低的基準）", wd.mem_base is None and wd.n_ld == 0)
+
+
 def t_no_false_freeze():
     clk, be, logs, wd = make()
     run(clk, wd, 100, battle=False, frozen=True)       # 大廳畫面靜止不算凍結
@@ -188,6 +222,7 @@ def t_no_false_freeze():
 
 if __name__ == "__main__":
     for f in (t_freeze_adb_alive, t_freeze_adb_dead, t_adb_three_fails, t_ld_not_running, t_limit,
-              t_away, t_no_false_freeze, t_freeze_capture_stuck, t_launch_retry):
+              t_away, t_no_false_freeze, t_freeze_capture_stuck, t_launch_retry,
+              t_mem_restart_outside_battle, t_mem_below_limit, t_mem_no_base_before_battle):
         f()
     print("全部通過")

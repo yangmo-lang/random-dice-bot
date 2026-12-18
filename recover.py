@@ -26,6 +26,12 @@ FRONT_EVERY = 30.0       # 離開對戰畫面時多久查一次前景
 MAX_RESTARTS = 3         # 每小時最多重開雷電幾次
 RESTART_WINDOW = 3600.0
 LIMIT_RECHECK = 600.0    # 超過上限後多久再檢查
+# 5. 雷電記憶體過高 → 不在對戰時重開雷電（使用者 2026-12-18：門檻比基準多 1.5 GB）
+MEM_RESTART = True
+MEM_LIMIT_MB = 1536.0    # 比基準多這麼多就要重開
+MEM_EVERY = 60.0         # 多久量一次
+MEM_BASE_AFTER = 180.0   # 啟動／重開雷電後，對戰中滿這麼久才記基準（剛開機、載入中記憶體偏低）
+MEM_IDLE_SEC = 30.0      # 記憶體過高時，要連續不在對戰這麼久（比賽結束、大廳）才重開，不中斷比賽
 QUIT_WAIT = 10.0
 BOOT_TIMEOUT = 180.0
 BOOT_POLL = 3.0
@@ -94,6 +100,16 @@ class Backend:
     def reset_capture(self):
         c.reset_capture()
 
+    def ld_mem_mb(self):
+        """雷電模擬器主機程序（Ld9BoxHeadless.exe）的私有記憶體（MB）；量不到回 None。"""
+        try:
+            import psutil
+            n = sum(p.memory_info().private for p in psutil.process_iter(["name"])
+                    if p.info["name"] == "Ld9BoxHeadless.exe")
+            return n / 2**20 if n else None
+        except Exception:
+            return None
+
 
 class Watchdog:
     def __init__(self, log=print, backend=None, clock=time.time, sleep=time.sleep):
@@ -112,14 +128,20 @@ class Watchdog:
         self.restarts = []          # 重開雷電的時間
         self.limit_until = 0.0
         self.limit_logged = False
-        self.n_ld = self.n_game = self.n_adb = self.n_cap = 0
+        self.n_ld = self.n_game = self.n_adb = self.n_cap = self.n_mem = 0
+        self.mem_base = None        # 雷電記憶體基準（MB）
+        self.mem_from = t           # 從這時候起算「對戰中滿 MEM_BASE_AFTER 秒才記基準」
+        self.next_mem = t + MEM_EVERY
+        self.mem_high = False
+        self.off_since = None       # 連續不在對戰從什麼時候開始
 
     def log(self, msg):
         self._log(time.strftime("%H:%M:%S") + " " + msg)
 
     def summary(self):
-        return (f"重開雷電 {self.n_ld}、重開遊戲 {self.n_game}、adb 無回應 {self.n_adb}、"
-                f"重抓視窗 {self.n_cap}")
+        base = f"、記憶體基準 {self.mem_base:.0f} MB" if self.mem_base else ""
+        return (f"重開雷電 {self.n_ld}（其中記憶體過高 {self.n_mem}）、重開遊戲 {self.n_game}、"
+                f"adb 無回應 {self.n_adb}、重抓視窗 {self.n_cap}{base}")
 
     # ---- 主入口 ----
     def tick(self, img, in_battle_now):
@@ -164,6 +186,10 @@ class Watchdog:
                 if self.fails >= PROBE_FAILS:
                     self.restart_ld(f"adb 連續 {self.fails} 次無回應")
                     return
+        # 5. 記憶體
+        self.off_since = None if in_battle_now else (self.off_since or t)
+        if MEM_RESTART and self._check_mem(t, in_battle_now):
+            return
         # 4. 前景
         if in_battle_now:
             self.away_since = None
@@ -177,6 +203,25 @@ class Watchdog:
                 self.log(f"遊戲不在前景超過 {int(AWAY_SEC)} 秒，重新叫回遊戲")
                 self.b.shell(soul.LAUNCH)
                 self.away_since = None
+
+    def _check_mem(self, t, in_battle_now):
+        """雷電記憶體比基準多 MEM_LIMIT_MB 就標記；標記後連續不在對戰 MEM_IDLE_SEC 秒才重開。回傳有沒有重開。"""
+        if t >= self.next_mem:
+            self.next_mem = t + MEM_EVERY
+            mb = self.b.ld_mem_mb()
+            if mb is not None:
+                if self.mem_base is None:
+                    if in_battle_now and t - self.mem_from >= MEM_BASE_AFTER:
+                        self.mem_base = mb
+                        self.log(f"雷電記憶體基準 {mb:.0f} MB（超過 {mb + MEM_LIMIT_MB:.0f} MB 就在比賽外重開）")
+                elif mb - self.mem_base > MEM_LIMIT_MB and not self.mem_high:
+                    self.mem_high = True
+                    self.log(f"雷電記憶體 {mb:.0f} MB，比基準多 {mb - self.mem_base:.0f} MB：等比賽結束（不在對戰）就重開雷電")
+        if self.mem_high and self.off_since is not None and t - self.off_since >= MEM_IDLE_SEC:
+            if self.restart_ld("記憶體過高"):
+                self.n_mem += 1
+            return True
+        return False
 
     def capture_failed(self, err):
         """截圖丟例外（雷電關了、adb 斷了）：馬上查一次雷電與 adb，免得主程式一直重來。"""
@@ -257,5 +302,7 @@ class Watchdog:
         self.fails = 0
         self.away_since = None
         self.next_probe = t + PROBE_EVERY
+        self.mem_base, self.mem_from, self.mem_high = None, t, False   # 重開後重新記基準
+        self.off_since = None
         self.log("雷電恢復流程結束")
         return True
