@@ -212,14 +212,26 @@ def main(argv=None):
                 raise e
         ticks += 1
         inb = B.in_battle(img)
+        if not inb and not args.dry:
+            critical = False         # 不在對戰畫面時絕不延後 Watchdog 探測／記憶體重開／健康檢查
         if wd is not None:
-            wd.tick(img, inb, defer_slow=critical)            # 斷線／當機恢復（騎士／等 boss 關鍵期延後慢探測）
+            n_ld_before = getattr(wd, "n_ld", 0)
+            wd.tick(img, inb, defer_slow=critical and inb)    # 斷線／當機恢復（騎士／等 boss 關鍵期延後慢探測）
+            if getattr(wd, "n_ld", 0) > n_ld_before:
+                B.lower_priority()   # 雷電剛被重開：立刻重套低優先＋E-core 綁核
         if not args.dry and not critical and time.time() - health_at >= B.HEALTH_EVERY:
             health_at = B.health(ticks, health_at, B.ERRORS)
             if wd is not None and not hasattr(B, "WD"):    # bot.health 沒印恢復摘要時自己補一行
                 print(stamp(), "斷線恢復：" + wd.summary(), flush=True)
             ticks = 0
         off = 0 if (args.dry or inb) else off + 1
+        if off and not paused and not args.dry and B.sword_menu_open(img):
+            # 魔劍選單卡住時蓋住 SP 圖示 → 立刻關掉，不等連 3 張觸發暫停與清快取
+            c.tap(c.UPGRADE_X[B.DICE.index("sword")], c.UPGRADE_Y)
+            print(stamp(), "魔劍選主人選單卡著，立刻按魔劍鈕關掉", flush=True)
+            off = 0
+            time.sleep(0.3)
+            continue
         if off >= 3 or (paused and off):      # 特效偶爾蓋住 SP 圖示 → 連 3 張都不是才算離開對戰
             if not paused:
                 print(stamp(), "不在對戰畫面，暫停動作", flush=True)
@@ -360,15 +372,21 @@ def main(argv=None):
                     board, fresh = B.merge_board_reads(clf.read_board(c.screencap()), seen, stable, time.time())
                     last_board = dict(board)
                     keepers, fodder, need = B.split_board(board)
-            # 上一次拖曳後兩格都沒變 → 失敗（例如被王沉默）：目標格封鎖 15 秒、來源格 3 秒
-            if last_move and now - last_move[4] > 0.8:
-                la, lb, da, db, _ = last_move
-                if board[la] == da and board[lb] == db:
+            # 上一次拖曳後兩格都沒變 → 失敗（例如被王沉默）：目標格封鎖 15 秒、來源格 3 秒；
+            # 若剛拖完未滿 0.8 秒但格子已變化就立刻清掉，未變化則先鎖住這兩格避免重複拖曳覆蓋計時
+            pending_move = set()
+            if last_move:
+                la, lb, da, db, lt = last_move
+                if board[la] != da or board[lb] != db:
+                    last_move = None
+                elif now - lt > 0.8:
                     banned[lb] = now + 15
                     banned[la] = now + 3
                     acts.append(f"{cell_zh(lb)}沒反應，暫停 15 秒")
-                last_move = None
-            ban = set(banned) | fired
+                    last_move = None
+                else:
+                    pending_move = {la, lb}
+            ban = set(banned) | fired | pending_move
             usable = fodder - ban
             move = (B.plan_joker(board, usable, need, ban)
                     or (B.plan_merge(board, usable - B.kept_swords(board, keepers, fodder))
@@ -392,13 +410,14 @@ def main(argv=None):
                         if i in stable and stable[i][0] == board[i] and stable[i][1] >= B.DECOMPOSE_CONFIRM}
                 i = B.pick_decompose(board, sure, keepers, fodder)
                 if i is not None and not (move and i in move[:2]):
-                    try:      # 除錯：存下分解那格的畫面（logs/decomp_時間_格.png）
-                        from PIL import Image
-                        cx, cy = c.COLS_X[i % 5], c.ROWS_Y[i // 5]
-                        Image.fromarray(img[cy - 40:cy + 40, cx - 40:cx + 40, :3]).resize((160, 160)).save(
-                            os.path.join(HERE, "logs", time.strftime("decomp_%H%M%S_") + f"{i}.png"))
-                    except (OSError, ValueError):
-                        pass
+                    if B.SAVE_DECOMP:
+                        try:      # 除錯：存下分解那格的畫面（logs/decomp_時間_格.png）
+                            from PIL import Image
+                            cx, cy = c.COLS_X[i % 5], c.ROWS_Y[i // 5]
+                            Image.fromarray(img[cy - 40:cy + 40, cx - 40:cx + 40, :3]).resize((160, 160)).save(
+                                os.path.join(HERE, "logs", time.strftime("decomp_%H%M%S_") + f"{i}.png"))
+                        except (OSError, ValueError):
+                            pass
                     c.swipe(c.COLS_X[i % 5], c.ROWS_Y[i // 5], *c.DECOMPOSE, 300)
                     decomp = (i, board[i], now)
                     decomp_wait = now + B.DECOMPOSE_COOLDOWN

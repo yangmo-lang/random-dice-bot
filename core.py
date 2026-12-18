@@ -91,18 +91,30 @@ def adb(*args, binary=False, tries=4):
 _BUF = None   # ADB screencap 專用緩衝區：延遲配置（視窗擷取不佔這 2.1 MB）
 
 
+def _recv_exact(sock, n):
+    out = bytearray()
+    while len(out) < n:
+        chunk = sock.recv(n - len(out))
+        if not chunk:
+            break
+        out += chunk
+    return bytes(out)
+
+
+def _adb_send(sock, msg):
+    b = msg.encode()
+    sock.sendall(b"%04x" % len(b) + b)
+    st = _recv_exact(sock, 4)
+    if st != b"OKAY":
+        raise OSError(f"adb server 回 {st!r}：{msg}")
+
+
 def _service_into(service, buf, timeout=15):
     """跟 _service 一樣，但讀進事先配好的 buf，回傳讀到幾個位元組。"""
-    def send(sock, msg):
-        b = msg.encode()
-        sock.sendall(b"%04x" % len(b) + b)
-        st = sock.recv(4)
-        if st != b"OKAY":
-            raise OSError(f"adb server 回 {st!r}：{msg}")
     mv = memoryview(buf)
     with socket.create_connection(("127.0.0.1", 5037), timeout=timeout) as sock:
-        send(sock, f"host:transport:{DEVICE}")
-        send(sock, service)
+        _adb_send(sock, f"host:transport:{DEVICE}")
+        _adb_send(sock, service)
         n = 0
         while True:
             if n >= len(buf):
@@ -116,15 +128,9 @@ def _service_into(service, buf, timeout=15):
 def _service(service, timeout=15):
     """直接跟 ADB server（127.0.0.1:5037）講話跑一個服務，不開 adb.exe。
     長時間跑每張截圖都開一個 adb.exe，Windows 最後會拒絕再開（0xC0000142），所以改走 socket。"""
-    def send(sock, msg):
-        b = msg.encode()
-        sock.sendall(b"%04x" % len(b) + b)
-        st = sock.recv(4)
-        if st != b"OKAY":
-            raise OSError(f"adb server 回 {st!r}：{msg}")
     with socket.create_connection(("127.0.0.1", 5037), timeout=timeout) as sock:
-        send(sock, f"host:transport:{DEVICE}")
-        send(sock, service)
+        _adb_send(sock, f"host:transport:{DEVICE}")
+        _adb_send(sock, service)
         buf = bytearray()
         while True:
             chunk = sock.recv(1 << 20)
@@ -363,7 +369,7 @@ class _Monkey:
         for m in (f"host:transport:{DEVICE}", f"shell:monkey --port {self.PORT_DEV} >/dev/null 2>&1"):
             b = m.encode()
             hold.sendall(b"%04x" % len(b) + b)
-            if hold.recv(4) != b"OKAY":
+            if _recv_exact(hold, 4) != b"OKAY":
                 raise OSError("monkey 開不起來")
         self.hold = hold
         adb("forward", f"tcp:{self.PORT_PC}", f"tcp:{self.PORT_DEV}")

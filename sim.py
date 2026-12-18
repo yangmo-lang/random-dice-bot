@@ -89,6 +89,7 @@ class Frames:
 class FakeWatchdog:
     """假的 recover.Watchdog：不碰 adb／雷電。"""
     ticks = 0
+    n_ld = 0
 
     def __init__(self, log=print, **k):
         pass
@@ -152,6 +153,8 @@ def install(frames, cost, record_dir, mods):
             m.Watchdog = FakeWatchdog
         if hasattr(m, "LD_AUTO_RESTART"):
             m.LD_AUTO_RESTART = False
+        if hasattr(m, "SAVE_DECOMP"):
+            m.SAVE_DECOMP = False
         if hasattr(m, "RECORD_LATE"):
             m.RECORD_LATE = bool(record_dir)
             if record_dir:

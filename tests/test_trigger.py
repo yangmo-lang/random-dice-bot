@@ -86,8 +86,17 @@ def t_expired_banned_dict_ignored():
         B.field, B.c.drag_cell, B.KNIGHT_HOLD = old_field, old_drag, old_kh
 
 
+def t_high_pip_blue_first():
+    """多顆充滿藍巨石時優先放點數最高的藍（充電快、不浪費高點藍滿電閒置時間）。"""
+    b = {i: ("boulder", 4, "red") for i in range(15)}
+    b[1] = ("boulder", 2, "charged")
+    b[11] = ("boulder", 7, "charged")
+    moves = B.plan_boulders_all(b)
+    check("高點藍巨石優先觸發", len(moves) == 2 and moves[0][0] == 11 and moves[1][0] == 1)
+
+
 if __name__ == "__main__":
     for f in (t_two_fails_ban, t_success_resets, t_swap_is_success, t_stale_ignored, t_not_seen_waits,
-              t_expired_banned_dict_ignored):
+              t_expired_banned_dict_ignored, t_high_pip_blue_first):
         f()
     print("全部通過")

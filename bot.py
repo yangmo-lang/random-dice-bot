@@ -60,6 +60,7 @@ MASTER_ORDER = ["transfer", "joker", "sword", "boulder_blue", "warp", "boulder_r
 UPGRADE_ORDER = [0, 1]   # 盤面滿時每輪輪流升級：0=巨石 1=扭曲（魔劍鈕會跳選主人，別放）
 PRIORITY_CELLS = []       # 優先排好的格子（牌組設定檔指定）。巨扭、月劍扭用 [10]：格 10 左下扭曲的範圍蓋住左下出生點往上的路，boss 一出生就在範圍內（使用者 2026-12-16）
 DECOMPOSE = True         # 卡住時把放錯位置的骰子拖到召喚鈕下方分解
+SAVE_DECOMP = True       # 分解時存截圖到 logs/decomp_*.png（sim.py 離線模擬時會關掉）
 DECOMPOSE_COOLDOWN = 60.0  # 分解冷卻 60 秒
 DECOMPOSE_CONFIRM = 3    # 分解前同一格要連續幾張讀到同一顆骰子
 DECOMPOSE_RETRY = 5.0    # 分解沒成功（冷卻計算有誤差）就等幾秒再試
@@ -200,19 +201,22 @@ def popup_ok(img):
 
 
 def sword_pick(v):
-    """按魔劍鈕 → 點第 v 格當主人。點完確認「請選擇魔劍的主人」選單關了；沒關（點太早、點被吃掉）
-    就再按魔劍鈕取消，免得選單蓋住 SP 圖示讓 bot 以為離開對戰而卡住（2026-12-18 練習實測卡死）。
+    """按魔劍鈕 → 確認選單有開 → 點第 v 格當主人。點完確認「請選擇魔劍的主人」選單關了；沒關
+    就再按魔劍鈕取消（最多補按 2 次），免得選單蓋住 SP 圖示讓 bot 以為離開對戰而卡住。
     回傳 True = 選單正常關閉。"""
     k = DICE.index("sword")
     c.tap(c.UPGRADE_X[k], c.UPGRADE_Y)
     c.sleep(0.5)
+    if not sword_menu_open(c.screencap()):
+        return False           # 選單根本沒開（魔劍剛消失或點擊被吃掉），不要盲點盤面
     c.tap(c.COLS_X[v % 5], c.ROWS_Y[v // 5])
-    c.sleep(0.3)
-    if sword_menu_open(c.screencap()):
+    c.sleep(0.35)
+    for _ in range(2):
+        if not sword_menu_open(c.screencap()):
+            return True
         c.tap(c.UPGRADE_X[k], c.UPGRADE_Y)
         c.sleep(0.3)
-        return False
-    return True
+    return False
 
 
 def sword_menu_open(img):
@@ -1057,10 +1061,12 @@ def plan_boulders_all(board, ban=()):
     同一輪再拖一顆同點數藍上去就變合成了。"""
     reds = sorted((i for i, d in board.items() if kind(d) == "boulder_red" and i not in ban),
                   key=lambda i: -board[i][1])
+    # 高點數藍巨石充電較快：只放 1 顆時先放高點藍，避免高點藍滿電閒置浪費充能時間
+    blues = sorted((i for i, d in board.items() if i not in ban and d[0] == "boulder" and d[2] == "charged"),
+                   key=lambda i: -board[i][1])
     moves = []
-    for b, d in board.items():
-        if b in ban or d[0] != "boulder" or d[2] != "charged":
-            continue
+    for b in blues:
+        d = board[b]
         ok = [r for r in reds if BOULDER_SAME_PIP_OK or board[r][1] != d[1] or d[1] == 7]
         if not ok:
             continue
@@ -1303,13 +1309,25 @@ def main():
             except OSError:
                 raise e
         ticks += 1
+        battle_now = args.dry or in_battle(img)
+        if not battle_now:
+            critical = False         # 不在對戰畫面時絕不延後 Watchdog 探測／記憶體重開／健康檢查
         if not args.dry and not critical and time.time() - health_at >= HEALTH_EVERY:
             health_at = health(ticks, health_at, errors_box)
             ticks = 0
-        battle_now = args.dry or in_battle(img)
         if WD is not None and not args.dry:
-            WD.tick(img, battle_now, defer_slow=critical)     # 斷線／當機恢復（騎士／等 boss 關鍵期延後慢探測）
+            n_ld_before = getattr(WD, "n_ld", 0)
+            WD.tick(img, battle_now, defer_slow=critical and battle_now)
+            if getattr(WD, "n_ld", 0) > n_ld_before:
+                lower_priority()     # 雷電剛被重開：立刻重套低優先＋E-core 綁核，不必等 5 分鐘健康檢查
         off = 0 if battle_now else off + 1
+        if off and not paused and not args.dry and "sword" in DICE and sword_menu_open(img):
+            # 魔劍選單卡住時蓋住 SP 圖示 → 立刻關掉，不等連 3 張觸發暫停與清快取
+            c.tap(c.UPGRADE_X[DICE.index("sword")], c.UPGRADE_Y)
+            print(time.strftime("%H:%M:%S"), "魔劍選主人選單卡著，立刻按魔劍鈕關掉", flush=True)
+            off = 0
+            time.sleep(0.3)
+            continue
         if off >= 3 or (paused and off):      # 特效偶爾蓋住 SP 圖示 → 連 3 張都不是才算離開對戰
             if not paused:
                 print(time.strftime("%H:%M:%S"), "不在對戰畫面，暫停動作", flush=True)
@@ -1415,15 +1433,21 @@ def main():
                 move = plan_transfer(board)
                 if move:
                     last_transfer = now
-            # 上一次拖曳後兩格都沒變 → 失敗（例如被王沉默）：目標格封鎖 15 秒、來源格 3 秒
-            if last_move and now - last_move[4] > 0.8:
-                la, lb, da, db, _ = last_move
-                if board[la] == da and board[lb] == db:
+            # 上一次拖曳後兩格都沒變 → 失敗（例如被王沉默）：目標格封鎖 15 秒、來源格 3 秒；
+            # 若剛拖完未滿 0.8 秒但格子已變化就立刻清掉，未變化則先鎖住這兩格避免重複拖曳覆蓋計時
+            pending_move = set()
+            if last_move:
+                la, lb, da, db, lt = last_move
+                if board[la] != da or board[lb] != db:
+                    last_move = None
+                elif now - lt > 0.8:
                     banned[lb] = now + 15
                     banned[la] = now + 3
                     acts.append(f"格 {lb} 沒反應，暫停 15 秒")
-                last_move = None
-            ban = set(banned) | fired
+                    last_move = None
+                else:
+                    pending_move = {la, lb}
+            ban = set(banned) | fired | pending_move
             usable = fodder - ban
             move = (move or plan_transfer_layout(board, usable, keepers) or plan_joker(board, usable, need, ban)
                     or (plan_merge(board, usable - kept_transfers(board, keepers) - kept_swords(board, keepers, fodder))
@@ -1460,14 +1484,15 @@ def main():
                         if i in stable and stable[i][0] == board[i] and stable[i][1] >= DECOMPOSE_CONFIRM}
                 i = pick_decompose(board, sure, keepers, fodder)
                 if i is not None and not (move and i in move[:2]):
-                    try:      # 除錯：存下分解那格的畫面（logs/decomp_時間_格.png）
-                        from PIL import Image
-                        cx, cy = c.COLS_X[i % 5], c.ROWS_Y[i // 5]
-                        Image.fromarray(img[cy - 40:cy + 40, cx - 40:cx + 40, :3]).resize((160, 160)).save(
-                            os.path.join(os.path.dirname(os.path.abspath(__file__)), "logs",
-                                         time.strftime("decomp_%H%M%S_") + f"{i}.png"))
-                    except (OSError, ValueError):
-                        pass
+                    if SAVE_DECOMP:
+                        try:      # 除錯：存下分解那格的畫面（logs/decomp_時間_格.png）
+                            from PIL import Image
+                            cx, cy = c.COLS_X[i % 5], c.ROWS_Y[i // 5]
+                            Image.fromarray(img[cy - 40:cy + 40, cx - 40:cx + 40, :3]).resize((160, 160)).save(
+                                os.path.join(os.path.dirname(os.path.abspath(__file__)), "logs",
+                                             time.strftime("decomp_%H%M%S_") + f"{i}.png"))
+                        except (OSError, ValueError):
+                            pass
                     c.swipe(c.COLS_X[i % 5], c.ROWS_Y[i // 5], *c.DECOMPOSE, 300)
                     decomp = (i, board[i], now)
                     decomp_wait = now + DECOMPOSE_COOLDOWN
