@@ -455,10 +455,8 @@ def boss_info(img, check_icon=True):
     late = p1[2] - p1[0] > 40 and abs(p2[2] - p2[0]) < 12
     if late:
         # 45 回合後：每 2 回合一次雙 boss（47、49、51…），上方只剩 1 顆圓點（x 282）＋「+?」。
-        # 雙 boss 回合圓點純白（75 百分位實測都是 255）；小怪回合圓點灰、慢慢填（實測最亮 230）。
-        # 換算成前期的說法：boss 回合 = 4 顆白，小怪回合 = boss 前一回合（3 顆白）
-        dot = np.percentile(img[27:36, 278:287, :3].min(axis=2), 75)
-        white = 4 if dot >= 250 else 3   # 小怪回合快結束時灰點會到 230 左右
+        # 雙 boss 回合圓點純白（81 像素的 75 百分位 ≥ 250 ⇔ 至少 21 像素 ≥ 250，免 np.percentile 開銷）
+        white = 4 if int((img[27:36, 278:287, :3].min(axis=2) >= 250).sum()) >= 21 else 3
     else:
         dots = [img[28:35, x - 3:x + 4, :3].mean() for x in (268, 289, 310, 331)]
         top = max(dots)
@@ -574,14 +572,15 @@ def wave_number(img):
     T = _WAVE_T[0]
     if T is None:
         return None
-    m = img[14:52, 140:258, :3].min(axis=2) > 200
+    # 只切「回合」右側的數字區（x 185–258, y 20–48），跳過中文字「回合」可省 65% BFS 像素並減少快取失效
+    m = img[20:48, 185:258, :3].min(axis=2) > 200
     if _WAVE_LAST[0] is not None and _WAVE_LAST[1] == WAVE_DIGIT_MAX and np.array_equal(m, _WAVE_LAST[0]):
         return _WAVE_LAST[2]
     from PIL import Image
     ds = []
     for y0, y1, x0, x1, pts in _label_cc(m):
         h, w = y1 - y0, x1 - x0
-        if 13 <= h <= 19 and 3 <= w <= 14 and 8 <= y0 <= 14 and x0 >= 45:
+        if 13 <= h <= 19 and 3 <= w <= 14 and 2 <= y0 <= 8:
             patch = np.zeros((h, w), dtype=np.uint8)
             for py, px in pts:
                 patch[py - y0, px - x0] = 255
@@ -608,21 +607,26 @@ WAVE_DIGIT_MAX = 25.0   # 數字跟最像模板的差（112 格加總）超過�
 
 
 _CARD = []
+_CARD_MAT = [None, None]   # (bool 矩陣 (K, 169), 對應數字 tuple)：一次向量化比對所有卡牌模板
 
 
 def card_bonus(img):
     """右上角卡牌「+N」：boss 回合 +3（45 回合後 +6），小怪回合 +1／+2。認不出來回 None。
     實測 4 種圖案每張畫面都一模一樣（13x13 二值），比圓點穩：圓點在 boss 前一回合會一閃一閃。"""
-    if not _CARD:
-        # card_{d}.npy = 原生 540x960 的圖案；card_{d}_deg*.npy = 視窗縮小（439x781）再放大回來的樣子（螢幕 125% 縮放）
-        for d in (1, 2, 3, 6):
-            for p in sorted(glob.glob(os.path.join(BOSS_DIR, f"card_{d}.npy")) + glob.glob(os.path.join(BOSS_DIR, f"card_{d}_deg*.npy"))):
-                _CARD.append((d, np.load(p)))
-    if not _CARD:
-        return None
-    b = img[21:34, 457:470, :3].min(axis=2) > 170
-    d, diff = min(((d, int((b != t).sum())) for d, t in _CARD), key=lambda x: x[1])
-    return d if diff <= 12 else None
+    if _CARD_MAT[0] is None:
+        if not _CARD:
+            # card_{d}.npy = 原生 540x960 的圖案；card_{d}_deg*.npy = 視窗縮小（439x781）再放大回來的樣子（螢幕 125% 縮放）
+            for d in (1, 2, 3, 6):
+                for p in sorted(glob.glob(os.path.join(BOSS_DIR, f"card_{d}.npy")) + glob.glob(os.path.join(BOSS_DIR, f"card_{d}_deg*.npy"))):
+                    _CARD.append((d, np.load(p)))
+        if not _CARD:
+            return None
+        _CARD_MAT[0] = np.stack([t.astype(np.bool_).ravel() for _, t in _CARD])
+        _CARD_MAT[1] = tuple(d for d, _ in _CARD)
+    b = (img[21:34, 457:470, :3].min(axis=2) > 170).ravel()
+    diffs = np.not_equal(_CARD_MAT[0], b).sum(axis=1)
+    k = int(diffs.argmin())
+    return _CARD_MAT[1][k] if int(diffs[k]) <= 12 else None
 
 
 _PATH_BG = []
@@ -950,7 +954,9 @@ class WaveBossTracker:
             # 連 2 張讀到一樣才換狀態（圓點填色、換回合變暗時會跳來跳去）
             self.wave_n = self.wave_n + 1 if wr == self.wave_raw else 1
             self.wave_raw = wr
-            wave_no = wave_number(img)              # 左上「回合 N」（讀不到 = None，退回數 boss）
+            # 45+ 回合已鎖定且停在同一 boss 狀態緊盯出王時，免每 50ms 重跑 wave_number OCR
+            need_wave = not (self.is_late and cb == 6 and wr == self.wave_state == "boss")
+            wave_no = wave_number(img) if need_wave else None
             if wave_no is not None and wave_no <= 3 and (self.is_late or self.boss_count > 0):
                 self.reset_match()                  # 快速開新局（暫停 ≤15 秒未重置）：自動清掉上場狀態
                 self.wave_raw, self.wave_n = wr, 1

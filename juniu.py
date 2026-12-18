@@ -22,9 +22,11 @@ _os.environ.setdefault("RDBOT_DECK", "巨扭")          # vision.Classifier 只�
 import argparse
 import glob
 import os
+import queue
 import re
 import subprocess
 import sys
+import threading
 import time
 
 import numpy as np
@@ -114,27 +116,62 @@ def read_cells(clf, img, idxs):
     return clf.read_board(img, idxs)
 
 
-_late_state = {"last": 0.0, "files": None, "dir": None}
+_late_state = {"last": 0.0, "files": None, "dir": None, "q": None}
 
 
-def record_late(img, now, wave_state, out_dir=None):
+def _late_worker(q):
+    from PIL import Image
+    while True:
+        item = q.get()
+        if item is None:
+            return
+        arr, name, d = item
+        try:
+            os.makedirs(d, exist_ok=True)
+            if _late_state["files"] is None or _late_state["dir"] != d:
+                _late_state["files"] = sorted(glob.glob(os.path.join(d, "late_*.jpg")))
+                _late_state["dir"] = d
+            Image.fromarray(arr).save(name, quality=LATE_QUALITY)
+            files = _late_state["files"]
+            files.append(name)
+            while len(files) > LATE_MAX:
+                try:
+                    os.remove(files.pop(0))
+                except OSError:
+                    pass
+        except OSError:
+            pass
+
+
+def record_late(img, now, wave_state, out_dir=None, async_save=False):
     """45 回合後（late_mode）且是 boss 前／boss 回合：每秒存一張 jpg 到 logs/late/，總數上限 LATE_MAX
-    （超過刪最舊）。回傳存的檔名或 None。"""
+    （超過刪最舊）。async_save=True 時交給背景執行緒壓縮寫碟，避免 Boss 爆發期卡主迴圈。回傳檔名或 None。"""
     if not RECORD_LATE or wave_state not in ("pre", "boss"):
         return None
     if now - _late_state["last"] < LATE_EVERY or not B.late_mode(img):
         return None
-    from PIL import Image
     d = out_dir or LATE_DIR
     _late_state["last"] = now
+    name = os.path.join(d, time.strftime("late_%Y%m%d_%H%M%S", time.localtime(now))
+                        + f"_{int(now * 100) % 100:02d}_{wave_state}.jpg")
+    arr = np.asarray(img)[:, :, :3]
+    if async_save:
+        q = _late_state["q"]
+        if q is None:
+            q = _late_state["q"] = queue.Queue(maxsize=2)
+            threading.Thread(target=_late_worker, args=(q,), daemon=True).start()
+        try:
+            q.put_nowait((arr.copy(), name, d))
+            return name
+        except queue.Full:
+            return None
+    from PIL import Image
     try:
         os.makedirs(d, exist_ok=True)
         if _late_state["files"] is None or _late_state["dir"] != d:     # 第一次：記下資料夾裡原有的檔案
             _late_state["files"] = sorted(glob.glob(os.path.join(d, "late_*.jpg")))
             _late_state["dir"] = d
-        name = os.path.join(d, time.strftime("late_%Y%m%d_%H%M%S", time.localtime(now))
-                            + f"_{int(now * 100) % 100:02d}_{wave_state}.jpg")
-        Image.fromarray(np.asarray(img)[:, :, :3]).save(name, quality=LATE_QUALITY)
+        Image.fromarray(arr).save(name, quality=LATE_QUALITY)
         files = _late_state["files"]
         files.append(name)
         while len(files) > LATE_MAX:
@@ -285,7 +322,7 @@ def main(argv=None):
         if maint and MAINT_PARTIAL and wb.waiting_boss() and last_board is not None and tnow - last_full < MAINT_FULL_EVERY:
             w_acts, hold, boss_wave, keep = wb.update_wave(img, tnow)
             if wb.waiting_boss():
-                record_late(img, tnow, wb.wave_state)
+                record_late(img, tnow, wb.wave_state, async_save=True)
                 wb.out_since = None
                 if w_acts:
                     print(stamp(), "；".join(w_acts), flush=True)
@@ -344,7 +381,7 @@ def main(argv=None):
             critical = (boss_wave and (not wb.boss_out or wb.boss_active)) or (hold and (wb.knight_next or wb.is_late))
         else:
             fired, acts, critical = wb.step(img, board, fresh, banned, now, allow_trigger=True)
-            record_late(img, now, wb.wave_state)
+            record_late(img, now, wb.wave_state, async_save=True)
         if not maint:
             has_empty = any(d[0] == "empty" for d in board.values())
             can_summon = B.summon_ready(img)

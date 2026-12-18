@@ -237,17 +237,10 @@ class Classifier:
                 p = ps[idx]
                 votes[p] = votes.get(p, 0) + 1
             return (name, max(votes, key=votes.get), True)
-        n = pips.count_pips(crop)
-        # 跟某個模板幾乎一模一樣（>0.96），且明顯比別的點數像 → 信模板的點數。
-        # 金色天上聖劍是橘點配黃底，數點位會錯，靠這個
-        if d[j0] > 0.96 and self.y[j0][1] != 7:
-            mask = self._diff_pip_mask.get(self.y[j0])
-            if mask is None or not mask.any() or float(d[j0] - d[mask].max()) > 0.03:
-                n = self.y[j0][1]
-        # 7 點（★）和 1 點（中央單點／圓圈）看骰子中央最準，數點位常錯：
-        # 合作模式實測月亮 1 點（圓圈）被數成 5、金色天上聖劍 7 點被數成 5（2026-12-16）。
-        # 中央邊緣圖跟同種所有點數的模板比，★ 最像 → 7；1 點明顯最像 → 1
+        # 先跑中央邊緣（比 count_pips 快 5 倍）：7 點星星直接短路，維持期全 7 點紅巨石／扭曲免跑 count_pips
         cm = self._center_mat.get(name)
+        sims = None
+        top = None
         if cm is not None:
             x = center_feature(crop)
             mat, slices = cm
@@ -257,9 +250,17 @@ class Classifier:
                 top = max(sims, key=sims.get)
                 if top == 7 and (sims[7] >= STAR_SIM or (
                         self.y[j0][1] == 7 and sims[7] >= 0.36 and sims[7] - sims.get(1, 0.0) >= 0.06)):
-                    n = 7
-                elif top == 1 and n != 1 and sims[1] - sims.get(n, -1.0) > 0.15:
-                    n = 1
+                    return (name, 7, charged)
+        # 跟某個非 7 點模板幾乎一模一樣（>0.96）且明顯比別的點數像 → 直接信模板點數，也省掉 count_pips
+        n = None
+        if d[j0] > 0.96 and self.y[j0][1] != 7:
+            mask = self._diff_pip_mask.get(self.y[j0])
+            if mask is None or not mask.any() or float(d[j0] - d[mask].max()) > 0.03:
+                n = self.y[j0][1]
+        if n is None:
+            n = pips.count_pips(crop)
+        if sims and top == 1 and n != 1 and sims[1] - sims.get(n, -1.0) > 0.15:
+            n = 1
         return (name, n, charged)
 
     def predict(self, crop):
