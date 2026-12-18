@@ -21,6 +21,7 @@ import argparse
 import itertools
 import json
 import os
+import subprocess
 import time
 
 import numpy as np
@@ -1358,13 +1359,13 @@ def main():
     while True:
         try:
             img = c.screencap()
-        except OSError as e:
+        except (OSError, subprocess.SubprocessError) as e:
             if WD is None or args.dry:
                 raise
             WD.capture_failed(e)         # 雷電關了就啟動；否則等一下再試，連續失敗才由例外外殼接手
             try:
                 img = c.screencap()
-            except OSError:
+            except (OSError, subprocess.SubprocessError):
                 raise e
         if not layout_init:
             layout_init = True
@@ -1487,8 +1488,9 @@ def main():
                     and now - last_sword > SWORD_EVERY
                     and any(d[0] == "sword" for d in board.values())):
                 decomp_pending = {decomp[0]} if decomp else set()
-                # 盤沒滿時先篩出 2 點以上再挑目標（避免中後期挑到 1 點後丟棄、放著高點錯位骰不砍）
-                sword_pool = {i for i in fodder - fired - decomp_pending if not has_empty or board[i][1] >= 2}
+                # 盤沒滿時先篩出 2 點以上再挑目標，同時排除無反應封鎖格（banned）
+                sword_pool = {i for i in fodder - fired - decomp_pending - set(banned)
+                              if not has_empty or board[i][1] >= 2}
                 v = pick_sword_victim(board, sword_pool, keepers, fodder)
                 if v is not None:
                     ok = sword_pick(v)

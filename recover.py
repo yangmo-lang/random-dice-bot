@@ -105,6 +105,22 @@ class Backend:
     def reset_capture(self):
         c.reset_capture()
 
+    def _index_vbox_pid(self):
+        """從 ldconsole list2 找出 c.LD_INDEX 對應那台 Ld9BoxHeadless.exe 的 PID（第 7 欄），
+        雙開多台雷電時只量測自己那台的記憶體，不受其他模擬器開關影響。"""
+        try:
+            out = subprocess.run([c.LDCONSOLE, "list2"], capture_output=True, timeout=10,
+                                 creationflags=c.NOWIN).stdout.decode("utf-8", "replace")
+            for line in out.splitlines():
+                f = line.split(",")
+                if len(f) > 6 and f[0].strip() == str(c.LD_INDEX) and f[6].strip().isdigit():
+                    pid = int(f[6])
+                    if pid > 0:
+                        return pid
+        except (OSError, subprocess.SubprocessError, ValueError):
+            pass
+        return None
+
     def ld_mem_mb(self):
         """雷電模擬器主機程序（Ld9BoxHeadless.exe）的私有記憶體（MB）；量不到回 None。"""
         try:
@@ -117,7 +133,16 @@ class Backend:
                 except (psutil.Error, OSError):
                     pass
             if not alive:
-                alive = [p for p in psutil.process_iter(["name"]) if p.info["name"] == "Ld9BoxHeadless.exe"]
+                pid = self._index_vbox_pid()
+                if pid is not None:
+                    try:
+                        p = psutil.Process(pid)
+                        if p.is_running() and p.name() == "Ld9BoxHeadless.exe":
+                            alive = [p]
+                    except (psutil.Error, OSError):
+                        pass
+                if not alive:
+                    alive = [p for p in psutil.process_iter(["name"]) if p.info["name"] == "Ld9BoxHeadless.exe"]
             self._ld_procs = alive
             n = 0
             for p in alive:

@@ -210,6 +210,13 @@ class Classifier:
         j0 = int(np.argmax(d))
         name = self.y[j0][0]
         if d[j0] < UNKNOWN_SIM:
+            # 紅巨石發射粉紅雷射瞬間會整格亮粉紅（sim ~0.54、R>190 且 R-G>60、B-G>35），
+            # 直接辨識回紅巨石，避免單紅連發時因當幀變 unknown 卡頓 1 秒（2026-12-18 回合 105 實測）
+            if name == "boulder" and d[j0] >= 0.48 and boulder_color(crop) == "red":
+                p = crop[8:-8, 8:-8].astype(np.float32)
+                rm, gm, bm = p.mean(axis=(0, 1))
+                if rm > 190 and rm - gm > 60 and bm > gm + 35:
+                    return ("boulder", self.y[j0][1], False)
             # 跟所有模板都不像：王技能的雜訊、變身中的骰子… 不猜，交給 bot 跳過
             return ("unknown", 0, None)
         if name == "empty":
@@ -248,7 +255,8 @@ class Classifier:
             sims = {p: float(scores[a:b].max()) for p, a, b in slices}
             if sims:
                 top = max(sims, key=sims.get)
-                if top == 7 and sims[7] >= STAR_SIM:
+                if top == 7 and (sims[7] >= STAR_SIM or (
+                        self.y[j0][1] == 7 and sims[7] >= 0.36 and sims[7] - sims.get(1, 0.0) >= 0.06)):
                     n = 7
                 elif top == 1 and n != 1 and sims[1] - sims.get(n, -1.0) > 0.15:
                     n = 1
