@@ -148,9 +148,49 @@ def t_layout_logic_fixes():
     check("plan_joker 優先複製格 10（PRIORITY_CELLS）", mv is not None and mv[0] == 10 and mv[1] == 0)
 
 
+def t_blue_only_maintenance():
+    """維持期藍對藍觸發：完全不動紅巨石、優先配未充滿藍、避開同點 < 7 防誤合成，且滿藍對滿藍換位不誤判沉默。"""
+    # 1. 有紅也有藍時，blue_only=True 絕不碰紅，優先配未充滿藍，剩餘滿藍互配
+    b = {i: ("warp", 7, None) for i in range(15)}
+    b[1] = ("boulder", 7, "red")
+    b[2] = ("boulder", 7, "blue")       # 未充滿藍
+    b[4] = ("boulder", 7, "charged")
+    b[5] = ("boulder", 7, "charged")
+    b[6] = ("boulder", 7, "charged")
+    moves = B.plan_boulders_all(b, blue_only=True)
+    used_targets = {m[1] for m in moves}
+    check("維持期 blue_only 完全不碰紅巨石", 1 not in used_targets and all(m[0] != 1 for m in moves))
+    check("優先配未充滿藍，剩餘 7 點滿藍互配", len(moves) == 2 and moves[0][1] == 2 and {moves[1][0], moves[1][1]} == {5, 6})
+    # 2. 同點 < 7 不可互拖（避免誤合成）
+    b2 = {i: ("warp", 7, None) for i in range(15)}
+    b2[1] = ("boulder", 5, "red")
+    b2[2] = ("boulder", 5, "charged")
+    b2[3] = ("boulder", 5, "blue")
+    check("同點 < 7 的藍對藍不觸發以防誤合成", B.plan_boulders_all(b2, blue_only=True) == [])
+    b2[4] = ("boulder", 6, "blue")
+    m2 = B.plan_boulders_all(b2, blue_only=True)
+    check("不同點 < 7 的藍對藍可安全觸發", len(m2) == 1 and m2[0][0] == 2 and m2[0][1] == 4)
+    # 3. 滿藍對滿藍換位成功（b 仍滿、r 變藍）→ TriggerWatch 算成功不暫停
+    tw = B.TriggerWatch()
+    tw.record(4, 5, 0.0, both_charged=True)
+    b3 = {i: ("warp", 7, None) for i in range(15)}
+    b3[4] = ("boulder", 7, "charged")   # 50% 換位後 4 仍是滿藍
+    b3[5] = ("boulder", 7, "blue")      # 5 已放電
+    out1 = tw.check(b3, FRESH, 0.5)
+    check("滿藍對滿藍換位放電不算沒反應", out1 == [] and tw.fails.get(4, 0) == 0)
+    # 兩顆都仍滿藍才算沒反應
+    b4 = dict(b3)
+    b4[5] = ("boulder", 7, "charged")
+    tw.record(4, 5, 1.0, both_charged=True)
+    tw.check(b4, FRESH, 1.5)
+    tw.record(4, 5, 2.0, both_charged=True)
+    out2 = tw.check(b4, FRESH, 2.5)
+    check("兩顆滿藍都沒放電才算沉默暫停", out2 == [(4, 5)] and {4, 5} <= tw.banned())
+
+
 if __name__ == "__main__":
     for f in (t_two_fails_ban, t_success_resets, t_swap_is_success, t_stale_ignored, t_not_seen_waits,
               t_expired_banned_dict_ignored, t_high_pip_blue_first,
-              t_boss_instant_burst, t_layout_logic_fixes):
+              t_boss_instant_burst, t_layout_logic_fixes, t_blue_only_maintenance):
         f()
     print("全部通過")
