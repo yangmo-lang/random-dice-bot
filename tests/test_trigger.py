@@ -209,13 +209,15 @@ def t_blue_only_maintenance():
         b5[4] = ("boulder", 7, "blue")
         wb.trigger_boulders(img, b5, FRESH, {}, 10.1, hold=False, boss_wave=True, keep=5, blue_only=True)
         check("剛放電格不被 trig_at 擋目標，剩餘滿藍立刻連發", len(drags) == 2 and drags[1] == (5, 4) or len(drags) == 3)
-        # 滿藍對滿藍換位留在格 4：過 BOSS_TRIGGER_COOLDOWN (0.35s) 後即可再發，不必等 1.0s
+        # 滿藍對滿藍換位留在格 4：過 BOSS_TRIGGER_COOLDOWN (0.45s > TRIG_CHECK 0.40s) 後即可再發，不必等 1.0s
         drags.clear()
         b5[4] = ("boulder", 7, "charged")
         b5[5] = ("boulder", 7, "blue")
         b5[6] = ("boulder", 7, "blue")
-        wb.trigger_boulders(img, b5, FRESH, {}, 10.4, hold=False, boss_wave=True, keep=5, blue_only=True)
-        check("Boss 期間過 0.35s 冷卻即可再放（不必等 1 秒）", len(drags) == 1 and drags[0][0] == 4)
+        wb.trigger_boulders(img, b5, FRESH, {}, 10.0 + B.BOSS_TRIGGER_COOLDOWN + 0.05,
+                            hold=False, boss_wave=True, keep=5, blue_only=True)
+        check("Boss 期間冷卻大於 TRIG_CHECK 且 0.45s 即可再放",
+              B.BOSS_TRIGGER_COOLDOWN > B.TRIG_CHECK and len(drags) == 1 and drags[0][0] == 4)
     finally:
         B.field, B.c.drag_cell = old_field, old_drag
 
@@ -272,6 +274,20 @@ def t_stable_anti_leak_and_red_protection():
     check("場上 ≤ 2 顆紅巨石時不魔劍清除", B.pick_sword_victim(b_p, fodder, keepers, fodder) is None)
     check("場上 ≤ 2 顆紅巨石時不分解", B.pick_decompose(b_p, fodder, keepers, fodder) is None)
     check("場上 ≤ 2 顆紅巨石時不合成", B.plan_merge(b_p, fodder) is None)
+
+    # 6. 快速開新局（wave <= 3）自動清除上場殘留的 is_late 與 boss_count
+    wb2 = B.WaveBossTracker()
+    wb2.is_late, wb2.boss_count = True, 20
+    old_cb, old_bi, old_wn, old_lm = B.card_bonus, B.boss_info, B.wave_number, B.late_mode
+    B.card_bonus = lambda im: 1
+    B.boss_info = lambda im, **k: (0, False, False)
+    B.wave_number = lambda im: 1
+    B.late_mode = lambda im: False
+    try:
+        wb2.update_wave(img, 50.0)
+        check("快速開新局（回合 1）自動重置 is_late 與 boss_count", not wb2.is_late and wb2.boss_count == 0)
+    finally:
+        B.card_bonus, B.boss_info, B.wave_number, B.late_mode = old_cb, old_bi, old_wn, old_lm
 
 
 if __name__ == "__main__":

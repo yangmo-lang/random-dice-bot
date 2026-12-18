@@ -283,7 +283,8 @@ class _WinCap:
             bi.biSize, bi.biWidth, bi.biHeight, bi.biPlanes, bi.biBitCount = ct.sizeof(self.BIH), w, -h, 1, 32
             self._gdi = (self.hwnd, w, h, mdc, bmp, old, bi)
         _, _, _, mdc, bmp, _, bi = self._gdi
-        u.PrintWindow(self.hwnd, mdc, 2)          # PW_RENDERFULLCONTENT：被別的視窗蓋住也抓得到
+        if not u.PrintWindow(self.hwnd, mdc, 2):  # PW_RENDERFULLCONTENT：被別的視窗蓋住也抓得到
+            raise OSError("雷電視窗 PrintWindow 擷取失敗")
         g.GetDIBits(mdc, bmp, 0, h, self.buf, ct.byref(bi), 0)
         raw = np.frombuffer(self.buf, np.uint8).reshape(h, w, 4)
         if raw[::16, ::16, :3].max() < 8:

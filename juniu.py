@@ -245,8 +245,9 @@ def main(argv=None):
                 print(stamp(), "不在對戰畫面，暫停動作", flush=True)
                 paused = True
                 paused_at = time.time()
-            if not args.dry and B.sword_menu_open(img):
+            if not args.dry and sword_close_n < 4 and B.sword_menu_open(img):
                 c.tap(c.UPGRADE_X[B.DICE.index("sword")], c.UPGRADE_Y)
+                sword_close_n += 1
                 print(stamp(), "魔劍選主人選單卡著，再按魔劍鈕關掉", flush=True)
             if not args.dry and B.popup_ok(img):
                 c.tap(*B.POPUP_OK)

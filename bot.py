@@ -69,7 +69,7 @@ UNKNOWN_HOLD = 6.0       # 認不出來的格子沿用幾秒內的舊讀數
 SUMMON_TAPS = 2
 TICK = 0.5
 TRIGGER_COOLDOWN = 1.0  # 同一顆藍巨石觸發後幾秒內不再當來源（誤判充電時防狂拖）
-BOSS_TRIGGER_COOLDOWN = 0.35  # Boss 全灌期間縮短來源冷卻，滿藍對滿藍換位後留在原格的滿藍能立刻再放
+BOSS_TRIGGER_COOLDOWN = 0.45  # Boss 全灌期間縮短來源冷卻（需 > TRIG_CHECK=0.40，確保沉默偵測不會被覆蓋）
 MINION_WARP_PX = 600     # 扭曲範圍那段路跟背景差這麼多 = 有小怪在範圍內
 MINION_WAIT_WARP = 5.0   # 有怪但還沒進扭曲範圍：先留著等它進範圍（範圍內 180% 秒殺、範圍外常打不死），
                          # 等這麼久還沒進才每 MINION_TRIGGER_GAP 秒放一顆。2026-12-18 mon4：這種狀態平均 2.3 秒、9 成 ≤5 秒，
@@ -393,17 +393,20 @@ def health(ticks, since, errors_box):
            f"｜恢復：{WD.summary() if WD else '無'}")
     try:
         import psutil
-        ld = 0
-        for p in _ld_procs(psutil):
-            try:
-                if p.name() == "Ld9BoxHeadless.exe":
-                    ld += p.memory_info().private
-            except (psutil.Error, OSError):
-                pass
+        ld_mb = WD.b.ld_mem_mb() if (WD is not None and hasattr(WD, "b") and hasattr(WD.b, "ld_mem_mb")) else None
+        if ld_mb is None:
+            ld = 0
+            for p in _ld_procs(psutil):
+                try:
+                    if p.name() == "Ld9BoxHeadless.exe":
+                        ld += p.memory_info().private
+                except (psutil.Error, OSError):
+                    pass
+            ld_mb = ld / 2**20
         avail = _avail_commit_mb()
         if avail is None:
             avail = psutil.virtual_memory().available / 2**20
-        msg += f"｜雷電 {ld / 2**20:.0f} MB｜可用記憶體約 {avail:.0f} MB"
+        msg += f"｜雷電 {ld_mb:.0f} MB｜可用記憶體約 {avail:.0f} MB"
     except Exception:
         pass
     print(time.strftime("%H:%M:%S"), msg, flush=True)
@@ -933,7 +936,7 @@ class WaveBossTracker:
         boss_wave = False
         keep = BOSS_KEEP_CHARGED
         if BOULDER_TRIGGER and KNIGHT_HOLD:
-            need_icon = not (self.knight_next and BOSS_HOLD_ALL and self.wave_state in ("pre", "boss"))
+            need_icon = not (BOSS_HOLD_ALL and (self.is_late or (self.knight_next and self.wave_state in ("pre", "boss"))))
             white, k_gray, k_lit = boss_info(img, check_icon=need_icon)
             cb = card_bonus(img)
             if cb is None:
@@ -948,8 +951,13 @@ class WaveBossTracker:
             self.wave_n = self.wave_n + 1 if wr == self.wave_raw else 1
             self.wave_raw = wr
             wave_no = wave_number(img)              # 左上「回合 N」（讀不到 = None，退回數 boss）
+            if wave_no is not None and wave_no <= 3 and (self.is_late or self.boss_count > 0):
+                self.reset_match()                  # 快速開新局（暫停 ≤15 秒未重置）：自動清掉上場狀態
+                self.wave_raw, self.wave_n = wr, 1
             if late_mode(img) or cb == 6 or (wave_no is not None and wave_no >= 45):
                 self.is_late = True                 # 進 45 回合後鎖定雙王模式，避免單幀誤判退回前期
+            elif wave_no is not None and wave_no < 45 and cb in (1, 2, 3):
+                self.is_late = False
             late = self.is_late
             keep = BOSS_KEEP_LATE if late else BOSS_KEEP_CHARGED
             # 連 2 張才換狀態；但「boss 前一回合 → boss 回合」看的是右上卡牌（每張都一樣、很穩），1 張就換：
@@ -1400,8 +1408,9 @@ def main():
                 print(time.strftime("%H:%M:%S"), "不在對戰畫面，暫停動作", flush=True)
                 paused = True
                 paused_at = time.time()
-            if not args.dry and "sword" in DICE and sword_menu_open(img):
+            if not args.dry and sword_close_n < 4 and "sword" in DICE and sword_menu_open(img):
                 c.tap(c.UPGRADE_X[DICE.index("sword")], c.UPGRADE_Y)
+                sword_close_n += 1
                 print(time.strftime("%H:%M:%S"), "魔劍選主人選單卡著，再按魔劍鈕關掉", flush=True)
             if not args.dry and popup_ok(img):
                 c.tap(*POPUP_OK)
