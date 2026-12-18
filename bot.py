@@ -77,7 +77,7 @@ MINION_TRIGGER_GAP = 2.0  # 小怪回合巨石一次只放一顆，間隔幾秒�
 BOSS_HOLD_ALL = True    # 每隻 boss 都留：boss 前一回合起不放巨石，boss 出來再一次全放（使用者 2026-12-16：等 boss 出來直接秒）
 BOSS_LIT_DELTA = 25      # boss 圖示比前一回合亮這麼多 = boss 出場了
 BOSS_SPAWN_PX = 2400     # 左上／左下出生區跟背景差這麼多像素 = boss 出生（沒怪 ≤450，boss 2400–5000）
-BOSS_WARP_PX = 2000      # 左邊 y470–720（格 0／10 扭曲範圍）差這麼多 = boss 在扭曲範圍內
+BOSS_WARP_PX = 1200      # 左邊 y410–735＋橫路 x95–380（格 0／3／10 扭曲範圍）差這麼多 = boss 進扭曲範圍（無怪 ≤880，剛進 ≥1570）
 BOSS_WARP_WAIT = 10.0    # boss 出生後最多等幾秒走進扭曲範圍，等不到就直接放
 BOSS_GONE_PX = 1500     # boss 出生後左邊路線差異低於這個（加上橫路、出口也沒怪）= boss 沒了
 BOSS_FALLBACK = 15.0     # boss 回合開始幾秒還沒偵測到出場，就當作出來了（蛇的圖示不太會變亮）
@@ -691,16 +691,15 @@ def _path_zones(img):
     # 左路 (y0..800, x0..95) 與橫路＋出口 (y372..452, x95..540) 各算一次遮罩再切片加總
     ml = mask(img[0:800, 0:95, :3], *pre[1], 0, 800)
     mb = mask(img[372:452, 95:540, :3], *pre[2], 372, 452)
-    # 扭曲範圍：左下出生的 boss 往上走會經過格 10／格 0 的範圍（左邊 y470–720）；
-    # 左上出生的 boss 往下走到 y≈410 就轉右，經過的是格 0／格 3 蓋到的中間橫路（x95–380, y380–440）
+    # 扭曲範圍：格 10／格 0 蓋到的左路（含 y410 轉角與左下 y735 下緣）＋ 格 0／格 3 蓋到的中間橫路（x95–380, y380–440）
     return {"top": int(ml[0:120].sum()), "bottom": int(ml[720:800].sum()),
-            "warp": int(ml[470:720].sum()) + int(mb[8:68, :285].sum()),
+            "warp": int(ml[410:735].sum()) + int(mb[8:68, :285].sum()),
             "left": int(ml.sum()), "band": int(mb[:, :285].sum()), "exit": int(mb[:, 285:].sum())}
 
 
 def white_zones(img):
     """怪物底下的純白血量數字（白／淺灰、不偏色；路線的青白光不算），各區有幾個白點。
-    left = 左邊直路 (x0–95, y60–800)、warp = 扭曲範圍那段 (左邊 y470–720 ＋ 中間橫路 x95–380)、
+    left = 左邊直路 (x0–95, y60–800)、warp = 扭曲範圍那段 (左邊 y410–735 ＋ 中間橫路 x95–380)、
     exit = 出口段 (x380–540, y372–450)。中間橫路 x160–380 只在沒有「回合 N」橫幅時才算。"""
     ml = _white_mask(img, 60, 800, 0, 95)
     if wave_banner(img):
@@ -710,7 +709,7 @@ def white_zones(img):
         mh = _white_mask(img, 372, 450, 95, 540)
         band = int(mh[:, :285].sum())
         ex = int(mh[:, 285:].sum())
-    return {"left": int(ml.sum()), "warp": int(ml[410:660].sum()) + band, "band": band, "exit": ex}
+    return {"left": int(ml.sum()), "warp": int(ml[350:675].sum()) + band, "band": band, "exit": ex}
 
 
 WHITE_ON = 30      # 血量數字白點超過這個 = 有怪（2026-12-16 實測沒怪 0–6、有怪 150 以上）
@@ -982,7 +981,7 @@ class WaveBossTracker:
                     why = "騎士出生"
                 elif gone:
                     pass               # 疑似消失：這張先不放，等下一張確認（免得剛好撞到逾時又放一顆）
-                elif self.boss_seen is not None and z["warp"] >= BOSS_WARP_PX:
+                elif z["warp"] >= BOSS_WARP_PX and (self.boss_seen is not None or now - self.boss_since >= 0.8):
                     why = "boss 進扭曲範圍"
                 elif self.boss_seen is not None and now - self.boss_seen > BOSS_WARP_WAIT:
                     why = f"出生 {BOSS_WARP_WAIT:.0f} 秒還沒進扭曲範圍"
@@ -1046,7 +1045,7 @@ class WaveBossTracker:
         fired, trig_acts = self.trigger_boulders(img, board, fresh, banned, now, hold, boss_wave, keep, allow_trigger)
         if trig_acts:
             acts.extend(trig_acts)
-        critical = (boss_wave and not self.boss_out) or (hold and self.knight_next)
+        critical = (boss_wave and (not self.boss_out or self.boss_shots > 0)) or (hold and self.knight_next)
         return fired, acts, critical
 
 

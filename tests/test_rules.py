@@ -75,11 +75,22 @@ def t_boss_gone_zones():
     check("boss 被打掉後整條路低於門檻", za["left"] < B.BOSS_GONE_PX and za["band"] < 400 and za["exit"] < 600, str(za))
 
 
+def t_boss_in_warp_fast():
+    c.force_layout("coop")
+    # 第 10 回合下方 boss 剛踏進格 10 扭曲範圍（20:30:19）與上方 boss 到格 0 轉角（20:30:31）都要立刻超過 BOSS_WARP_PX
+    for label, path in (("下方 boss 剛進扭曲範圍", "mon4/1797424219.85.jpg"),
+                        ("上方 boss 到轉角扭曲範圍", "mon4/1797424231.85.jpg")):
+        if not os.path.exists(path):
+            continue
+        z = B.path_zones(load(path))
+        check(f"{label}立刻達 BOSS_WARP_PX", z["warp"] >= B.BOSS_WARP_PX, str(z))
+
+
 if __name__ == "__main__":
     if not MON4 or not MON3:
         print("找不到 mon3/ 或 mon4/ 錄影，跳過")
         sys.exit(0)
     B.apply_deck("巨扭")
-    for f in (t_wave_number, t_banner_and_field, t_late_knight, t_boss_gone_zones):
+    for f in (t_wave_number, t_banner_and_field, t_late_knight, t_boss_gone_zones, t_boss_in_warp_fast):
         f()
     print("全部通過")

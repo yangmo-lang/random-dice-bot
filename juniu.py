@@ -338,7 +338,7 @@ def main(argv=None):
             fired, trig_acts = wb.trigger_boulders(img, board, fresh, banned, now, hold, boss_wave, keep, allow_trigger=True)
             if trig_acts:
                 acts.extend(trig_acts)
-            critical = (boss_wave and not wb.boss_out) or (hold and wb.knight_next)
+            critical = (boss_wave and (not wb.boss_out or wb.boss_shots > 0)) or (hold and wb.knight_next)
         else:
             fired, acts, critical = wb.step(img, board, fresh, banned, now, allow_trigger=True)
             record_late(img, now, wb.wave_state)
