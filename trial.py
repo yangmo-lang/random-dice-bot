@@ -18,6 +18,9 @@ def main():
         import restart_practice
         if not restart_practice.fresh():
             sys.exit(1)
+        # fresh() 的點擊在這支程式開了 monkey 連線；不關掉的話，下面開的 bot 連到的會是這條佔著的，
+        # 點擊逾時後退回慢的 input（每下約 300 ms）
+        c._MONKEY.close()
 
     OUT = os.path.join(os.path.dirname(__file__), "trial")
     os.makedirs(OUT, exist_ok=True)
