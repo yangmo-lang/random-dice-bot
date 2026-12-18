@@ -613,6 +613,50 @@ def split_board(board):
     return keepers, fodder, need
 
 
+class TriggerWatch:
+    """巨石觸發有沒有吃到：拖完 TRIG_CHECK 秒後那格還是「充滿的藍」＝沒觸發（被沉默 Silence／駭入 1x10 等）。
+    連續 TRIG_FAIL_N 次沒吃到 → 那對藍／紅暫停觸發 TRIG_BAN 秒（原本每秒重拖一次、迴圈也一直判成忙碌不休息）。"""
+
+    def __init__(self):
+        self.pending = {}     # 藍格 → (紅格, 拖的時間)
+        self.fails = {}       # 藍格 → 連續沒吃到幾次
+        self.ban = {}         # 格 → 暫停到的時間
+
+    def record(self, b, r, now):
+        self.pending[b] = (r, now)
+
+    def check(self, board, fresh, now):
+        """回傳這輪新暫停的 (藍, 紅) 清單。"""
+        out = []
+        for b, (r, t) in list(self.pending.items()):
+            if now - t > TRIG_CHECK + 1.6:
+                del self.pending[b]      # 隔太久才看到（場上沒怪那幾輪不檢查）：可能已經重新充滿，不算
+                continue
+            if now - t < TRIG_CHECK or b not in fresh:
+                continue
+            del self.pending[b]
+            d = board[b]
+            if d[0] == "boulder" and d[2] == "charged":
+                self.fails[b] = self.fails.get(b, 0) + 1
+                if self.fails[b] >= TRIG_FAIL_N:
+                    self.ban[b] = self.ban[r] = now + TRIG_BAN
+                    self.fails[b] = 0
+                    out.append((b, r))
+            else:
+                self.fails[b] = 0
+        for i in [i for i, t in self.ban.items() if now > t]:
+            del self.ban[i]
+        return out
+
+    def banned(self):
+        return set(self.ban)
+
+
+TRIG_CHECK = 0.4     # 拖完幾秒看有沒有觸發（實機練習：0.4 秒後 5/6 次已不是充滿）
+TRIG_FAIL_N = 2      # 連續幾次沒吃到才暫停
+TRIG_BAN = 10.0      # 暫停幾秒
+
+
 def plan_boulders_all(board, ban=()):
     """所有充滿的藍巨石，各配一顆不同的紅巨石。
     傷害是紅巨石（攻擊型）打的：對隨機目標造成當前血量百分比傷害，目標數依紅巨石點數 → 先配點數高的紅。
@@ -840,6 +884,7 @@ def main():
     paused_at = 0.0
     last_trig = 0.0        # 上次巨石觸發時間（小怪回合限速用）
     trig_at = {}           # 藍巨石格 → 上次觸發時間（同一格 TRIGGER_COOLDOWN 秒內不再觸發）
+    tw = TriggerWatch()   # 巨石觸發有沒有吃到（被沉默就暫停那對）
     first = c.screencap()
     import restart_practice
     c.force_layout("practice" if restart_practice.screen_state(first) == "practice" else "coop")
@@ -1002,7 +1047,9 @@ def main():
             # 場上沒怪就先別放（使用者 2026-12-16：有怪再放巨石技能）
             # 只用這張圖真的看到的讀數觸發（沿用的舊讀數可能早就不是充滿電了），
             # 同一顆藍巨石 TRIGGER_COOLDOWN 秒內不重複觸發（誤判充電時會整輪不睡、狂拖）
-            no_trig = set(banned) | (set(board) - fresh) | {
+            for b, r in tw.check(board, fresh, now):
+                acts.append(f"巨石觸發沒反應（被沉默？）：格 {b}／格 {r} 暫停 {TRIG_BAN:.0f} 秒")
+            no_trig = set(banned) | tw.banned() | (set(board) - fresh) | {
                 i for i, t in trig_at.items() if now - t < TRIGGER_COOLDOWN}
             moves = plan_boulders_all(board, no_trig)
             if hold:
@@ -1027,6 +1074,7 @@ def main():
                 acts.append(msg)
                 fired |= {b, r}
                 trig_at[b] = now
+                tw.record(b, r, now)
         has_empty = any(d[0] == "empty" for d in board.values())
         can_summon = summon_ready(img)
         if (args.practice_sp and has_empty and not can_summon and now_sp_ok(img)

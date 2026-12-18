@@ -207,6 +207,7 @@ def main(argv=None):
     paused_at = 0.0
     last_trig = 0.0        # 上次巨石觸發時間（小怪回合限速用）
     trig_at = {}           # 藍巨石格 → 上次觸發時間（同一格 TRIGGER_COOLDOWN 秒內不再觸發）
+    tw = B.TriggerWatch()   # 巨石觸發有沒有吃到（被沉默就暫停那對）
     # --- 維持期 ---
     maint = False          # 是不是維持期
     ok_since = None        # 15 格全對從什麼時候開始
@@ -418,7 +419,9 @@ def main(argv=None):
             # 場上沒怪就先別放（使用者 2026-12-16：有怪再放巨石技能）
             # 只用這張圖真的看到的讀數觸發（沿用的舊讀數可能早就不是充滿電了），
             # 同一顆藍巨石 TRIGGER_COOLDOWN 秒內不重複觸發（誤判充電時會整輪不睡、狂拖）
-            no_trig = set(banned) | (set(board) - fresh) | {
+            for b, r in tw.check(board, fresh, now):
+                acts.append(f"巨石觸發沒反應（被沉默？）：{cell_zh(b)}／{cell_zh(r)} 暫停 {B.TRIG_BAN:.0f} 秒")
+            no_trig = set(banned) | tw.banned() | (set(board) - fresh) | {
                 i for i, t in trig_at.items() if now - t < B.TRIGGER_COOLDOWN}
             moves = B.plan_boulders_all(board, no_trig)
             if hold:
@@ -443,6 +446,7 @@ def main(argv=None):
                 acts.append(msg)
                 fired |= {b, r}
                 trig_at[b] = now
+                tw.record(b, r, now)
         has_empty = any(d[0] == "empty" for d in board.values())
         can_summon = False
         keepers = {i for i in range(15) if i in board and board[i][0] not in ("empty", "blocked", "unknown")
