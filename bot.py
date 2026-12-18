@@ -194,6 +194,22 @@ def popup_ok(img):
     return yellow > 0.5 and panel > 190
 
 
+def sword_pick(v):
+    """按魔劍鈕 → 點第 v 格當主人。點完確認「請選擇魔劍的主人」選單關了；沒關（點太早、點被吃掉）
+    就再按魔劍鈕取消，免得選單蓋住 SP 圖示讓 bot 以為離開對戰而卡住（2026-12-18 練習實測卡死）。
+    回傳 True = 選單正常關閉。"""
+    k = DICE.index("sword")
+    c.tap(c.UPGRADE_X[k], c.UPGRADE_Y)
+    c.sleep(0.5)
+    c.tap(c.COLS_X[v % 5], c.ROWS_Y[v // 5])
+    c.sleep(0.3)
+    if sword_menu_open(c.screencap()):
+        c.tap(c.UPGRADE_X[k], c.UPGRADE_Y)
+        c.sleep(0.3)
+        return False
+    return True
+
+
 def sword_menu_open(img):
     """「請選擇魔劍的主人」選單開著：盤面外圍一圈亮紫框（左邊框 x80–86，實測 (214,121,255)）。
     選單會蓋住左下 SP 圖示 → in_battle 變 False、bot 暫停，選單就一直開著（2026-12-18 練習實測卡死）。
@@ -370,7 +386,18 @@ def card_bonus(img):
 _PATH_BG = []
 
 
+_PZ_LAST = [None, None]   # (圖, 結果)：同一張圖 field() 與 boss 判斷都會呼叫，只算一次（每次約 3.6 ms）
+
+
 def path_zones(img):
+    if _PZ_LAST[0] is img:
+        return _PZ_LAST[1]
+    _PZ_LAST[1] = r = _path_zones(img)
+    _PZ_LAST[0] = img
+    return r
+
+
+def _path_zones(img):
     """合作模式左邊怪物路線上幾個區域跟「沒怪的背景」差多少（像素數）：
     top = 左上出生點 (y 0–120)、bottom = 左下出生點 (y 720–800)、
     warp = 格 0／格 10 扭曲範圍蓋到的那段路 (y 470–720)。
@@ -933,19 +960,17 @@ def main():
             # 前期（正確 < SWORD_MID_AT）：魔劍優先，把 2 點以上的錯位骰砍到 1 點再拿去合
             early = len(keepers) < SWORD_MID_AT
             decomp_ready = DECOMPOSE and now >= decomp_wait and not decomp
-            if (sword_phase(board) and (early or not decomp_ready)
+            # 這輪剛拖過巨石就不用魔劍：拖曳後馬上按魔劍鈕，選主人的點擊常被吃掉（選單卡住）
+            if (sword_phase(board) and (early or not decomp_ready) and not fired
                     and now - last_sword > SWORD_EVERY
                     and any(d[0] == "sword" for d in board.values())):
                 v = pick_sword_victim(board, fodder - fired)
                 if v is not None and has_empty and board[v][1] < 2:
                     v = None      # 盤沒滿：1 點的砍了會消失、要花 SP 補位 → 留給合成
                 if v is not None:
-                    c.tap(c.UPGRADE_X[DICE.index("sword")], c.UPGRADE_Y)
-                    c.sleep(0.5)
-                    c.tap(c.COLS_X[v % 5], c.ROWS_Y[v // 5])
+                    ok = sword_pick(v)
                     last_sword = now
-                    acts.append(f"魔劍清除 {label(board[v])}（格 {v}）")
-                    c.sleep(0.3)
+                    acts.append(f"魔劍清除 {label(board[v])}（格 {v}）" + ("" if ok else "：選單沒關，已取消"))
                     board = clf.read_board(c.screencap())
                     keepers, fodder, need = split_board(board)
             if not move and TRANSFER_EVERY and now - last_transfer > TRANSFER_EVERY:

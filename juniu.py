@@ -333,6 +333,7 @@ def main(argv=None):
             if ok_since and now - ok_since >= MAINT_CONFIRM:
                 maint, ok_since = True, None
                 wrong_n.clear()
+                last_move = decomp = None     # 排版期留下的待確認動作作廢（回排版時才不會拿舊讀數誤判「沒反應」）
                 last_full = now
                 print(stamp(), "版面排好，進入維持期", flush=True)
 
@@ -451,19 +452,17 @@ def main(argv=None):
             # 前期（正確 < SWORD_MID_AT）：魔劍優先，把 2 點以上的錯位骰砍到 1 點再拿去合
             early = len(keepers) < B.SWORD_MID_AT
             decomp_ready = B.DECOMPOSE and now >= decomp_wait and not decomp
-            if (B.sword_phase(board) and (early or not decomp_ready)
+            # 這輪剛拖過巨石就不用魔劍：拖曳後馬上按魔劍鈕，選主人的點擊常被吃掉（選單卡住）
+            if (B.sword_phase(board) and (early or not decomp_ready) and not fired
                     and now - last_sword > B.SWORD_EVERY
                     and any(d[0] == "sword" for d in board.values())):
                 v = B.pick_sword_victim(board, fodder - fired)
                 if v is not None and has_empty and board[v][1] < 2:
                     v = None      # 盤沒滿：1 點的砍了會消失、要花 SP 補位 → 留給合成
                 if v is not None:
-                    c.tap(c.UPGRADE_X[B.DICE.index("sword")], c.UPGRADE_Y)
-                    c.sleep(0.5)
-                    c.tap(c.COLS_X[v % 5], c.ROWS_Y[v // 5])
+                    ok = B.sword_pick(v)
                     last_sword = now
-                    acts.append(f"魔劍清除 {B.label(board[v])}（{cell_zh(v)}）")
-                    c.sleep(0.3)
+                    acts.append(f"魔劍清除 {B.label(board[v])}（{cell_zh(v)}）" + ("" if ok else "：選單沒關，已取消"))
                     board = clf.read_board(c.screencap())
                     last_board = dict(board)
                     keepers, fodder, need = B.split_board(board)
