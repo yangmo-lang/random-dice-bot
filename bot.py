@@ -69,7 +69,11 @@ SUMMON_TAPS = 2
 TICK = 0.5
 TRIGGER_COOLDOWN = 1.0  # 同一顆藍巨石觸發後幾秒內不再觸發
 MINION_WARP_PX = 600     # 扭曲範圍那段路跟背景差這麼多 = 有小怪在範圍內
-MINION_TRIGGER_GAP = 2.0  # 小怪回合巨石一次只放一顆，間隔幾秒（使用者 2026-12-16：小怪層慢慢放）
+MINION_WAIT_WARP = 5.0   # 有怪但還沒進扭曲範圍：先留著等它進範圍（範圍內 180% 秒殺、範圍外常打不死），
+                         # 等這麼久還沒進才每 MINION_TRIGGER_GAP 秒放一顆。2026-12-18 mon4：這種狀態平均 2.3 秒、9 成 ≤5 秒，
+                         # 46/55 次接著就進範圍
+MINION_TRIGGER_GAP = 2.0  # 小怪回合巨石一次只放一顆，間隔幾秒（使用者 2026-12-16：小怪層慢慢放；
+                          # 2026-12-18 使用者改「打有效傷害為主」→ 先等 MINION_WAIT_WARP 秒讓怪進扭曲範圍）
 BOSS_HOLD_ALL = True    # 每隻 boss 都留：boss 前一回合起不放巨石，boss 出來再一次全放（使用者 2026-12-16：等 boss 出來直接秒）
 BOSS_LIT_DELTA = 25      # boss 圖示比前一回合亮這麼多 = boss 出場了
 BOSS_SPAWN_PX = 2400     # 左上／左下出生區跟背景差這麼多像素 = boss 出生（沒怪 ≤450，boss 2400–5000）
@@ -883,6 +887,7 @@ def main():
     boss_count = 0         # 這場第幾隻 boss（回到對戰畫面、而且中間停超過 15 秒 = 新的一場，歸零）
     paused_at = 0.0
     last_trig = 0.0        # 上次巨石觸發時間（小怪回合限速用）
+    out_since = None       # 有怪但都還沒進扭曲範圍，從什麼時候開始
     trig_at = {}           # 藍巨石格 → 上次觸發時間（同一格 TRIGGER_COOLDOWN 秒內不再觸發）
     tw = TriggerWatch()   # 巨石觸發有沒有吃到（被沉默就暫停那對）
     first = c.screencap()
@@ -1043,6 +1048,8 @@ def main():
                     boss_out, boss_shots = True, keep
                     acts.append(f"{why}：放 {keep} 顆巨石秒 boss")
         on_field, in_warp, leaking = field(img) if BOULDER_TRIGGER else (False, False, False)
+        if not on_field:
+            out_since = None
         if BOULDER_TRIGGER and not args.basic and on_field:
             # 場上沒怪就先別放（使用者 2026-12-16：有怪再放巨石技能）
             # 只用這張圖真的看到的讀數觸發（沿用的舊讀數可能早就不是充滿電了），
@@ -1063,11 +1070,14 @@ def main():
                 moves = moves[:boss_shots]     # boss 出場：一次放 keep 顆（一顆就秒），點數高的紅先
                 boss_shots -= len(moves)
             elif in_warp or leaking:
+                out_since = None
                 # 小怪在扭曲範圍內（傷害 180%）或快漏到出口：能放的全放（使用者 2026-12-16：一直漏怪）
                 pass
             else:
-                # 怪還沒走到扭曲範圍：慢慢放，一次一顆，間隔 MINION_TRIGGER_GAP 秒
-                moves = moves[:1] if now - last_trig >= MINION_TRIGGER_GAP else []
+                # 怪還沒走到扭曲範圍：先留著等它進範圍；等 MINION_WAIT_WARP 秒還沒進，才一次一顆、間隔 MINION_TRIGGER_GAP 秒
+                out_since = out_since or now
+                moves = (moves[:1] if now - out_since >= MINION_WAIT_WARP
+                         and now - last_trig >= MINION_TRIGGER_GAP else [])
             for b, r, msg in moves:
                 last_trig = now
                 c.drag_cell(b, r, TRIGGER_DRAG_MS)

@@ -206,6 +206,7 @@ def main(argv=None):
     boss_count = 0         # 這場第幾隻 boss（回到對戰畫面、而且中間停超過 15 秒 = 新的一場，歸零）
     paused_at = 0.0
     last_trig = 0.0        # 上次巨石觸發時間（小怪回合限速用）
+    out_since = None       # 有怪但都還沒進扭曲範圍，從什麼時候開始
     trig_at = {}           # 藍巨石格 → 上次觸發時間（同一格 TRIGGER_COOLDOWN 秒內不再觸發）
     tw = B.TriggerWatch()   # 巨石觸發有沒有吃到（被沉默就暫停那對）
     # --- 維持期 ---
@@ -415,6 +416,8 @@ def main(argv=None):
                     acts.append(f"{why}：放 {keep} 顆巨石秒 boss")
             record_late(img, now, wave_state)
         on_field, in_warp, leaking = B.field(img) if B.BOULDER_TRIGGER else (False, False, False)
+        if not on_field:
+            out_since = None
         if B.BOULDER_TRIGGER and on_field:
             # 場上沒怪就先別放（使用者 2026-12-16：有怪再放巨石技能）
             # 只用這張圖真的看到的讀數觸發（沿用的舊讀數可能早就不是充滿電了），
@@ -435,11 +438,14 @@ def main(argv=None):
                 moves = moves[:boss_shots]     # boss 出場：一次放 keep 顆（一顆就秒），點數高的紅先
                 boss_shots -= len(moves)
             elif in_warp or leaking:
+                out_since = None
                 # 小怪在扭曲範圍內（傷害 180%）或快漏到出口：能放的全放（使用者 2026-12-16：一直漏怪）
                 pass
             else:
-                # 怪還沒走到扭曲範圍：慢慢放，一次一顆，間隔 MINION_TRIGGER_GAP 秒
-                moves = moves[:1] if now - last_trig >= B.MINION_TRIGGER_GAP else []
+                # 怪還沒走到扭曲範圍：先留著等它進範圍；等 MINION_WAIT_WARP 秒還沒進，才一次一顆、間隔 MINION_TRIGGER_GAP 秒
+                out_since = out_since or now
+                moves = (moves[:1] if now - out_since >= B.MINION_WAIT_WARP
+                         and now - last_trig >= B.MINION_TRIGGER_GAP else [])
             for b, r, msg in moves:
                 last_trig = now
                 c.drag_cell(b, r, B.TRIGGER_DRAG_MS)
