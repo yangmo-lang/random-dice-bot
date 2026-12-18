@@ -282,8 +282,8 @@ def main(argv=None):
         wave_done = None
         if maint and MAINT_PARTIAL and wb.waiting_boss() and last_board is not None and tnow - last_full < MAINT_FULL_EVERY:
             w_acts, hold, boss_wave, keep = wb.update_wave(img, tnow)
-            record_late(img, tnow, wb.wave_state)
             if wb.waiting_boss():
+                record_late(img, tnow, wb.wave_state)
                 wb.out_since = None
                 if w_acts:
                     print(stamp(), "；".join(w_acts), flush=True)
@@ -339,7 +339,7 @@ def main(argv=None):
                                                    allow_trigger=True, blue_only=maint)
             if trig_acts:
                 acts.extend(trig_acts)
-            critical = (boss_wave and (not wb.boss_out or wb.boss_active)) or (hold and wb.knight_next)
+            critical = (boss_wave and (not wb.boss_out or wb.boss_active)) or (hold and (wb.knight_next or wb.is_late))
         else:
             fired, acts, critical = wb.step(img, board, fresh, banned, now, allow_trigger=True, blue_only=maint)
             record_late(img, now, wb.wave_state)

@@ -47,8 +47,8 @@ TRANSFER_EVERY = 0      # 秒；0 = 不用轉換當增益（會打亂版面）
 KEEP_TRANSFERS = 0       # 留幾顆轉換調整版面：拖到放錯位置的骰子上，把它換到轉換所在的格子
 # 轉換的被動會自己跟較低點數骰子隨機換位，會打亂排好的格子 → 不留，優先合掉或分解
 TRANSFER_RELEASE_AT = 12 # 版面正確格數到這個數就不留轉換，當材料處理掉
-BOULDER_TRIGGER = True   # 藍巨石充滿 → 拖到紅巨石放傷害
-TRIGGER_DRAG_MS = 60      # 巨石觸發拖曳時間（毫秒）：2026-12-16 實測 50ms 照樣觸發，換位率跟 150/400ms 一樣（約 50%）
+BOULDER_TRIGGER = True   # 藍巨石充滿 → 拖到紅巨石（維持期藍對藍）放傷害
+TRIGGER_DRAG_MS = 45      # 巨石觸發拖曳時間（毫秒）：2 步移動＋40ms 尾間隔，快且穩
 BOULDER_SAME_PIP_OK = True   # 2026-12-16 實測藍滿2→紅2 不會合成（只觸發＋紅藍換位）
 USE_SWORD_MASTER = False # 舊用法（養魔劍），不用
 SWORD_CLEAR = True       # 魔劍主人選放錯位置的 1 點骰子：10 秒後減半 → 消失，用來清版
@@ -67,7 +67,8 @@ DECOMPOSE_RETRY = 5.0    # 分解沒成功（冷卻計算有誤差）就等幾�
 UNKNOWN_HOLD = 6.0       # 認不出來的格子沿用幾秒內的舊讀數
 SUMMON_TAPS = 2
 TICK = 0.5
-TRIGGER_COOLDOWN = 1.0  # 同一顆藍巨石觸發後幾秒內不再觸發
+TRIGGER_COOLDOWN = 1.0  # 同一顆藍巨石觸發後幾秒內不再當來源（誤判充電時防狂拖）
+BOSS_TRIGGER_COOLDOWN = 0.35  # Boss 全灌期間縮短來源冷卻，滿藍對滿藍換位後留在原格的滿藍能立刻再放
 MINION_WARP_PX = 600     # 扭曲範圍那段路跟背景差這麼多 = 有小怪在範圍內
 MINION_WAIT_WARP = 5.0   # 有怪但還沒進扭曲範圍：先留著等它進範圍（範圍內 180% 秒殺、範圍外常打不死），
                          # 等這麼久還沒進才每 MINION_TRIGGER_GAP 秒放一顆。2026-12-18 mon4：這種狀態平均 2.3 秒、9 成 ≤5 秒，
@@ -76,13 +77,13 @@ MINION_TRIGGER_GAP = 2.0  # 小怪回合巨石一次只放一顆，間隔幾秒�
                           # 2026-12-18 使用者改「打有效傷害為主」→ 先等 MINION_WAIT_WARP 秒讓怪進扭曲範圍）
 BOSS_HOLD_ALL = True    # 每隻 boss 都留：boss 前一回合起留充滿藍巨石，boss 一出生立刻全灌死
 BOSS_LIT_DELTA = 25      # boss 圖示比前一回合亮這麼多 = boss 出場了
-BOSS_SPAWN_PX = 1000     # 左上／左下出生區跟背景差這麼多像素 = boss 剛露頭（沒怪 ≤210，剛出生 ≥1200）
+BOSS_SPAWN_PX = 750      # 左上／左下出生區跟背景差這麼多像素 = boss 剛露頭（沒怪 ≤210，剛露頭 ≥840）
 BOSS_WARP_PX = 1200      # 左邊 y410–735＋橫路 x95–380 差這麼多（小怪扭曲範圍判定用）
 BOSS_WARP_WAIT = 10.0    # 舊參數保留相容
 BOSS_GONE_PX = 1500     # boss 出生後左邊路線差異低於這個（加上橫路、出口也沒怪）= boss 沒了
 BOSS_FALLBACK = 15.0     # boss 回合開始幾秒還沒偵測到出場，就當作出來了（練習模式沒有背景圖）
 BOSS_KEEP_CHARGED = 3   # boss 前一回合留幾顆充滿的藍巨石（多的照常清小怪），boss 一出生立刻全灌死
-BOSS_KEEP_LATE = 4      # 45 回合後雙 boss：多留幾顆確保出生瞬間直接灌死
+BOSS_KEEP_LATE = 5      # 45 回合後雙 boss：留 5 顆確保出生瞬間火力全開灌死
 BOSS_SHOT_SETTLE = 0.0  # 出生全灌模式不等結算緩衝（保留常數供測試／設定相容）
 KNIGHT_WAVES = (15,)    # 騎士在第幾回合（左上「回合 N」讀得到時用這個，比數 boss 準：中途開跑、出錯重來都不會亂）
 KNIGHT_BOSS_NO = (3,)   # 合作第幾隻 boss 是騎士（第 15 回合；2026-12-16 三場都一樣）
@@ -1017,9 +1018,11 @@ class WaveBossTracker:
             for b, r in self.tw.check(board, fresh, now):
                 acts.append(f"巨石觸發沒反應（被沉默？）：{self.fmt_cell(b)}／{self.fmt_cell(r)} 暫停 {TRIG_BAN:.0f} 秒")
             active_ban = {i for i, t in banned.items() if now <= t} if isinstance(banned, dict) else set(banned)
-            no_trig = active_ban | self.tw.banned() | (set(board) - fresh) | {
-                i for i, t in self.trig_at.items() if now - t < TRIGGER_COOLDOWN}
-            moves = plan_boulders_all(board, no_trig, blue_only=blue_only)
+            base_ban = active_ban | self.tw.banned() | (set(board) - fresh)
+            cd = BOSS_TRIGGER_COOLDOWN if (boss_wave and self.boss_out) else TRIGGER_COOLDOWN
+            no_trig = base_ban | {i for i, t in self.trig_at.items() if now - t < cd}
+            # 剛放電的藍巨石不排除出目標格（base_ban），讓下一輪其他滿藍可立刻拖到它身上連發
+            moves = plan_boulders_all(board, no_trig, blue_only=blue_only, dst_ban=base_ban)
             if hold:
                 # boss 前：留 keep 顆充滿的，多的照常清小怪；快漏出口時仍放 1 顆防漏
                 charged = sum(1 for i, d in board.items()
@@ -1059,7 +1062,7 @@ class WaveBossTracker:
                                                  allow_trigger, blue_only=blue_only)
         if trig_acts:
             acts.extend(trig_acts)
-        critical = (boss_wave and (not self.boss_out or self.boss_active)) or (hold and self.knight_next)
+        critical = (boss_wave and (not self.boss_out or self.boss_active)) or (hold and (self.knight_next or self.is_late))
         return fired, acts, critical
 
 
@@ -1068,18 +1071,21 @@ TRIG_FAIL_N = 2      # 連續幾次沒吃到才暫停
 TRIG_BAN = 10.0      # 暫停幾秒
 
 
-def plan_boulders_all(board, ban=(), blue_only=False):
+def plan_boulders_all(board, ban=(), blue_only=False, dst_ban=None):
     """所有充滿的藍巨石配對觸發：
     - blue_only=False（排版期）：各配一顆不同的紅巨石（點數高的紅優先）。
     - blue_only=True（維持期）：只讓藍巨石與藍巨石互觸發，完全不動紅巨石；
-      優先配未充滿的藍巨石（其次其他充滿的藍），並避開同點數 < 7 防止誤合成。"""
+      優先配未充滿的藍巨石（其次其他充滿的藍），並避開同點數 < 7 防止誤合成。
+    ban = 來源封鎖格；dst_ban = 目標封鎖格（預設同 ban，傳入 base_ban 時允許剛放電的藍當目標）。"""
+    if dst_ban is None:
+        dst_ban = ban
     # 高點數藍巨石充電較快：只放 1 顆時先放高點藍，避免高點藍滿電閒置浪費充能時間
     blues = sorted((i for i, d in board.items() if i not in ban and d[0] == "boulder" and d[2] == "charged"),
                    key=lambda i: -board[i][1])
     moves = []
     if blue_only:
         targets = sorted(
-            (i for i, d in board.items() if i not in ban and d[0] == "boulder" and d[2] in ("blue", "charged")),
+            (i for i, d in board.items() if i not in dst_ban and d[0] == "boulder" and d[2] in ("blue", "charged")),
             key=lambda i: (0 if board[i][2] == "blue" else 1, -board[i][1]),
         )
         used = set()
@@ -1095,7 +1101,7 @@ def plan_boulders_all(board, ban=(), blue_only=False):
             used.add(t)
             moves.append((b, t, f"巨石觸發 {label(d)} → {label(board[t])}"))
         return moves
-    reds = sorted((i for i, d in board.items() if kind(d) == "boulder_red" and i not in ban),
+    reds = sorted((i for i, d in board.items() if kind(d) == "boulder_red" and i not in dst_ban),
                   key=lambda i: -board[i][1])
     for b in blues:
         d = board[b]

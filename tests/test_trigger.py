@@ -188,6 +188,38 @@ def t_blue_only_maintenance():
     check("兩顆滿藍都沒放電才算沉默暫停", out2 == [(4, 5)] and {4, 5} <= tw.banned())
 
 
+    # 4. 剛放電的藍（在 trig_at 裡）仍可作為下一輪其他滿藍的目標，且 Boss 期間來源冷卻縮為 BOSS_TRIGGER_COOLDOWN
+    import numpy as np
+    wb = B.WaveBossTracker()
+    wb.wave_state, wb.boss_out, wb.boss_seen = "boss", True, 10.0
+    img = np.zeros((960, 540, 3), np.uint8)
+    old_field, old_drag = B.field, B.c.drag_cell
+    drags = []
+    B.field = lambda im, **k: (True, False, False)
+    B.c.drag_cell = lambda a, c_, ms=250: drags.append((a, c_))
+    try:
+        # Tick 1：格 4 (滿7) → 格 5 (滿7)
+        b5 = {i: ("warp", 7, None) for i in range(15)}
+        b5[4] = ("boulder", 7, "charged")
+        b5[5] = ("boulder", 7, "charged")
+        b5[6] = ("boulder", 7, "charged")
+        wb.trigger_boulders(img, b5, FRESH, {}, 10.0, hold=False, boss_wave=True, keep=5, blue_only=True)
+        check("Tick 1 放 1 對 (4→5)", drags == [(4, 5)])
+        # Tick 2（0.1s 後）：格 4 已放電成未充滿藍，格 6 仍滿電 → 格 6 立刻拖到剛放電的格 4（不被 trig_at 擋掉）
+        b5[4] = ("boulder", 7, "blue")
+        wb.trigger_boulders(img, b5, FRESH, {}, 10.1, hold=False, boss_wave=True, keep=5, blue_only=True)
+        check("剛放電格不被 trig_at 擋目標，剩餘滿藍立刻連發", len(drags) == 2 and drags[1] == (5, 4) or len(drags) == 3)
+        # 滿藍對滿藍換位留在格 4：過 BOSS_TRIGGER_COOLDOWN (0.35s) 後即可再發，不必等 1.0s
+        drags.clear()
+        b5[4] = ("boulder", 7, "charged")
+        b5[5] = ("boulder", 7, "blue")
+        b5[6] = ("boulder", 7, "blue")
+        wb.trigger_boulders(img, b5, FRESH, {}, 10.4, hold=False, boss_wave=True, keep=5, blue_only=True)
+        check("Boss 期間過 0.35s 冷卻即可再放（不必等 1 秒）", len(drags) == 1 and drags[0][0] == 4)
+    finally:
+        B.field, B.c.drag_cell = old_field, old_drag
+
+
 if __name__ == "__main__":
     for f in (t_two_fails_ban, t_success_resets, t_swap_is_success, t_stale_ignored, t_not_seen_waits,
               t_expired_banned_dict_ignored, t_high_pip_blue_first,

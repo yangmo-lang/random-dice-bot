@@ -88,10 +88,26 @@ def is_blocked(crop):
 
 
 def is_charged(crop):
-    """藍巨石充滿電時底色變深藍。"""
+    """藍巨石充滿電時底色變深藍；滿電發光／閃電脈衝最高亮度時深藍佔比會略低於 0.22，
+    搭配外環深藍比例與低紅像素比例補抓，避免 Boss 關漏判滿電藍巨石（2026-12-18 回合 105 實測）。"""
     x = crop[8:-8, 8:-8]
     r, b = x[:, :, 0], x[:, :, 2]
-    return int(((r < 60) & (b > 60) & (b < 170)).sum()) >= 0.22 * r.size
+    dark_b = int(((r < 60) & (b > 60) & (b < 170)).sum()) / r.size
+    if dark_b >= 0.22:
+        return True
+    if dark_b < 0.19:
+        return False
+    if int((r < 45).sum()) < 0.23 * r.size:
+        return False
+    # 外圈 5px（貼近格框）：滿電發光時外環仍偏深藍（≥0.48），剛放電／半水位則顯著偏低
+    ring_dark = (
+        int(((r[:5, :] < 70) & (b[:5, :] > 60)).sum())
+        + int(((r[-5:, :] < 70) & (b[-5:, :] > 60)).sum())
+        + int(((r[:, :5] < 70) & (b[:, :5] > 60)).sum())
+        + int(((r[:, -5:] < 70) & (b[:, -5:] > 60)).sum())
+    )
+    ring_n = 10 * (r.shape[0] + r.shape[1])
+    return ring_dark >= 0.48 * ring_n
 
 
 def boulder_color(crop, charged=None):
