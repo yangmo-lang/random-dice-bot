@@ -13,6 +13,9 @@ TPL_DIR = os.path.join(os.path.dirname(__file__), "templates")
 FEAT = 24
 STAR_SIM = 0.42     # 中央最像 7 點模板、而且相似度到這個值才算 ★（合作實測 ★ 0.45–1.0，非 ★ ≤0.3）
 CACHE_TOL = 12      # read_board 快取：格子畫面每個取樣點差都在這以內就沿用上次結果
+DEGRADE_K = 439 / 540   # 螢幕 125% 縮放時雷電畫面只到 439x781
+CENTER_DEGRADED = False   # 退化模板是否也進 center（實測會把 mon3 的紅巨石 7 點星星讀成 1 點，所以不加）
+CHARGED_DEGRADED = False
 UNKNOWN_SIM = 0.7   # 最像的模板相似度低於這個就回報 unknown（實測王技能雜訊 0.47–0.66，正常 ≥0.8）
 
 
@@ -68,6 +71,14 @@ def boulder_color(crop):
     return "charged" if is_charged(crop) else "blue"
 
 
+def degrade(crop):
+    """模擬視窗縮小（0.813 倍，BILINEAR）再放大回原尺寸（core.SCALE_METHOD）：螢幕 125% 縮放時視窗擷取的樣子。"""
+    h, w = crop.shape[:2]
+    im = Image.fromarray(np.ascontiguousarray(crop))
+    im = im.resize((round(w * DEGRADE_K), round(h * DEGRADE_K)), Image.BILINEAR).resize((w, h), c.SCALE_METHOD)
+    return np.asarray(im)
+
+
 def deck_dice():
     """目前牌組的骰子（環境變數 RDBOT_DECK）；沒設就回傳 None = 全部模板都用。"""
     import json
@@ -81,7 +92,7 @@ def deck_dice():
 
 
 class Classifier:
-    def __init__(self, tpl_dir=TPL_DIR, names=None):
+    def __init__(self, tpl_dir=TPL_DIR, names=None, degraded=True):
         # 只載入這副牌組的骰子模板，避免跟別副牌的骰子搞混
         names = names or deck_dice()
         keep = None if names is None else set(names) | {"empty"}
@@ -95,11 +106,14 @@ class Classifier:
             name, pip = os.path.basename(f).split("_")[:2]
             if keep is not None and name not in keep:
                 continue
-            feats.append(feature(crop))
-            labels.append((name, int(pip)))
-            self.center.setdefault(name, []).append((center_feature(crop), int(pip)))
-            if name == "boulder" and is_charged(crop):
-                self.charged.append((edge_feature(crop), int(pip)))
+            # 原版 + 退化版（視窗縮小再放大的樣子，標籤同原版）
+            for k, cr in enumerate((crop, degrade(crop)) if degraded else (crop,)):
+                feats.append(feature(cr))
+                labels.append((name, int(pip)))
+                if k == 0 or CENTER_DEGRADED:
+                    self.center.setdefault(name, []).append((center_feature(cr), int(pip)))
+                if name == "boulder" and is_charged(cr) and (k == 0 or CHARGED_DEGRADED):
+                    self.charged.append((edge_feature(cr), int(pip)))
         self.X = np.stack(feats)
         self.y = labels
 

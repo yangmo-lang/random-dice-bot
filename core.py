@@ -154,6 +154,7 @@ def screencap_raw():
 
 LDCONSOLE = r"C:\LDPlayer\LDPlayer9\ldconsole.exe"
 LD_INDEX = 0              # 雷電第幾個模擬器（127.0.0.1:5555 = 0 號）
+SCALE_METHOD = Image.BILINEAR   # 視窗縮小時放大回 540x960 的方法（vision.py 模板退化版也用同一個）
 CAPTURE = "window"        # "window" = 直接擷取雷電視窗（不經過 Android）；"adb" = 舊的 Android screencap
 
 
@@ -226,9 +227,11 @@ class _WinCap:
             time.sleep(0.4)
             u.GetClientRect(self.hwnd, ct.byref(r))
             w, h = r.right, r.bottom
-        if (w, h) != (540, 960):
+        scaled = (w, h) != (540, 960)
+        if scaled and not (w > 0 and h > 0 and abs(w / h - 540 / 960) < 0.02 * (540 / 960)):
             raise OSError(f"雷電視窗大小 {w}x{h}，不是 540x960")
-        if self.buf is None:
+        # 比例對但太小（例如螢幕 125% 縮放，視窗最大只到 439x781）：擷取原生大小再放大成 540x960
+        if self.buf is None or len(self.buf) != w * h * 4:
             self.buf = (ct.c_ubyte * (w * h * 4))()
         hdc = u.GetDC(self.hwnd)
         mdc = g.CreateCompatibleDC(hdc)
@@ -247,6 +250,9 @@ class _WinCap:
         img = np.frombuffer(self.buf, np.uint8).reshape(h, w, 4)[:, :, 2::-1].copy()   # BGRA → RGB
         if img[::16, ::16].max() < 8:
             raise OSError("雷電視窗擷取到全黑（最小化？）")
+        if scaled:
+            img = np.asarray(Image.fromarray(img).resize((540, 960), SCALE_METHOD))
+            STATS["scaled"] += 1
         return img
 
 
@@ -272,7 +278,7 @@ def reset_capture():
         pass
 
 
-STATS = {"window": 0, "adb": 0, "restored": 0, "resized": 0, "win_err": ""}
+STATS = {"window": 0, "adb": 0, "restored": 0, "resized": 0, "scaled": 0, "win_err": ""}
 
 
 def screencap():

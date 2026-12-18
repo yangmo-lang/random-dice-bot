@@ -16,6 +16,7 @@
 import os as _os
 _os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")   # 多執行緒時 OpenBLAS 偶爾要不到記憶體而當掉
 
+import glob
 import argparse
 import itertools
 import json
@@ -193,6 +194,15 @@ def popup_ok(img):
     return yellow > 0.5 and panel > 190
 
 
+def sword_menu_open(img):
+    """「請選擇魔劍的主人」選單開著：盤面外圍一圈亮紫框（左邊框 x80–86，實測 (214,121,255)）。
+    選單會蓋住左下 SP 圖示 → in_battle 變 False、bot 暫停，選單就一直開著（2026-12-18 練習實測卡死）。
+    再按一次魔劍升級鈕就會關掉。練習、合作的盤面高度不同，y 取兩種都涵蓋的範圍。"""
+    px = img[470:730, 80:87, :3].astype(int)
+    purple = (px[:, :, 0] > 180) & (px[:, :, 2] > 220) & (px[:, :, 1] < 160)
+    return int(purple.any(axis=1).sum()) >= 120
+
+
 HEALTH_EVERY = 300.0     # 幾秒記一次健康狀況
 ERRORS = [0]             # 出錯重來的次數（__main__ 會加）
 
@@ -255,7 +265,7 @@ def health(ticks, since, errors_box):
     now = time.time()
     lower_priority()                 # 雷電可能重開過，再套一次
     st = dict(c.STATS)
-    msg = (f"健康：每秒 {ticks / max(1e-6, now - since):.1f} 輪｜截圖 視窗 {st['window']}、adb {st['adb']}"
+    msg = (f"健康：每秒 {ticks / max(1e-6, now - since):.1f} 輪｜截圖 視窗 {st['window']}（其中放大 {st.get('scaled', 0)}）、adb {st['adb']}"
            f"｜視窗還原 {st['restored']}、調大小 {st.get('resized', 0)}｜出錯重來 {errors_box[0]}"
            f"｜恢復：{WD.summary() if WD else '無'}")
     try:
@@ -339,21 +349,21 @@ def monsters_on_field(img):
     return white(60, 800, 0, 95) + white(372, 450, 95, 160) + white(372, 450, 380, 540) > 30
 
 
-_CARD = {}
+_CARD = []
 
 
 def card_bonus(img):
     """右上角卡牌「+N」：boss 回合 +3（45 回合後 +6），小怪回合 +1／+2。認不出來回 None。
     實測 4 種圖案每張畫面都一模一樣（13x13 二值），比圓點穩：圓點在 boss 前一回合會一閃一閃。"""
     if not _CARD:
+        # card_{d}.npy = 原生 540x960 的圖案；card_{d}_deg*.npy = 視窗縮小（439x781）再放大回來的樣子（螢幕 125% 縮放）
         for d in (1, 2, 3, 6):
-            p = os.path.join(BOSS_DIR, f"card_{d}.npy")
-            if os.path.exists(p):
-                _CARD[d] = np.load(p)
+            for p in sorted(glob.glob(os.path.join(BOSS_DIR, f"card_{d}.npy")) + glob.glob(os.path.join(BOSS_DIR, f"card_{d}_deg*.npy"))):
+                _CARD.append((d, np.load(p)))
     if not _CARD:
         return None
     b = img[21:34, 457:470, :3].min(axis=2) > 170
-    d, diff = min(((d, int((b != t).sum())) for d, t in _CARD.items()), key=lambda x: x[1])
+    d, diff = min(((d, int((b != t).sum())) for d, t in _CARD), key=lambda x: x[1])
     return d if diff <= 12 else None
 
 
@@ -733,6 +743,9 @@ def main():
                 print(time.strftime("%H:%M:%S"), "不在對戰畫面，暫停動作", flush=True)
                 paused = True
                 paused_at = time.time()
+            if not args.dry and "sword" in DICE and sword_menu_open(img):
+                c.tap(c.UPGRADE_X[DICE.index("sword")], c.UPGRADE_Y)
+                print(time.strftime("%H:%M:%S"), "魔劍選主人選單卡著，再按魔劍鈕關掉", flush=True)
             if not args.dry and popup_ok(img):
                 c.tap(*POPUP_OK)
                 print(time.strftime("%H:%M:%S"), "按掉「通知」對話框（確認）", flush=True)

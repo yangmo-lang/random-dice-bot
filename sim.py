@@ -49,7 +49,8 @@ class Clock:
 
 
 class Frames:
-    def __init__(self, folder, spacing, first=0, last=None):
+    def __init__(self, folder, spacing, first=0, last=None, degrade=False):
+        self.degrade = degrade
         d = folder if os.path.isabs(folder) else os.path.join(HERE, folder)
         fs = [f for f in os.listdir(d) if f.lower().endswith((".png", ".jpg"))]
 
@@ -76,7 +77,11 @@ class Frames:
             raise SimEnd()
         i = max(0, bisect.bisect_right(self.ts, t) - 1)
         if i != self._i:
-            self._img = np.array(Image.open(self.files[i]).convert("RGB"))
+            im = Image.open(self.files[i]).convert("RGB")
+            if self.degrade:    # 模擬螢幕 125% 縮放：縮到 439x781 再照 core 的方式放大回 540x960
+                import core as c
+                im = im.resize((439, 781), Image.BILINEAR).resize((540, 960), c.SCALE_METHOD)
+            self._img = np.array(im)
             self._i = i
         return self._img
 
@@ -174,10 +179,10 @@ def cleanup_logs():
                 pass
 
 
-def run(target, folder, spacing=None, first=0, last=None, cost=0.03, record_dir=None, extra=()):
+def run(target, folder, spacing=None, first=0, last=None, cost=0.03, record_dir=None, extra=(), degrade=False):
     """回傳 (輸出文字, 動作紀錄, 結束時的虛擬時間)。"""
     spacing = spacing or DEFAULT_SPACING.get(os.path.basename(folder.rstrip("/\\")), 1.0)
-    frames = Frames(folder, spacing, first, last)
+    frames = Frames(folder, spacing, first, last, degrade)
     import bot as B
     mods = [B]
     try:
@@ -218,12 +223,15 @@ def main():
     ap.add_argument("--last", type=int, default=None)
     ap.add_argument("--cost", type=float, default=0.03, help="每次截圖＋辨識的虛擬耗時（秒）")
     ap.add_argument("--boss", action="store_true", help="只印 boss／維持期相關行")
+    ap.add_argument("--degrade", action="store_true", help="幀先縮到 439x781 再放大回 540x960（模擬 125% 縮放的視窗擷取）")
     ap.add_argument("--late-dir", default=None, help="開 45 回合後錄影，存到這個資料夾")
     a = ap.parse_args()
     if a.target == "compare":
         outs = {}
         for t in ("juniu", "bot"):
             cmd = [sys.executable, "-X", "utf8", __file__, t, a.folder, "--boss", "--cost", str(a.cost)]
+            if a.degrade:
+                cmd += ["--degrade"]
             if a.spacing:
                 cmd += ["--spacing", str(a.spacing)]
             if a.first:
@@ -245,7 +253,7 @@ def main():
             import difflib
             print("\n".join(difflib.unified_diff(b, j, "bot", "juniu", lineterm="")))
         return
-    text, log, end = run(a.target, a.folder, a.spacing, a.first, a.last, a.cost, a.late_dir)
+    text, log, end = run(a.target, a.folder, a.spacing, a.first, a.last, a.cost, a.late_dir, degrade=a.degrade)
     lines = text.splitlines()
     if a.boss:
         lines = [l for l in lines if BOSS_RE.search(l)]
