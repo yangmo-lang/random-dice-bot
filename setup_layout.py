@@ -14,7 +14,7 @@ PALETTE = {w: DICE.index(n) for w, n in WANT_NAME.items()}   # 調色盤順序 =
 
 def main(pip=7):
     c.force_layout("practice")
-    clf = Classifier()
+    clf = Classifier(names=DICE)
     for _ in range(7):
         c.tap(*c.PIP_MINUS)
     for _ in range(pip - 1):

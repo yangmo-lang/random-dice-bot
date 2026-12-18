@@ -38,7 +38,7 @@ def main():
     script = "juniu.py" if B.DECK_NAME == "巨扭" else "bot.py"
     log_path = os.path.join(OUT, "bot.log")
     p = _spawn(script, secs, extra, log_path, "w")
-    clf = Classifier()
+    clf = Classifier(names=B.DICE)
     c.force_layout("practice" if restart_practice.screen_state(c.screencap()) == "practice" else "coop")
     t0 = time.time()
     k = 0

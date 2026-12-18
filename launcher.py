@@ -74,30 +74,33 @@ def list_decks():
 class FlatButton(tk.Label):
     """扁平按鈕：tk.Button 在 Windows 改不了邊框，用 Label 自己做。"""
 
-    def __init__(self, master, text, command, bg=CARD2, fg=TEXT, hover=None, font=None, padx=14, pady=7):
+    def __init__(self, master, text, command, bg=CARD2, fg=TEXT, hover=None, font=None, padx=14, pady=7,
+                 disabled_bg=CARD2):
         super().__init__(master, text=text, bg=bg, fg=fg, font=font, padx=padx, pady=pady, cursor="hand2")
-        self.command, self.base, self.hover_bg, self.enabled = command, bg, hover or LINE, True
+        self.command, self.base, self.hover_bg, self.disabled_bg = command, bg, hover or LINE, disabled_bg
+        self.enabled = True
         self.bind("<Enter>", lambda e: self.enabled and self.config(bg=self.hover_bg))
-        self.bind("<Leave>", lambda e: self.config(bg=self.base if self.enabled else CARD2))
+        self.bind("<Leave>", lambda e: self.config(bg=self.base if self.enabled else self.disabled_bg))
         self.bind("<Button-1>", lambda e: self.enabled and self.command())
 
     def set_enabled(self, on, bg=None, fg=None):
         self.enabled = on
         if bg:
             self.base = bg
-        self.config(bg=self.base if on else CARD2, fg=(fg or TEXT) if on else DIM,
+        self.config(bg=self.base if on else self.disabled_bg, fg=(fg or TEXT) if on else DIM,
                     cursor="hand2" if on else "arrow")
 
 
 class Tile(tk.Frame):
     """可選取的卡片（牌組、模式）。"""
 
-    def __init__(self, master, title, sub, on_click, fonts):
+    def __init__(self, master, title, sub, on_click, fonts, wraplength=0):
         super().__init__(master, bg=CARD2, highlightthickness=2, highlightbackground=CARD2, cursor="hand2")
-        self.t = tk.Label(self, text=title, bg=CARD2, fg=TEXT, font=fonts["b"], anchor="w")
-        self.t.pack(fill="x", padx=12, pady=(9, 0))
-        self.s = tk.Label(self, text=sub, bg=CARD2, fg=DIM, font=fonts["s"], anchor="w")
-        self.s.pack(fill="x", padx=12, pady=(1, 9))
+        self.t = tk.Label(self, text=title, bg=CARD2, fg=TEXT, font=fonts["b"], anchor="w", justify="left")
+        self.t.pack(fill="x", padx=12, pady=(8, 0))
+        sub_kw = {"wraplength": wraplength} if wraplength else {}
+        self.s = tk.Label(self, text=sub, bg=CARD2, fg=DIM, font=fonts["s"], anchor="w", justify="left", **sub_kw)
+        self.s.pack(fill="x", padx=12, pady=(1, 8))
         for w in (self, self.t, self.s):
             w.bind("<Button-1>", lambda e: on_click())
             w.bind("<Enter>", lambda e: self.hover(True))
@@ -124,8 +127,8 @@ class App:
         root.title("RD 啟動器")
         root.configure(bg=BG)
         sh = root.winfo_screenheight()
-        root.geometry(f"800x{min(940, sh - 90)}+60+20")
-        root.minsize(720, 700)
+        root.geometry(f"860x{min(960, sh - 80)}+60+20")
+        root.minsize(760, 720)
 
         fam = "Microsoft JhengHei UI" if "Microsoft JhengHei UI" in tkfont.families() else "Microsoft JhengHei"
         self.f = {
@@ -173,14 +176,23 @@ class App:
         mode_card = self.card(body, "模式")
         self.mode_tiles = []
         groups = {}
+        group_counts = {}
+        mode_cols = 3
         for g in dict.fromkeys(m[4] for m in MODES):
             tk.Label(mode_card, text=g, bg=CARD, fg=DIM, font=self.f["s"]).pack(anchor="w", pady=(2, 4))
-            row = tk.Frame(mode_card, bg=CARD)
-            row.pack(fill="x", pady=(0, 6))
-            groups[g] = row
+            grid = tk.Frame(mode_card, bg=CARD)
+            grid.pack(fill="x", pady=(0, 6))
+            for col in range(mode_cols):
+                grid.columnconfigure(col, weight=1, uniform=f"mode_{g}")
+            groups[g] = grid
+            group_counts[g] = 0
         for i, (title, sub, _, _, g) in enumerate(MODES):
-            t = Tile(groups[g], title, sub, lambda i=i: self.pick_mode(i), self.f)
-            t.pack(side="left", padx=(0, 8), fill="y")
+            idx = group_counts[g]
+            group_counts[g] += 1
+            r, col = divmod(idx, mode_cols)
+            t = Tile(groups[g], title, sub, lambda i=i: self.pick_mode(i), self.f, wraplength=230)
+            t.grid(row=r, column=col, sticky="nsew", padx=(0, 8 if col < mode_cols - 1 else 0),
+                   pady=(0, 6))
             self.mode_tiles.append(t)
 
         # ---- 控制列 ----
@@ -194,9 +206,12 @@ class App:
                                    insertbackground=TEXT, font=self.f["n"], justify="center",
                                    disabledbackground=CARD, disabledforeground=DIM)
         self.secs_entry.pack(side="left", ipady=5, pady=4, padx=(0, 6))
+        self.secs_btns = []
         for v in (60, 300, 600):
-            FlatButton(self.secs_box, f"{v // 60} 分", lambda v=v: self.secs.set(str(v)), bg=CARD,
-                       font=self.f["s"], padx=7, pady=4).pack(side="left")
+            b = FlatButton(self.secs_box, f"{v // 60} 分", lambda v=v: self.secs.set(str(v)), bg=CARD,
+                           font=self.f["s"], padx=7, pady=4, disabled_bg=CARD)
+            b.pack(side="left")
+            self.secs_btns.append(b)
         tk.Frame(self.secs_box, bg=CARD, width=6).pack(side="left")
 
         self.stop_btn = FlatButton(ctl, "■ 停止", self.stop, bg="#3a1f27", fg=BAD, hover="#4a2530",
@@ -253,10 +268,14 @@ class App:
             tk.Label(self.deck_row, text="decks/ 裡沒有牌組設定檔", bg=CARD, fg=BAD, font=self.f["n"]).pack(anchor="w")
             return
         self.deck_i = min(self.deck_i, len(self.decks) - 1)
+        cols = min(4, max(1, len(self.decks)))
+        for col in range(cols):
+            self.deck_row.columnconfigure(col, weight=1, uniform="deck")
         for i, (name, _, d) in enumerate(self.decks):
             sub = f"{len(d.get('dice', []))} 顆骰子 · {d.get('strategy', 'layout')}"
-            t = Tile(self.deck_row, name, sub, lambda i=i: self.pick_deck(i), self.f)
-            t.pack(side="left", padx=(0, 8))
+            r, col = divmod(i, cols)
+            t = Tile(self.deck_row, name, sub, lambda i=i: self.pick_deck(i), self.f, wraplength=180)
+            t.grid(row=r, column=col, sticky="nsew", padx=(0, 8 if col < cols - 1 else 0), pady=(0, 6))
             self.deck_tiles.append(t)
         self.pick_deck(self.deck_i)
 
@@ -292,6 +311,8 @@ class App:
             t.select(j == i)
         need = MODES[i][3]
         self.secs_entry.config(state="normal" if need else "disabled")
+        for b in self.secs_btns:
+            b.set_enabled(need, bg=CARD, fg=TEXT)
 
     # ---- ADB ----
     def check_adb(self):
