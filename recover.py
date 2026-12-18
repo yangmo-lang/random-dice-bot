@@ -54,7 +54,7 @@ class Backend:
         """用 adb（不經過視窗）隔 1 秒截兩張，畫面有變 = 遊戲其實在動，是視窗擷取卡住。
         adb 截圖每張會漏雷電約 2.3 MB，只在疑似凍結時用兩張。截不到回 None。"""
         try:
-            a = c.screencap_raw()[::8, ::8].copy()
+            a = c.screencap_raw()[::8, ::8]
             time.sleep(1.0)
             b = c.screencap_raw()[::8, ::8]
             return bool((a != b).any())
@@ -199,7 +199,7 @@ class Watchdog:
                 self.away_since = None
             elif self.away_since is None:
                 self.away_since = t
-            elif t - self.away_since > AWAY_SEC:
+            elif t - self.away_since >= AWAY_SEC:
                 self.log(f"遊戲不在前景超過 {int(AWAY_SEC)} 秒，重新叫回遊戲")
                 self.b.shell(soul.LAUNCH)
                 self.away_since = None

@@ -111,24 +111,8 @@ def _tee_log():
 
 
 def read_cells(clf, img, idxs):
-    """只讀指定幾格（維持期讀巨石格用）。快取方式跟 Classifier.read_board 一樣、共用同一份快取。"""
-    cache = clf.__dict__.setdefault("_cache", {})
-    want = set(idxs)
-    out = {}
-    for i, x, y in c.cells():
-        if i not in want:
-            continue
-        crop = c.crop_cell(img, x, y)
-        sig = crop[::2, ::2, :3].astype(np.int16)
-        hit = cache.get((i, y))
-        if hit is not None and np.abs(sig - hit[0]).max() <= vision.CACHE_TOL:
-            out[i] = hit[1]
-            continue
-        name, pip = clf.predict(crop)
-        color = vision.boulder_color(crop) if name == "boulder" else None
-        out[i] = (name, pip, color)
-        cache[(i, y)] = (sig, out[i])
-    return out
+    """只讀指定幾格（維持期讀巨石格用）。委派給 Classifier.read_board(img, idxs)，共用同一份快取。"""
+    return clf.read_board(img, idxs)
 
 
 _late_state = {"last": 0.0, "files": None, "dir": None}
@@ -197,18 +181,8 @@ def main(argv=None):
     paused = False
     ticks, health_at = 0, time.time()
     off = 0                # 連續幾張不是對戰畫面
-    wave_raw, wave_n, wave_state = None, 0, None   # 這張圖讀到的回合類型、連續幾張、確定的類型
-    boss_since, boss_out = 0.0, True
-    boss_shots = 0         # boss 出場後還要一次放幾顆
-    boss_seen = None       # 這個 boss 回合看到 boss 出生的時間
-    boss_gone_n = 0        # boss 出生後連續幾張整條路都沒怪（boss 被打掉了）
-    knight_next = False    # 下一隻 boss 是騎士
-    boss_count = 0         # 這場第幾隻 boss（回到對戰畫面、而且中間停超過 15 秒 = 新的一場，歸零）
     paused_at = 0.0
-    last_trig = 0.0        # 上次巨石觸發時間（小怪回合限速用）
-    out_since = None       # 有怪但都還沒進扭曲範圍，從什麼時候開始
-    trig_at = {}           # 藍巨石格 → 上次觸發時間（同一格 TRIGGER_COOLDOWN 秒內不再觸發）
-    tw = B.TriggerWatch()   # 巨石觸發有沒有吃到（被沉默就暫停那對）
+    wb = B.WaveBossTracker(fmt_cell=cell_zh)
     # --- 維持期 ---
     maint = False          # 是不是維持期
     ok_since = None        # 15 格全對從什麼時候開始
@@ -272,9 +246,9 @@ def main(argv=None):
             print(stamp(), "回到對戰畫面，繼續", flush=True)
             paused = False
             if time.time() - paused_at > 15:
-                boss_count = 0             # 停很久 = 換了一場
-                knight_next = False
-                wave_raw, wave_n, wave_state = None, 0, None
+                wb.reset_match()           # 停很久 = 換了一場
+                banned.clear()
+                decomp_wait = 0.0
             seen.clear()
             stable.clear()                 # 連續讀數也作廢（換場後同一格可能剛好同樣讀數）
             last_move = decomp = None
@@ -294,27 +268,12 @@ def main(argv=None):
         else:
             raw = clf.read_board(img)
             last_full = tnow
-        fresh = {i for i, d in raw.items() if d[0] != "unknown"}   # 這張圖真的看到的格子
-        board = dict(last_board) if (last_board is not None and len(raw) < 15) else {}
-        board.update(raw)
-        for i, d in raw.items():           # 同一格連續幾張讀到一樣（分解前確認用）
-            if i in fresh:
-                prev = stable.get(i)
-                stable[i] = (d, prev[1] + 1) if prev and prev[0] == d else (d, 1)
-            # 認不出來（unknown）的那張不算數、也不歸零：搜魂的靈魂飄在格子上會一直遮住，
-            # 歸零的話那格永遠湊不到 3 張，錯的骰子就一直不分解（使用者 2026-12-16 回報）
-        # 狙擊鏡的準星圖示、特效閃一下就會讓骰子暫時認不出來 → 沿用幾秒內最後一次的讀數
-        for i, d in raw.items():
-            if d[0] == "unknown" and i in seen and tnow - seen[i][1] < B.UNKNOWN_HOLD:
-                board[i] = seen[i][0]
-            elif d[0] != "unknown":
-                seen[i] = (d, tnow)
+        board, fresh = B.merge_board_reads(raw, seen, stable, tnow, base=last_board)
         if args.dry:
             print(B.show(board))
             return
         last_board = dict(board)
         now = time.time()
-        acts = []
 
         # ---- 維持期進出 ----
         if maint:
@@ -341,120 +300,8 @@ def main(argv=None):
                 print(stamp(), "版面排好，進入維持期", flush=True)
 
         # 巨石觸發最優先：每輪一開始就把所有充滿的藍巨石各拖到一顆紅巨石（回合高時王前搖短，要快）
-        fired = set()          # 這輪觸發過的格子，其他動作不要碰（盤面讀數已經舊了）
-        hold = False
-        boss_wave = False
-        if B.BOULDER_TRIGGER and B.KNIGHT_HOLD:
-            white, k_gray, k_lit = B.boss_info(img)
-            cb = B.card_bonus(img)
-            if cb is None:
-                wr = wave_raw                       # 認不出來（被遮住、換畫面）：維持原判斷
-            elif cb in (3, 6):
-                wr = "boss"
-            elif white >= B.KNIGHT_HOLD_DOTS and (k_gray or B.BOSS_HOLD_ALL):
-                wr = "pre"                          # boss 前一回合（45 回合後每個小怪回合都是）
-            else:
-                wr = "minion"
-            # 連 2 張讀到一樣才換狀態（圓點填色、換回合變暗時會跳來跳去）
-            wave_n = wave_n + 1 if wr == wave_raw else 1
-            wave_raw = wr
-            keep = B.BOSS_KEEP_LATE if B.late_mode(img) else B.BOSS_KEEP_CHARGED
-            wave_no = B.wave_number(img)       # 左上「回合 N」（讀不到 = None，退回數 boss）
-            # 連 2 張才換狀態；但「boss 前一回合 → boss 回合」看的是右上卡牌（每張都一樣、很穩），1 張就換：
-            # 騎士在回合一開始就出生、約 1 秒轉盤面，多等一張（0.5–0.8 秒）就來不及（2026-12-18 mon4 第 15 回合）
-            if (wave_n >= 2 or (wr == "boss" and wave_state == "pre")) and wr != wave_state:
-                if wr == "pre":
-                    # 下一隻是騎士：圖示認得出來，或這場已經數到第 2 隻（下一隻是第 3 隻＝第 15 回合騎士）
-                    knight_next = bool(k_gray) or (
-                        wave_no + 1 in B.KNIGHT_WAVES if wave_no is not None
-                        else boss_count + 1 in B.KNIGHT_BOSS_NO and not B.late_mode(img))
-                    acts.append(f"boss 快到了：留 {keep} 顆充滿的藍巨石")
-                elif wr == "minion":
-                    knight_next = False        # boss 回合結束：騎士標記別帶到下一隻
-                elif wr == "boss":
-                    boss_count += 1
-                    if (wave_no in B.KNIGHT_WAVES if wave_no is not None
-                            else boss_count in B.KNIGHT_BOSS_NO and not B.late_mode(img)):   # 讀不到回合數才數 boss
-                        knight_next = True     # 合作模式第 3 隻 boss（第 15 回合）實測三場都是騎士
-                    acts.append(f"boss 回合（第 {boss_count} 隻{f"、回合 {wave_no}" if wave_no is not None else ""}）：等 boss 出場" + ("（騎士）" if knight_next else ""))
-                    boss_since, boss_out, boss_seen, boss_gone_n = now, False, None, 0
-                wave_state = wr
-            if wave_state == "pre":
-                knight_next = (knight_next or bool(k_gray)   # boss 前一回合只要有一張認出騎士圖示就記住
-                               or (wave_no is not None and wave_no + 1 in B.KNIGHT_WAVES))
-            if B.boss_wave_flag_lit(wave_state, k_lit):
-                knight_next = True                          # boss 回合圖示亮起是亮的騎士
-            boss_wave = wave_state == "boss"
-            hold = wave_state == "pre"
-            if boss_wave and not boss_out:
-                # boss 從左上或左下出生點出來（畫面跟沒怪背景差很多）才算出場；
-                # 騎士：出生約 1 秒就轉盤面 → 一出生就放；其他 boss：等走進格 0／10 扭曲範圍（傷害 180%）再放。
-                z = B.path_zones(img) or {"top": 0, "bottom": 0, "warp": 0}   # 練習模式沒有背景 → 靠逾時
-                if boss_seen is None and max(z["top"], z["bottom"]) >= B.BOSS_SPAWN_PX:
-                    boss_seen = now
-                    acts.append("boss 出生" + ("（騎士：立刻放）" if knight_next else "，等它走進扭曲範圍"))
-                why = None
-                # boss 出生後整條路又變回沒怪（例如隊友先打掉了）：連 2 張就當 boss 沒了，不浪費巨石
-                gone = (boss_seen is not None and now - boss_seen > 1.0 and z.get("left", 9999) < B.BOSS_GONE_PX
-                        and z.get("band", 9999) < 400 and z.get("exit", 9999) < 600)
-                boss_gone_n = boss_gone_n + 1 if gone else 0
-                if boss_gone_n >= 2:
-                    boss_out, boss_shots = True, 0
-                    acts.append("boss 消失了（被打掉），這隻不放")
-                elif boss_seen is not None and knight_next:
-                    why = "騎士出生"
-                elif gone:
-                    pass               # 疑似消失：這張先不放，等下一張確認（免得剛好撞到逾時又放一顆）
-                elif boss_seen is not None and z["warp"] >= B.BOSS_WARP_PX:
-                    why = "boss 進扭曲範圍"
-                elif boss_seen is not None and now - boss_seen > B.BOSS_WARP_WAIT:
-                    why = f"出生 {B.BOSS_WARP_WAIT:.0f} 秒還沒進扭曲範圍"
-                elif now - boss_since > B.BOSS_FALLBACK:
-                    why = "逾時"
-                if why:
-                    boss_out, boss_shots = True, keep
-                    acts.append(f"{why}：放 {keep} 顆巨石秒 boss")
-            record_late(img, now, wave_state)
-        on_field, in_warp, leaking = B.field(img) if B.BOULDER_TRIGGER else (False, False, False)
-        if not on_field:
-            out_since = None
-        if B.BOULDER_TRIGGER and on_field:
-            # 場上沒怪就先別放（使用者 2026-12-16：有怪再放巨石技能）
-            # 只用這張圖真的看到的讀數觸發（沿用的舊讀數可能早就不是充滿電了），
-            # 同一顆藍巨石 TRIGGER_COOLDOWN 秒內不重複觸發（誤判充電時會整輪不睡、狂拖）
-            for b, r in tw.check(board, fresh, now):
-                acts.append(f"巨石觸發沒反應（被沉默？）：{cell_zh(b)}／{cell_zh(r)} 暫停 {B.TRIG_BAN:.0f} 秒")
-            no_trig = set(banned) | tw.banned() | (set(board) - fresh) | {
-                i for i, t in trig_at.items() if now - t < B.TRIGGER_COOLDOWN}
-            moves = B.plan_boulders_all(board, no_trig)
-            if hold:
-                # boss 前：留 keep 顆充滿的，多的照常放（使用者 2026-12-16）
-                charged = sum(1 for i, d in board.items()
-                              if i not in no_trig and d[0] == "boulder" and d[2] == "charged")
-                moves = moves[:max(0, charged - keep)]
-            if boss_wave and (not boss_out or boss_shots > 0):
-                out_since = None   # boss 處理中：小怪「等進扭曲範圍」的計時歸零，boss 放完再重新算
-            if boss_wave and not boss_out:
-                moves = []         # boss 回合、boss 還沒出來：一顆都不放（使用者 2026-12-16）
-            elif boss_wave and boss_shots > 0:
-                moves = moves[:boss_shots]     # boss 出場：一次放 keep 顆（一顆就秒），點數高的紅先
-                boss_shots -= len(moves)
-            elif in_warp or leaking:
-                out_since = None
-                # 小怪在扭曲範圍內（傷害 180%）或快漏到出口：能放的全放（使用者 2026-12-16：一直漏怪）
-                pass
-            else:
-                # 怪還沒走到扭曲範圍：先留著等它進範圍；等 MINION_WAIT_WARP 秒還沒進，才一次一顆、間隔 MINION_TRIGGER_GAP 秒
-                out_since = out_since or now
-                moves = (moves[:1] if now - out_since >= B.MINION_WAIT_WARP
-                         and now - last_trig >= B.MINION_TRIGGER_GAP else [])
-            for b, r, msg in moves:
-                last_trig = now
-                c.drag_cell(b, r, B.TRIGGER_DRAG_MS)
-                acts.append(msg)
-                fired |= {b, r}
-                trig_at[b] = now
-                tw.record(b, r, now)
+        fired, acts, critical = wb.step(img, board, fresh, banned, now, allow_trigger=True)
+        record_late(img, now, wb.wave_state)
         has_empty = any(d[0] == "empty" for d in board.values())
         can_summon = False
         keepers = {i for i in range(15) if i in board and board[i][0] not in ("empty", "blocked", "unknown")
@@ -481,9 +328,6 @@ def main(argv=None):
             # 使用者指定：分解優先，分解冷卻中才用魔劍
             # 前期（正確 < SWORD_MID_AT）：魔劍優先，把 2 點以上的錯位骰砍到 1 點再拿去合
             early = len(keepers) < B.SWORD_MID_AT
-            # 等 boss 出生、或下一隻是騎士的前一回合：不用魔劍（一次卡 ~1.1 秒）、不分解（0.3 秒），
-            # 騎士出生約 1 秒就轉盤面，主迴圈不能被卡住（2026-12-18 mon2：騎士回合第一輪就在用魔劍）
-            critical = (boss_wave and not boss_out) or (hold and knight_next)
             decomp_ready = B.DECOMPOSE and now >= decomp_wait and not decomp
             # 這輪剛拖過巨石就不用魔劍：拖曳後馬上按魔劍鈕，選主人的點擊常被吃掉（選單卡住）
             if (B.sword_phase(board) and (early or not decomp_ready) and not fired and not critical
@@ -496,7 +340,7 @@ def main(argv=None):
                     ok = B.sword_pick(v)
                     last_sword = now
                     acts.append(f"魔劍清除 {B.label(board[v])}（{cell_zh(v)}）" + ("" if ok else "：選單沒關，已取消"))
-                    board = clf.read_board(c.screencap())
+                    board, fresh = B.merge_board_reads(clf.read_board(c.screencap()), seen, stable, time.time())
                     last_board = dict(board)
                     keepers, fodder, need = B.split_board(board)
             # 上一次拖曳後兩格都沒變 → 失敗（例如被王沉默）：目標格封鎖 15 秒、來源格 3 秒
@@ -602,7 +446,7 @@ def main(argv=None):
         busy = any(not a.startswith("升級") for a in acts)
         idle = 0 if busy else idle + 1
         cap = B.IDLE_MAX_BOULDER if B.BOULDER_TRIGGER else B.IDLE_MAX
-        if (boss_wave and not boss_out) or (hold and knight_next):
+        if critical:
             time.sleep(0.15)       # 等 boss 出生／下一隻是騎士的前一回合：騎士 1 秒就轉盤面，要看得很勤
         elif not any(a.startswith("巨石觸發") for a in acts):   # 剛觸發過就馬上再看一次
             time.sleep(min(cap, B.TICK + 0.25 * idle))

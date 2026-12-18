@@ -46,6 +46,8 @@ class Dash:
             if len(self.history) > 2000:
                 # 長時間跑：每秒一筆會無限長，每次寫 state.json 都要整段重寫 → 超過就隔一筆刪一筆（舊的越來越粗）
                 self.history = self.history[::2]
+        if not acts and now - self.last_write < 1.0:
+            return             # 沒新動作就最多每秒寫一次，少一點磁碟 IO
         cells = []
         for i in range(15):
             d = board[i]
@@ -54,8 +56,6 @@ class Dash:
                 "label": self.zh.get(d[0], d[0]) + self.color_zh.get(d[2], "") + (str(d[1]) if d[1] else ""),
                 "ok": i in keepers,
             })
-        if not acts and now - self.last_write < 1.0:
-            return             # 沒新動作就最多每秒寫一次，少一點磁碟 IO
         self.last_write = now
         state = {"t": t, "correct": n, "best": self.best, "cells": cells,
                  "counts": self.counts, "history": self.history, "log": self.log[::-1],

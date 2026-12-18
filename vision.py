@@ -47,25 +47,25 @@ def edge_feature(crop):
 
 def is_blocked(crop):
     """被深色方塊（敵人技能）蓋住。充好電的巨石是深藍，不算。"""
-    inner = crop[10:-10, 10:-10].reshape(-1, 3).astype(int)
-    return inner.mean() < 70 and inner[:, 1].mean() < 45
+    inner = crop[10:-10, 10:-10]
+    return float(inner.mean()) < 70 and float(inner[:, :, 1].mean()) < 45
 
 
 def is_charged(crop):
     """藍巨石充滿電時底色變深藍。"""
-    x = crop[8:-8, 8:-8].reshape(-1, 3).astype(int)
-    r, g, b = x.T
-    return ((r < 60) & (b > 60) & (b < 170)).mean() >= 0.22
+    x = crop[8:-8, 8:-8]
+    r, b = x[:, :, 0], x[:, :, 2]
+    return float(((r < 60) & (b > 60) & (b < 170)).mean()) >= 0.22
 
 
 def boulder_color(crop):
     """巨石外觀：'red'（攻擊）或 'blue'（充電）。"""
-    px = crop[8:-8, 8:-8].reshape(-1, 3).astype(int)
-    r, g, b = px[:, 0], px[:, 1], px[:, 2]
+    x = crop[8:-8, 8:-8].astype(np.int16)
+    r, g, b = x[:, :, 0], x[:, :, 1], x[:, :, 2]
     # 暖色（r 明顯大於 g）vs 冷色（b 明顯大於 r）。1 點紅巨石的桃紅像素很少，
     # 舊的 pink>15 門檻在合作模式會誤判成藍（2026-12-16）
-    warm = (r > g + 25).sum()
-    cool = (b > r + 25).sum()
+    warm = int((r > g + 25).sum())
+    cool = int((b > r + 25).sum())
     if warm > cool and warm > 100:
         return "red"
     return "charged" if is_charged(crop) else "blue"
@@ -116,6 +116,18 @@ class Classifier:
                     self.charged.append((edge_feature(cr), int(pip)))
         self.X = np.stack(feats)
         self.y = labels
+        self._center_mat = {
+            name: (np.stack([f for f, _ in items]), [p for _, p in items])
+            for name, items in self.center.items()
+        }
+        self._charged_mat = (
+            (np.stack([f for f, _ in self.charged]), [p for _, p in self.charged])
+            if self.charged else None
+        )
+        self._diff_pip_mask = {
+            (name, pip): np.array([yn == name and yp != pip for yn, yp in labels], dtype=bool)
+            for name, pip in set(labels)
+        }
 
     def predict(self, crop):
         """種類用模板最近鄰；點數 7（星星）看模板，其餘數點位。"""
@@ -125,53 +137,66 @@ class Classifier:
         if inner.std(axis=(0, 1)).mean() < 25 and inner.mean() < 110:
             return ("blocked", 0) if is_blocked(crop) else ("empty", 0)
         d = self.X @ feature(crop)
-        order = np.argsort(-d)[:5]
-        name = self.y[order[0]][0]
-        if d[order[0]] < UNKNOWN_SIM:
+        j0 = int(np.argmax(d))
+        name = self.y[j0][0]
+        if d[j0] < UNKNOWN_SIM:
             # 跟所有模板都不像：王技能的雜訊、變身中的骰子… 不猜，交給 bot 跳過
             return ("unknown", 0)
         if name == "empty":
             return ("empty", 0)
         if is_blocked(crop):
             return ("blocked", 0)
-        if name == "boulder" and is_charged(crop) and self.charged:
+        if name == "boulder" and is_charged(crop) and self._charged_mat is not None:
             # 充電巨石的點排在三角形上，改用充電模板投票
             x = edge_feature(crop)
-            sims = sorted(self.charged, key=lambda t: -float(x @ t[0]))[:5]
+            mat, ps = self._charged_mat
+            sims = mat @ x
+            k = min(5, len(ps))
+            top = np.argpartition(-sims, k - 1)[:k] if len(ps) > k else np.arange(len(ps))
+            top = sorted(top.tolist(), key=lambda idx: -float(sims[idx]))
             votes = {}
-            for _, p in sims:
+            for idx in top:
+                p = ps[idx]
                 votes[p] = votes.get(p, 0) + 1
             return (name, max(votes, key=votes.get))
         n = pips.count_pips(crop)
         # 跟某個模板幾乎一模一樣（>0.96），且明顯比別的點數像 → 信模板的點數。
         # 金色天上聖劍是橘點配黃底，數點位會錯，靠這個
-        j0 = order[0]
         if d[j0] > 0.96 and self.y[j0][1] != 7:
-            other = [d[j] for j in np.argsort(-d)[:40] if self.y[j][0] == name and self.y[j][1] != self.y[j0][1]]
-            if not other or d[j0] - max(other) > 0.03:
+            mask = self._diff_pip_mask.get(self.y[j0])
+            if mask is None or not mask.any() or float(d[j0] - d[mask].max()) > 0.03:
                 n = self.y[j0][1]
         # 7 點（★）和 1 點（中央單點／圓圈）看骰子中央最準，數點位常錯：
         # 合作模式實測月亮 1 點（圓圈）被數成 5、金色天上聖劍 7 點被數成 5（2026-12-16）。
         # 中央邊緣圖跟同種所有點數的模板比，★ 最像 → 7；1 點明顯最像 → 1
-        x = center_feature(crop)
-        sims = {}
-        for f, p in self.center.get(name, []):
-            sims[p] = max(sims.get(p, -1.0), float(x @ f))
-        if sims:
-            top = max(sims, key=sims.get)
-            if top == 7 and sims[7] >= STAR_SIM:
-                n = 7
-            elif top == 1 and n != 1 and sims[1] - sims.get(n, -1.0) > 0.15:
-                n = 1
+        cm = self._center_mat.get(name)
+        if cm is not None:
+            x = center_feature(crop)
+            mat, ps = cm
+            scores = mat @ x
+            sims = {}
+            for s_val, p in zip(scores.tolist(), ps):
+                if s_val > sims.get(p, -1.0):
+                    sims[p] = s_val
+            if sims:
+                top = max(sims, key=sims.get)
+                if top == 7 and sims[7] >= STAR_SIM:
+                    n = 7
+                elif top == 1 and n != 1 and sims[1] - sims.get(n, -1.0) > 0.15:
+                    n = 1
         return (name, n)
 
-    def read_board(self, img):
-        """回傳 15 格的 dict：{index: (name, pip, color)}，空格 name='empty'。
+    def read_board(self, img, idxs=None):
+        """回傳盤面 dict：{index: (name, pip, color)}，空格 name='empty'。
+        idxs=None 讀全部 15 格；指定 idxs 時只讀那幾格（維持期讀巨石格用），共用同一份快取。
         省 CPU：格子畫面跟上一次幾乎一樣（隔點取樣，每個像素差都 ≤ CACHE_TOL）就沿用上次的結果；
         充電變色、點數變、被特效蓋到都會超過門檻而重新辨識。"""
         board = {}
         cache = self.__dict__.setdefault("_cache", {})
+        want = None if idxs is None else set(idxs)
         for i, x, y in c.cells():
+            if want is not None and i not in want:
+                continue
             crop = c.crop_cell(img, x, y)
             sig = crop[::2, ::2, :3].astype(np.int16)
             hit = cache.get((i, y))

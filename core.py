@@ -89,7 +89,6 @@ def adb(*args, binary=False, tries=4):
 
 
 _BUF = bytearray(540 * 960 * 4 + 4096)   # 截圖固定用這塊記憶體，不要每張都重新配置（系統記憶體吃緊時會 MemoryError）
-_OUT = np.empty((960, 540, 3), dtype=np.uint8)
 
 
 def _service_into(service, buf, timeout=15):
@@ -142,9 +141,6 @@ def screencap_raw():
             w, h, _ = struct.unpack("<III", bytes(_BUF[:12]))
             data = np.frombuffer(_BUF, dtype=np.uint8, count=w * h * 4, offset=n - w * h * 4)
             px = data.reshape(h, w, 4)[:, :, :3]
-            if (h, w) == _OUT.shape[:2]:
-                np.copyto(_OUT, px)
-                return _OUT.copy()
             return px.copy()
         except (OSError, ValueError, struct.error):
             time.sleep(1 + k)
@@ -184,6 +180,21 @@ class _WinCap:
                         ("biClrImportant", W.DWORD)]
         self.BIH = BIH
         self.buf = None
+        self._gdi = None   # (hwnd, w, h, mdc, bmp, old, bi)：同視窗同尺寸重用 GDI 物件
+
+    def close(self):
+        if self._gdi is not None:
+            _, _, _, mdc, bmp, old, _ = self._gdi
+            self._gdi = None
+            try:
+                self.g.SelectObject(mdc, old)
+                self.g.DeleteObject(bmp)
+                self.g.DeleteDC(mdc)
+            except Exception:
+                pass
+
+    def __del__(self):
+        self.close()
 
     def _find(self):
         """用 ldconsole list2 找 0 號模擬器的畫面視窗（第 4 欄 = bind hwnd）。"""
@@ -233,20 +244,21 @@ class _WinCap:
         # 比例對但太小（例如螢幕 125% 縮放，視窗最大只到 439x781）：擷取原生大小再放大成 540x960
         if self.buf is None or len(self.buf) != w * h * 4:
             self.buf = (ct.c_ubyte * (w * h * 4))()
-        hdc = u.GetDC(self.hwnd)
-        mdc = g.CreateCompatibleDC(hdc)
-        bmp = g.CreateCompatibleBitmap(hdc, w, h)
-        old = g.SelectObject(mdc, bmp)
-        try:
-            u.PrintWindow(self.hwnd, mdc, 2)          # PW_RENDERFULLCONTENT：被別的視窗蓋住也抓得到
+        if self._gdi is None or self._gdi[:3] != (self.hwnd, w, h):
+            self.close()
+            hdc = u.GetDC(self.hwnd)
+            try:
+                mdc = g.CreateCompatibleDC(hdc)
+                bmp = g.CreateCompatibleBitmap(hdc, w, h)
+                old = g.SelectObject(mdc, bmp)
+            finally:
+                u.ReleaseDC(self.hwnd, hdc)
             bi = self.BIH()
             bi.biSize, bi.biWidth, bi.biHeight, bi.biPlanes, bi.biBitCount = ct.sizeof(self.BIH), w, -h, 1, 32
-            g.GetDIBits(mdc, bmp, 0, h, self.buf, ct.byref(bi), 0)
-        finally:
-            g.SelectObject(mdc, old)
-            g.DeleteObject(bmp)
-            g.DeleteDC(mdc)
-            u.ReleaseDC(self.hwnd, hdc)
+            self._gdi = (self.hwnd, w, h, mdc, bmp, old, bi)
+        _, _, _, mdc, bmp, _, bi = self._gdi
+        u.PrintWindow(self.hwnd, mdc, 2)          # PW_RENDERFULLCONTENT：被別的視窗蓋住也抓得到
+        g.GetDIBits(mdc, bmp, 0, h, self.buf, ct.byref(bi), 0)
         img = np.frombuffer(self.buf, np.uint8).reshape(h, w, 4)[:, :, 2::-1].copy()   # BGRA → RGB
         if img[::16, ::16].max() < 8:
             raise OSError("雷電視窗擷取到全黑（最小化？）")
@@ -269,6 +281,8 @@ def screencap_window():
 def reset_capture():
     """雷電重開後：丟掉舊視窗 hwnd 快取（下次擷取重找視窗並重新調大小）、關掉舊的 monkey 連線。"""
     global _WIN
+    if _WIN is not None:
+        _WIN.close()
     _WIN = None
     _MONKEY.close()
     _MONKEY.dead_until = 0.0
