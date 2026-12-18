@@ -48,8 +48,8 @@ TRANSFER_EVERY = 0      # 秒；0 = 不用轉換當增益（會打亂版面）
 KEEP_TRANSFERS = 0       # 留幾顆轉換調整版面：拖到放錯位置的骰子上，把它換到轉換所在的格子
 # 轉換的被動會自己跟較低點數骰子隨機換位，會打亂排好的格子 → 不留，優先合掉或分解
 TRANSFER_RELEASE_AT = 12 # 版面正確格數到這個數就不留轉換，當材料處理掉
-BOULDER_TRIGGER = True   # 藍巨石充滿 → 拖到紅巨石（維持期藍對藍）放傷害
-TRIGGER_DRAG_MS = 45      # 巨石觸發拖曳時間（毫秒）：2 步移動＋40ms 尾間隔，快且穩
+BOULDER_TRIGGER = True   # 藍巨石充滿 → 拖到紅巨石（維持期單紅固定目標）放傷害
+TRIGGER_DRAG_MS = 70      # 巨石觸發拖曳時間（毫秒）：30 FPS 模擬器至少跨 2 幀（45ms 偶爾被吃掉拖曳）
 BOULDER_SAME_PIP_OK = True   # 2026-12-16 實測藍滿2→紅2 不會合成（只觸發＋紅藍換位）
 USE_SWORD_MASTER = False # 舊用法（養魔劍），不用
 SWORD_CLEAR = True       # 魔劍主人選放錯位置的 1 點骰子：10 秒後減半 → 消失，用來清版
@@ -70,21 +70,24 @@ SUMMON_TAPS = 2
 TICK = 0.5
 TRIGGER_COOLDOWN = 1.0  # 同一顆藍巨石觸發後幾秒內不再當來源（誤判充電時防狂拖）
 BOSS_TRIGGER_COOLDOWN = 0.45  # Boss 全灌期間縮短來源冷卻（需 > TRIG_CHECK=0.40，確保沉默偵測不會被覆蓋）
-MINION_WARP_PX = 600     # 扭曲範圍那段路跟背景差這麼多 = 有小怪在範圍內
+MINION_WARP_PX = 950     # 扭曲範圍那段路跟背景差這麼多 = 有小怪在範圍內（3 顆 7 星扭曲光圈底噪約 600–670，門檻須高於底噪）
 MINION_WAIT_WARP = 5.0   # 有怪但還沒進扭曲範圍：先留著等它進範圍（範圍內 180% 秒殺、範圍外常打不死），
                          # 等這麼久還沒進才每 MINION_TRIGGER_GAP 秒放一顆。2026-12-18 mon4：這種狀態平均 2.3 秒、9 成 ≤5 秒，
                          # 46/55 次接著就進範圍
 MINION_TRIGGER_GAP = 2.0  # 小怪回合巨石一次只放一顆，間隔幾秒（使用者 2026-12-16：小怪層慢慢放；
                           # 2026-12-18 使用者改「打有效傷害為主」→ 先等 MINION_WAIT_WARP 秒讓怪進扭曲範圍）
+MINION_WARP_GAP = 0.5     # 維持期單紅模式：小怪在扭曲內（未快漏怪、非王波）至少間隔幾秒放一顆，減少無謂換位
+ANCHOR_SETTLE_MAX = 0.45  # 單紅模式觸發後，最多等幾秒讓畫面反映 50% 換位／放電結果（> TRIG_CHECK 0.40）
 BOSS_HOLD_ALL = True    # 每隻 boss 都留：boss 前一回合起留充滿藍巨石，boss 一出生立刻全灌死
 BOSS_LIT_DELTA = 25      # boss 圖示比前一回合亮這麼多 = boss 出場了
 BOSS_SPAWN_PX = 750      # 左上／左下出生區跟背景差這麼多像素 = boss 剛露頭（沒怪 ≤210，剛露頭 ≥840）
 BOSS_WARP_PX = 1200      # 左邊 y410–735＋橫路 x95–380 差這麼多（小怪扭曲範圍判定用）
-BOSS_WARP_WAIT = 10.0    # 舊參數保留相容
 BOSS_GONE_PX = 1500     # boss 出生後左邊路線差異低於這個（加上橫路、出口也沒怪）= boss 沒了
 BOSS_FALLBACK = 15.0     # boss 回合開始幾秒還沒偵測到出場，就當作出來了（練習模式沒有背景圖）
 BOSS_KEEP_CHARGED = 2   # boss 前一回合留幾顆充滿的藍巨石（依場上藍總數動態封頂，至少留藍清小怪）
 BOSS_KEEP_LATE = 4      # 45 回合後雙 boss：最多留 4 顆（至少留 1–2 顆清小怪，快漏怪時解除保留）
+BOSS_WARP_RESERVE = 2   # 45+ 雙王出生在左下傳送門（扭曲圈外，單發只打 57.5% 打不死）：進扭曲圈前至少留幾顆滿藍，進圈瞬間 107% 一發秒
+BOSS_WARP_WAIT = 1.5    # 最多保留幾秒就強制全放（避免沒走到扭曲區時卡住）
 BOSS_SHOT_SETTLE = 0.0  # 出生全灌模式不等結算緩衝（保留常數供測試／設定相容）
 KNIGHT_WAVES = (15,)    # 騎士在第幾回合（左上「回合 N」讀得到時用這個，比數 boss 準：中途開跑、出錯重來都不會亂）
 KNIGHT_BOSS_NO = (3,)   # 合作第幾隻 boss 是騎士（第 15 回合；2026-12-16 三場都一樣）
@@ -587,7 +590,7 @@ def wave_number(img):
             g = Image.fromarray(patch).resize((8, 14), Image.BILINEAR)
             ds.append((x0, np.asarray(g, dtype=np.float32) / 255))
     res = None
-    if 1 <= len(ds) <= 3:
+    if 1 <= len(ds) <= 4:
         n = 0
         ok = True
         for _, b in sorted(ds, key=lambda t: t[0]):
@@ -611,12 +614,12 @@ _CARD_MAT = [None, None]   # (bool 矩陣 (K, 169), 對應數字 tuple)：一次
 
 
 def card_bonus(img):
-    """右上角卡牌「+N」：boss 回合 +3（45 回合後 +6），小怪回合 +1／+2。認不出來回 None。
-    實測 4 種圖案每張畫面都一模一樣（13x13 二值），比圓點穩：圓點在 boss 前一回合會一閃一閃。"""
+    """右上角卡牌「+N」：boss 回合 +3（45 回合後 +6、111 回合後 +12），小怪回合 +1／+2／+4。認不出來回 None。
+    實測各圖案每張畫面都幾乎一模一樣（13x13 二值），比圓點穩：圓點在 boss 前一回合會一閃一閃。"""
     if _CARD_MAT[0] is None:
         if not _CARD:
             # card_{d}.npy = 原生 540x960 的圖案；card_{d}_deg*.npy = 視窗縮小（439x781）再放大回來的樣子（螢幕 125% 縮放）
-            for d in (1, 2, 3, 6):
+            for d in (1, 2, 3, 4, 6, 12):
                 for p in sorted(glob.glob(os.path.join(BOSS_DIR, f"card_{d}.npy")) + glob.glob(os.path.join(BOSS_DIR, f"card_{d}_deg*.npy"))):
                     _CARD.append((d, np.load(p)))
         if not _CARD:
@@ -928,6 +931,10 @@ class WaveBossTracker:
         self.last_trig = 0.0
         self.out_since = None
         self.trig_at = {}
+        self.anchor_red = None
+        self.anchor_pair = None
+        self.anchor_fired_at = 0.0
+        self.anchor_pending = False
         self.tw.reset()
 
     def waiting_boss(self):
@@ -943,9 +950,24 @@ class WaveBossTracker:
             need_icon = not (BOSS_HOLD_ALL and (self.is_late or (self.knight_next and self.wave_state in ("pre", "boss"))))
             white, k_gray, k_lit = boss_info(img, check_icon=need_icon)
             cb = card_bonus(img)
+            # 45+ 回合已鎖定且停在同一 boss 狀態緊盯出王時，免每 50ms 重跑 wave_number OCR；
+            # 但若 cb 認不出（例如超高回合出現未建樣板的 +24 等），仍須讀 wave_number 依單雙數判斷！
+            need_wave = not (self.is_late and cb in (6, 12) and self.wave_raw == self.wave_state == "boss")
+            wave_no = wave_number(img) if need_wave else None
+            if wave_no is not None and wave_no <= 3 and (self.is_late or self.boss_count > 0):
+                self.reset_match()                  # 快速開新局（暫停 ≤15 秒未重置）：自動清掉上場狀態
+                self.wave_raw, self.wave_n = None, 0
+            if late_mode(img) or cb in (6, 12) or (wave_no is not None and wave_no >= 45):
+                self.is_late = True                 # 進 45 回合後鎖定雙王模式，避免單幀誤判退回前期
+            elif wave_no is not None and wave_no < 45 and cb in (1, 2, 3):
+                self.is_late = False
             if cb is None:
-                wr = self.wave_raw                  # 認不出來（被遮住、換畫面）：維持原判斷
-            elif cb in (3, 6):
+                if self.is_late and wave_no is not None and wave_no >= 45:
+                    # 45 回合後奇數回合必為雙 Boss、偶數回合必為 Boss 前小怪：就算未來出新獎勵數字也絕不卡死
+                    wr = "boss" if wave_no % 2 == 1 else "pre"
+                else:
+                    wr = self.wave_raw              # 認不出來（被遮住、換畫面）：維持原判斷
+            elif cb in (3, 6, 12):
                 wr = "boss"
             elif white >= KNIGHT_HOLD_DOTS and (k_gray or BOSS_HOLD_ALL):
                 wr = "pre"                          # boss 前一回合（45 回合後每個小怪回合都是）
@@ -954,16 +976,6 @@ class WaveBossTracker:
             # 連 2 張讀到一樣才換狀態（圓點填色、換回合變暗時會跳來跳去）
             self.wave_n = self.wave_n + 1 if wr == self.wave_raw else 1
             self.wave_raw = wr
-            # 45+ 回合已鎖定且停在同一 boss 狀態緊盯出王時，免每 50ms 重跑 wave_number OCR
-            need_wave = not (self.is_late and cb == 6 and wr == self.wave_state == "boss")
-            wave_no = wave_number(img) if need_wave else None
-            if wave_no is not None and wave_no <= 3 and (self.is_late or self.boss_count > 0):
-                self.reset_match()                  # 快速開新局（暫停 ≤15 秒未重置）：自動清掉上場狀態
-                self.wave_raw, self.wave_n = wr, 1
-            if late_mode(img) or cb == 6 or (wave_no is not None and wave_no >= 45):
-                self.is_late = True                 # 進 45 回合後鎖定雙王模式，避免單幀誤判退回前期
-            elif wave_no is not None and wave_no < 45 and cb in (1, 2, 3):
-                self.is_late = False
             late = self.is_late
             keep = BOSS_KEEP_LATE if late else BOSS_KEEP_CHARGED
             # 連 2 張才換狀態；但「boss 前一回合 → boss 回合」看的是右上卡牌（每張都一樣、很穩），1 張就換：
@@ -1018,17 +1030,83 @@ class WaveBossTracker:
                     acts.append(f"{why}：立刻全放巨石灌死")
         return acts, hold, boss_wave, keep
 
+    def _resolve_anchor_red(self, board, fresh, no_dst, blues, ban_pairs, now, want_wait=True):
+        """維持期單紅固定目標：只追蹤並觸發同一顆紅巨石，其餘紅巨石完全不動。
+        每次觸發 50% 換位時，依 (last_b, last_r) 追蹤該顆紅巨石的新落點；
+        僅在該顆紅確實消失（被隊友暗殺轉掉／騎士轉盤）或被沉默封鎖時才改選下一顆。
+        回傳 (target_red, waiting)。"""
+        all_reds = [i for i, d in board.items() if kind(d) == "boulder_red"]
+
+        def can_pair(r):
+            if r in no_dst or kind(board.get(r, ("unknown", 0, None))) != "boulder_red":
+                return False
+            if not blues:
+                return True
+            return any((b, r) not in ban_pairs
+                       and (BOULDER_SAME_PIP_OK or board[r][1] != board[b][1] or board[b][1] == 7)
+                       for b in blues)
+
+        if self.anchor_pair is not None:
+            last_b, last_r = self.anchor_pair
+            db = board.get(last_b, ("unknown", 0, None))
+            dr = board.get(last_r, ("unknown", 0, None))
+            if last_b in fresh and kind(db) == "boulder_red":
+                self.anchor_red = last_b        # 50% 換位成功：藍格變紅，追蹤過去
+                self.anchor_pair = None
+            elif kind(dr) == "boulder_red" and last_b in fresh and db[0] == "boulder" and db[2] == "blue":
+                self.anchor_red = last_r        # 沒換位且藍已放電：維持原格
+                self.anchor_pair = None
+            elif last_b in fresh and last_r in fresh and kind(db) != "boulder_red" and kind(dr) != "boulder_red":
+                self.anchor_red = None          # 兩格都不是紅（被暗殺／轉盤）→ 改選新目標
+                self.anchor_pair = None
+            elif now - self.anchor_fired_at < ANCHOR_SETTLE_MAX:
+                if want_wait:
+                    self.anchor_pending = True  # 畫面還沒反映換位／放電，等下一幀，不亂碰其他紅
+                return None, True
+            else:
+                self.anchor_pair = None
+                if kind(dr) == "boulder_red":
+                    self.anchor_red = last_r
+                elif kind(db) == "boulder_red":
+                    self.anchor_red = last_b
+                else:
+                    self.anchor_red = None
+
+        if self.anchor_red is not None:
+            if kind(board.get(self.anchor_red, ("unknown", 0, None))) != "boulder_red":
+                if self.anchor_red not in fresh and now - self.anchor_fired_at < 1.2:
+                    if want_wait:
+                        self.anchor_pending = True
+                    return None, True
+                self.anchor_red = None
+            elif can_pair(self.anchor_red):
+                return self.anchor_red, False
+            elif blues:
+                self.anchor_red = None          # 這顆紅被沉默封鎖：改選 1 顆備援紅避免卡死
+            else:
+                return self.anchor_red, False
+
+        cands = [r for r in all_reds if can_pair(r)] or all_reds
+        if not cands:
+            return None, False
+        cands.sort(key=lambda i: (-board[i][1], i))
+        self.anchor_red = cands[0]
+        return self.anchor_red, False
+
     def trigger_boulders(self, img, board, fresh, banned, now, hold, boss_wave, keep,
-                         allow_trigger=True, blue_only=False):
+                         allow_trigger=True, blue_only=False, single_red=False):
         """依場上怪物與 boss 狀態決定並執行巨石觸發，回傳 (fired, acts)。"""
         fired = set()
         acts = []
+        self.anchor_pending = False
         on_field, in_warp, leaking = field(img, need_leaking=hold) if BOULDER_TRIGGER else (False, False, False)
         if boss_wave and self.boss_out and self.boss_seen is not None and now - self.boss_seen < 0.5:
             on_field = True         # 剛偵測到 boss 露頭那瞬間直接放，不被 field() 的 1500 門檻擋掉
         self.boss_active = bool(boss_wave and self.boss_out and on_field)
         if not on_field:
             self.out_since = None
+            if single_red and not blue_only and self.anchor_pair is not None:
+                self._resolve_anchor_red(board, fresh, set(), (), (), now, want_wait=False)
         if BOULDER_TRIGGER and allow_trigger and on_field:
             # 場上沒怪就先別放（使用者 2026-12-16：有怪再放巨石技能）
             # 來源藍巨石必須是這張圖真的看到充滿電；目標紅巨石若因剛射雷射粉紅閃光暫時 unknown，
@@ -1039,8 +1117,15 @@ class WaveBossTracker:
             cd = BOSS_TRIGGER_COOLDOWN if (boss_wave and self.boss_out) else TRIGGER_COOLDOWN
             no_src = active_ban | (set(board) - fresh) | {i for i, t in self.trig_at.items() if now - t < cd}
             no_dst = active_ban | {i for i in set(board) - fresh if kind(board[i]) != "boulder_red"}
+            ban_pairs = self.tw.banned_pairs()
+            only_red = None
+            if single_red and not blue_only:
+                blues = [i for i, d in board.items() if i not in no_src and d[0] == "boulder" and d[2] == "charged"]
+                only_red, waiting = self._resolve_anchor_red(board, fresh, no_dst, blues, ban_pairs, now)
+                if waiting:
+                    return fired, acts
             moves = plan_boulders_all(board, no_src, blue_only=blue_only, dst_ban=no_dst,
-                                      ban_pairs=self.tw.banned_pairs())
+                                      ban_pairs=ban_pairs, only_red=only_red)
             if hold and not leaking:
                 # boss 前且怪還沒過橫路中段：動態封頂保留數（至少留 1–2 顆藍清小怪，絕不因藍少而鎖死）；
                 # 一旦怪越過橫路中段（leaking=True）立刻解除保留優先保命！
@@ -1053,14 +1138,26 @@ class WaveBossTracker:
                 self.out_since = None
                 moves = []              # boss 回合、boss 還沒出來：全部留著，絕不空放
             elif boss_wave:
-                # boss 已出場：只要場上還有怪（boss 還沒死），不等扭曲、不等結算緩衝，所有充滿巨石全灌死！
+                # boss 已出場：前期（血量低）立刻全灌；45+ 雙王血量數十億，剛在傳送門（扭曲圈外）單發只打 57.5% 打不死，
+                # 進扭曲圈（z["warp"] >= BOSS_WARP_PX）才 107% 一發秒殺 → 進圈前（最多 BOSS_WARP_WAIT 秒）保留
+                # BOSS_WARP_RESERVE 顆滿藍，避免把全盤滿藍浪費在圈外、等王踏進扭曲圈時沒藍可用而被獅子吼！
                 self.out_since = None
+                if (self.is_late and BOSS_WARP_RESERVE > 0 and not leaking
+                        and self.boss_seen is not None and now - self.boss_seen < BOSS_WARP_WAIT):
+                    pz = path_zones(img) if c.ROWS_Y == c.ROWS_Y_COOP else None
+                    boss_in_warp = (pz["warp"] >= BOSS_WARP_PX) if pz is not None else in_warp
+                    if not boss_in_warp:
+                        charged = sum(1 for i, d in board.items()
+                                      if i not in no_src and d[0] == "boulder" and d[2] == "charged")
+                        moves = moves[:max(0, charged - BOSS_WARP_RESERVE)]
                 if moves:
                     self.boss_fired_at = now
             elif in_warp or leaking:
                 self.out_since = None
-                # 小怪在扭曲範圍內（傷害 180%）或已過橫路中段快到出口：能放的全放
-                pass
+                # 小怪在扭曲範圍內（傷害 180%）或已過橫路中段快到出口：
+                # 單紅維持期且還沒快漏怪時稍微節流（0.5 秒一發，7 星紅一次秒 7 隻），減少無謂換位；快漏怪立刻全速
+                if single_red and not leaking and now - self.last_trig < MINION_WARP_GAP:
+                    moves = []
             else:
                 # 怪還沒走到扭曲範圍：先留著等它進範圍；等 MINION_WAIT_WARP 秒還沒進，才一次一顆、間隔 MINION_TRIGGER_GAP 秒
                 self.out_since = self.out_since or now
@@ -1073,13 +1170,18 @@ class WaveBossTracker:
                 fired |= {b, r}
                 self.trig_at[b] = now
                 self.tw.record(b, r, now, both_charged=(board[r][0] == "boulder" and board[r][2] == "charged"))
+                if single_red and not blue_only:
+                    self.anchor_red = r
+                    self.anchor_pair = (b, r)
+                    self.anchor_fired_at = now
+                    self.anchor_pending = True
         return fired, acts
 
-    def step(self, img, board, fresh, banned, now, allow_trigger=True, blue_only=False):
+    def step(self, img, board, fresh, banned, now, allow_trigger=True, blue_only=False, single_red=False):
         """執行這輪的回合／boss 判斷與巨石觸發，回傳 (fired, acts, critical)。"""
         acts, hold, boss_wave, keep = self.update_wave(img, now)
         fired, trig_acts = self.trigger_boulders(img, board, fresh, banned, now, hold, boss_wave, keep,
-                                                 allow_trigger, blue_only=blue_only)
+                                                 allow_trigger, blue_only=blue_only, single_red=single_red)
         if trig_acts:
             acts.extend(trig_acts)
         critical = (boss_wave and (not self.boss_out or self.boss_active)) or (hold and (self.knight_next or self.is_late))
@@ -1091,9 +1193,10 @@ TRIG_FAIL_N = 2      # 連續幾次沒吃到才暫停
 TRIG_BAN = 5.0       # 暫停該配對幾秒（不封整顆紅，縮為 5 秒更快恢復）
 
 
-def plan_boulders_all(board, ban=(), blue_only=False, dst_ban=None, ban_pairs=()):
+def plan_boulders_all(board, ban=(), blue_only=False, dst_ban=None, ban_pairs=(), only_red=None):
     """所有充滿的藍巨石配對觸發：
-    - blue_only=False（標準規則）：各配一顆不同的紅巨石（點數高的紅優先，7 點紅一次打 7 隻）。
+    - blue_only=False（標準規則）：各配一顆不同的紅巨石（點數高的紅優先，7 點紅一次打 7 隻）；
+      指定 only_red 時只對該單一紅巨石觸發（其餘紅巨石完全不動）。
     - blue_only=True（保留選配）：只配藍巨石。
     ban = 來源封鎖格；dst_ban = 目標封鎖格；ban_pairs = 被暫停的 (來源, 目標) 配對。"""
     if dst_ban is None:
@@ -1121,8 +1224,11 @@ def plan_boulders_all(board, ban=(), blue_only=False, dst_ban=None, ban_pairs=()
             used.add(t)
             moves.append((b, t, f"巨石觸發 {label(d)} → {label(board[t])}"))
         return moves
-    reds = sorted((i for i, d in board.items() if kind(d) == "boulder_red" and i not in dst_ban),
-                  key=lambda i: -board[i][1])
+    if only_red is not None:
+        reds = [only_red] if (only_red not in dst_ban and kind(board.get(only_red, ("unknown", 0, None))) == "boulder_red") else []
+    else:
+        reds = sorted((i for i, d in board.items() if kind(d) == "boulder_red" and i not in dst_ban),
+                      key=lambda i: -board[i][1])
     for b in blues:
         d = board[b]
         ok = [r for r in reds if (b, r) not in ban_pairs and (BOULDER_SAME_PIP_OK or board[r][1] != d[1] or d[1] == 7)]

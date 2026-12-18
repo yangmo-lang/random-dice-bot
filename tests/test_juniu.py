@@ -307,6 +307,16 @@ def test_read_cells_same_as_read_board():
     assert J.read_cells(b, img, BOULDERS) == part
 
 
+def test_enter_maint_despite_transient_unknown():
+    """排版全對後，若激戰中每 2 幀就有不同巨石格短暫閃 1 幀 unknown（換位／雷射動畫），仍應順利進入維持期。"""
+    def f(n, b):
+        if n >= 2 and n % 2 == 0:
+            b[BOULDERS[(n // 2) % len(BOULDERS)]] = ("unknown", 0, None)
+    lines, _ = run(Script(f), 25)
+    enter = find(lines, "版面排好，進入維持期")
+    assert len(enter) == 1 and enter[0] <= 10, lines
+
+
 def test_sword_menu_false_positive_no_infinite_loop():
     """非對戰紫色畫面誤判成魔劍選單時，快速關閉最多試 2 次後應正常進入暫停，不會卡死在無限迴圈。"""
     img = np.zeros((960, 540, 3), np.uint8)

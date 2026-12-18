@@ -98,7 +98,7 @@ class Backend:
         """查不到就當作是，免得誤判亂開。"""
         try:
             out = c._service("shell:dumpsys window | grep mCurrentFocus").decode("utf-8", "replace")
-        except OSError:
+        except (OSError, ValueError):
             return True
         return "royaldice" in out or not out.strip()
 
@@ -248,7 +248,10 @@ class Watchdog:
                 self.away_since = t
             elif t - self.away_since >= AWAY_SEC:
                 self.log(f"遊戲不在前景超過 {int(AWAY_SEC)} 秒，重新叫回遊戲")
-                self.b.shell(soul.LAUNCH)
+                try:
+                    self.b.shell(soul.LAUNCH)
+                except (OSError, subprocess.SubprocessError) as e:
+                    self.log(f"叫回遊戲失敗：{e}")
                 self.away_since = None
 
     def _check_mem(self, t, in_battle_now):

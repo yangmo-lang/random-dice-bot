@@ -47,6 +47,7 @@ MAINT_UPGRADE_EVERY = 10.0  # 維持期升級檢查間隔（秒）
 # 2026-12-18 用 mon4 實測：維持期 read_board 全盤約 20 ms（> 5 ms）→ 每輪只讀 12 顆巨石格，全盤 5 秒讀一次
 MAINT_PARTIAL = True
 MAINT_FULL_EVERY = 5.0
+MAINT_SINGLE_RED = True    # 維持期固定只打同一顆紅巨石（追蹤其 50% 換位落點），其餘紅巨石完全不動
 # ===== 45 回合後錄影 =====
 RECORD_LATE = True         # 45 回合後 boss 前／boss 回合每秒存一張 jpg（拿來校正 45 回合後的 boss 辨識）
 LATE_DIR = os.path.join(HERE, "logs", "late")
@@ -224,6 +225,8 @@ def main(argv=None):
     # --- 維持期 ---
     maint = False          # 是不是維持期
     ok_since = None        # 15 格全對從什麼時候開始
+    last_ok = {}           # 格 → 最近一次這張圖真的讀到放對的時間（避免巨石換位 1 幀閃 unknown 卡死永遠進不了維持期）
+    last_fired = {}        # 格 → 最近一次巨石觸發拖動的時間（允許 1.5 秒內換位動畫暫時變空／unknown）
     wrong_n = {}           # 格 → 連續幾張真的讀到放錯（維持期用）
     last_full = 0.0        # 上次讀全盤的時間（維持期用）
     last_board = None      # 上一輪的盤面（維持期只讀巨石格時，其他格沿用）
@@ -307,6 +310,8 @@ def main(argv=None):
             stable.clear()                 # 連續讀數也作廢（換場後同一格可能剛好同樣讀數）
             last_move = decomp = None
             maint, ok_since, last_board = False, None, None   # 換場／重開後重新排版
+            last_ok.clear()
+            last_fired.clear()
             wrong_n.clear()
         if not maint:
             mode_before = list(c.ROWS_Y)
@@ -315,6 +320,8 @@ def main(argv=None):
                 print(f"盤面座標切換 → {c.ROWS_Y}", flush=True)
                 seen.clear()
                 maint, ok_since, last_board = False, None, None
+                last_ok.clear()
+                last_fired.clear()
                 wrong_n.clear()
         # ---- 維持期等 Boss 出生快速通道：不讀 12 格，只看 Boss 進度，出生當幀再立刻讀並放巨石 ----
         tnow = time.time()
@@ -359,10 +366,24 @@ def main(argv=None):
                                  for i in bad)
                 print(stamp(), f"版面跑掉：{desc}，回到排版", flush=True)
                 maint, ok_since = False, None
+                last_ok.clear()
                 wrong_n.clear()
+                wb.anchor_red = wb.anchor_pair = None
+                wb.anchor_pending = False
         else:
-            # 15 格都是這張圖真的看到（不是沿用的舊讀數）而且位置正確，連續 MAINT_CONFIRM 秒
-            full = all(i in fresh and B.fits(i, board[i]) for i in range(15))
+            # 15 格都曾於近 MAINT_CONFIRM+2 秒內真的讀到放對，且這張圖沒有任何格真的讀到放錯
+            # （巨石觸發 1.5 秒內換位動畫偶爾閃 1 幀 unknown／empty 不重置計時，否則激戰期永遠進不了維持期）
+            has_wrong = False
+            for i in range(15):
+                if i in fresh:
+                    if B.fits(i, raw[i]):
+                        last_ok[i] = now
+                    elif raw[i][0] == "empty" and B.WANT[i].startswith("boulder") and now - last_fired.get(i, 0.0) <= 1.5:
+                        continue
+                    elif raw[i][0] != "blocked":
+                        last_ok.pop(i, None)
+                        has_wrong = True
+            full = (not has_wrong) and all(i in last_ok and now - last_ok[i] <= MAINT_CONFIRM + 2.0 for i in range(15))
             ok_since = (ok_since or now) if full else None
             if ok_since and now - ok_since >= MAINT_CONFIRM:
                 maint, ok_since = True, None
@@ -371,16 +392,19 @@ def main(argv=None):
                 last_full = now
                 print(stamp(), "版面排好，進入維持期", flush=True)
 
-        # 巨石觸發最優先：滿藍 → 最高點紅巨石（實機驗證藍對藍無法觸發；紅巨石絕不作為拖曳來源）
+        # 巨石觸發最優先：滿藍 → 紅巨石（維持期啟用 single_red，固定只打同一顆紅巨石並追蹤換位，其餘紅巨石完全不動）
+        single_red = maint and MAINT_SINGLE_RED
         if wave_done is not None:
             acts, hold, boss_wave, keep = wave_done
             fired, trig_acts = wb.trigger_boulders(img, board, fresh, banned, now, hold, boss_wave, keep,
-                                                   allow_trigger=True)
+                                                   allow_trigger=True, single_red=single_red)
             if trig_acts:
                 acts.extend(trig_acts)
             critical = (boss_wave and (not wb.boss_out or wb.boss_active)) or (hold and (wb.knight_next or wb.is_late))
+            record_late(img, now, wb.wave_state, async_save=True)
         else:
-            fired, acts, critical = wb.step(img, board, fresh, banned, now, allow_trigger=True)
+            fired, acts, critical = wb.step(img, board, fresh, banned, now,
+                                            allow_trigger=True, single_red=single_red)
             record_late(img, now, wb.wave_state, async_save=True)
         if not maint:
             has_empty = any(d[0] == "empty" for d in board.values())
@@ -505,6 +529,7 @@ def main(argv=None):
             seen.pop(i, None)
             stable.pop(i, None)
             wrong_n.pop(i, None)
+            last_fired[i] = now
         if acts:
             print(stamp(), "；".join(acts), flush=True)
         if args.seconds and time.time() - start > args.seconds:
@@ -513,10 +538,12 @@ def main(argv=None):
         busy = any(not a.startswith("升級") for a in acts)
         idle = 0 if busy else idle + 1
         cap = B.IDLE_MAX_BOULDER if B.BOULDER_TRIGGER else B.IDLE_MAX
-        if wb.waiting_boss():
-            time.sleep(0.05)       # 等 boss 露頭：20 FPS 緊盯，一出生立刻全灌巨石
+        if wb.waiting_boss() or wb.boss_active:
+            time.sleep(0.05)       # 等 boss 露頭或 Boss 在場（含等進扭曲圈／單紅連發）：20 FPS 緊盯
         elif critical:
             time.sleep(0.15)       # boss 還沒死或下一隻是騎士的前一回合：看得很勤
+        elif wb.anchor_pending:
+            time.sleep(0.06)       # 單紅剛開火，短等 1 幀確認 50% 換位落點
         elif not any(a.startswith("巨石觸發") for a in acts):   # 剛觸發過就馬上再看一次
             time.sleep(min(cap, B.TICK + 0.25 * idle))
 

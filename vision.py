@@ -88,26 +88,34 @@ def is_blocked(crop):
 
 
 def is_charged(crop):
-    """藍巨石充滿電時底色變深藍；滿電發光／閃電脈衝最高亮度時深藍佔比會略低於 0.22，
-    搭配外環深藍比例與低紅像素比例補抓，避免 Boss 關漏判滿電藍巨石（2026-12-18 回合 105 實測）。"""
+    """藍巨石充滿電時底色是深海藍（低 R、低 G < 115、B 明顯大於 R 且 B > G+4）；
+    排除：
+    1. 未充滿的青色水位（G 高達 130–170，外圈幾乎無深海藍）；
+    2. 半水位未充滿藍巨石（上半部大面積白底 top_wht >= 0.36，即使下半有換位水花也不誤判）；
+    3. 換位中的暗色空格（幾乎沒有亮白星星／三角形，b > 165 < 5%）。
+    （2026-12-19 回合 145 實測修正：舊版未檢查 G 通道把 50%–95% 未充滿青色水位誤判為滿電）"""
     x = crop[8:-8, 8:-8]
-    r, b = x[:, :, 0], x[:, :, 2]
-    dark_b = int(((r < 60) & (b > 60) & (b < 170)).sum()) / r.size
-    if dark_b >= 0.22:
-        return True
-    if dark_b < 0.19:
+    r = x[:, :, 0].astype(np.int16)
+    g = x[:, :, 1].astype(np.int16)
+    b = x[:, :, 2].astype(np.int16)
+    if int((b > 165).sum()) < 0.05 * r.size:
         return False
-    if int((r < 45).sum()) < 0.23 * r.size:
+    if int(((r[:10, :] > 120) & (g[:10, :] > 140)).sum()) >= 0.36 * (10 * r.shape[1]):
         return False
-    # 外圈 5px（貼近格框）：滿電發光時外環仍偏深藍（≥0.48），剛放電／半水位則顯著偏低
-    ring_dark = (
-        int(((r[:5, :] < 70) & (b[:5, :] > 60)).sum())
-        + int(((r[-5:, :] < 70) & (b[-5:, :] > 60)).sum())
-        + int(((r[:, :5] < 70) & (b[:, :5] > 60)).sum())
-        + int(((r[:, -5:] < 70) & (b[:, -5:] > 60)).sum())
-    )
-    ring_n = 10 * (r.shape[0] + r.shape[1])
-    return ring_dark >= 0.48 * ring_n
+    navy = (r < 55) & (g < 115) & (b > 50) & (b - r > 15) & (b - g > 4)
+    navy_frac = int(navy.sum()) / r.size
+    if navy_frac < 0.14:
+        return False
+    bm = (r < 65) & (g < 120) & (b > 50) & (b - r > 15) & (b - g > 4)
+    top_r = int(bm[:6, :].sum()) / (6 * r.shape[1])
+    bot_r = int(bm[-6:, :].sum()) / (6 * r.shape[1])
+    ring = (
+        int(bm[:5, :].sum()) + int(bm[-5:, :].sum())
+        + int(bm[:, :5].sum()) + int(bm[:, -5:].sum())
+    ) / (10 * (r.shape[0] + r.shape[1]))
+    if top_r < 0.08 or bot_r < 0.08 or ring < 0.15:
+        return False
+    return navy_frac >= 0.18 or ring >= 0.22
 
 
 def boulder_color(crop, charged=None):
@@ -205,6 +213,22 @@ class Classifier:
                 return (("blocked", 0) if is_blocked(crop) else ("empty", 0)), mean
         return None, mean
 
+    def _vote_charged_pip(self, crop, fallback):
+        """充電巨石的點排在三角形上，改用充電模板投票。"""
+        if self._charged_mat is None:
+            return fallback
+        x = edge_feature(crop)
+        mat, ps = self._charged_mat
+        sims = mat @ x
+        k = min(5, len(ps))
+        top = np.argpartition(-sims, k - 1)[:k] if len(ps) > k else np.arange(len(ps))
+        top = sorted(top.tolist(), key=lambda idx: -float(sims[idx]))
+        votes = {}
+        for idx in top:
+            p = ps[idx]
+            votes[p] = votes.get(p, 0) + 1
+        return max(votes, key=votes.get)
+
     def _predict_from_scores(self, crop, d, inner_mean=None):
         """由模板相似度向量 d 決定 (name, pip, charged_flag)。"""
         j0 = int(np.argmax(d))
@@ -217,6 +241,9 @@ class Classifier:
                 rm, gm, bm = p.mean(axis=(0, 1))
                 if rm > 190 and rm - gm > 60 and bm > gm + 35:
                     return ("boulder", self.y[j0][1], False)
+            # 滿電藍巨石垂直白閃電脈衝瞬間會把相似度拉到 0.55–0.69，確認符合深海藍滿電特徵時直接救回
+            if name == "boulder" and d[j0] >= 0.52 and is_charged(crop):
+                return ("boulder", self._vote_charged_pip(crop, self.y[j0][1]), True)
             # 跟所有模板都不像：王技能的雜訊、變身中的骰子… 不猜，交給 bot 跳過
             return ("unknown", 0, None)
         if name == "empty":
@@ -225,18 +252,7 @@ class Classifier:
             return ("blocked", 0, None)
         charged = is_charged(crop) if name == "boulder" else None
         if charged and self._charged_mat is not None:
-            # 充電巨石的點排在三角形上，改用充電模板投票
-            x = edge_feature(crop)
-            mat, ps = self._charged_mat
-            sims = mat @ x
-            k = min(5, len(ps))
-            top = np.argpartition(-sims, k - 1)[:k] if len(ps) > k else np.arange(len(ps))
-            top = sorted(top.tolist(), key=lambda idx: -float(sims[idx]))
-            votes = {}
-            for idx in top:
-                p = ps[idx]
-                votes[p] = votes.get(p, 0) + 1
-            return (name, max(votes, key=votes.get), True)
+            return (name, self._vote_charged_pip(crop, self.y[j0][1]), True)
         # 先跑中央邊緣（比 count_pips 快 5 倍）：7 點星星直接短路，維持期全 7 點紅巨石／扭曲免跑 count_pips
         cm = self._center_mat.get(name)
         sims = None

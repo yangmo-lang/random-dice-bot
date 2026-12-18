@@ -110,7 +110,7 @@ def t_boss_instant_burst():
     drags = []
     B.field = lambda im, **k: (True, False, False)
     B.c.drag_cell = lambda x, y, ms=250: drags.append((x, y))
-    B.card_bonus = lambda im: 6
+    B.card_bonus = lambda im: 3      # 前期（<45 回合）Boss：露頭直接全灌，不需等扭曲圈
     B.boss_info = lambda im, **k: (1, False, False)
     B.wave_banner = lambda im: False
     try:
@@ -290,10 +290,151 @@ def t_stable_anti_leak_and_red_protection():
         B.card_bonus, B.boss_info, B.wave_number, B.late_mode = old_cb, old_bi, old_wn, old_lm
 
 
+def t_single_red_anchor_tracking():
+    """驗證維持期單紅固定目標：
+    1. 多紅多藍時每輪只打同一顆紅，其餘紅巨石完全不動；
+    2. 50% 換位時自動追蹤該紅巨石到原藍格，絕不改打其他紅；
+    3. 畫面還沒反映換位／閃光 unknown 時短等不亂換目標；
+    4. 單紅被轉掉（變藍）或被沉默封鎖時自動切到下一顆紅不卡死；
+    5. 小怪扭曲波節流 MINION_WARP_GAP，但快漏怪與 Boss 波不節流。"""
+    import numpy as np
+    wb = B.WaveBossTracker()
+    img = np.zeros((960, 540, 3), np.uint8)
+    old_field, old_drag = B.field, B.c.drag_cell
+    drags = []
+    B.c.drag_cell = lambda a, c_, ms=250: drags.append((a, c_))
+    try:
+        # 盤面：4 顆 7 星紅（6, 8, 9, 12）＋ 4 顆 7 星滿藍（1, 2, 13, 14）
+        b = {i: ("warp", 7, None) for i in range(15)}
+        for i in (6, 8, 9, 12):
+            b[i] = ("boulder", 7, "red")
+        for i in (1, 2, 13, 14):
+            b[i] = ("boulder", 7, "charged")
+        B.field = lambda im, **k: (True, True, False)
+
+        # 1. Boss 波第 1 發：只打 1 顆紅（格 6），絕不同時打 8, 9, 12
+        wb.wave_state, wb.boss_out, wb.boss_seen = "boss", True, 10.0
+        wb.trigger_boulders(img, b, FRESH, {}, 10.0, hold=False, boss_wave=True, keep=4, single_red=True)
+        check("單紅模式每輪只打 1 顆紅巨石（格 6）", drags == [(1, 6)] and wb.anchor_red == 6 and wb.anchor_pending)
+
+        # 2. 0.08s 後畫面還沒反映換位（格 1 還是滿藍、格 6 還是紅）→ 短等不亂碰其他紅
+        wb.trigger_boulders(img, b, FRESH, {}, 10.08, hold=False, boss_wave=True, keep=4, single_red=True)
+        check("換位還沒反映前短等，不亂動其他紅巨石", len(drags) == 1 and wb.anchor_pending)
+
+        # 3. 0.14s 後 50% 換位完成（格 1 變紅、格 6 變藍）→ 立刻追蹤到格 1 連發第 2 發，8/9/12 仍不動
+        b[1] = ("boulder", 7, "red")
+        b[6] = ("boulder", 7, "blue")
+        wb.trigger_boulders(img, b, FRESH, {}, 10.14, hold=False, boss_wave=True, keep=4, single_red=True)
+        check("50% 換位後追蹤到原藍格（格 1）連發，不動 8/9/12",
+              len(drags) == 2 and drags[1] == (2, 1) and wb.anchor_red == 1)
+
+        # 4. 換位往大格號跑（格 14 換到格 1）：格 1 變藍、格 14 變紅 → 仍追蹤格 14，不會回頭去碰格 8
+        b[2] = ("boulder", 7, "blue")
+        wb.trigger_boulders(img, b, FRESH, {}, 10.28, hold=False, boss_wave=True, keep=4, single_red=True)
+        check("未換位且藍已放電：繼續打格 1", len(drags) == 3 and drags[2] == (13, 1))
+        b[13] = ("boulder", 7, "red")
+        b[1] = ("boulder", 7, "blue")
+        wb.trigger_boulders(img, b, FRESH, {}, 10.42, hold=False, boss_wave=True, keep=4, single_red=True)
+        check("換位到大格號（格 13）仍繼續追蹤格 13，不碰 8/9/12",
+              len(drags) == 4 and drags[3] == (14, 13) and all(r not in (8, 9, 12) for _, r in drags))
+
+        # 5. 鎖定紅（格 13）被暗殺轉成藍巨石 → 自動改選下一顆紅（格 8），仍不動 9/12
+        b[13] = ("boulder", 7, "blue")
+        b[14] = ("boulder", 7, "blue")
+        b[1] = ("boulder", 7, "charged")
+        wb.trig_at.clear()
+        wb.trigger_boulders(img, b, FRESH, {}, 12.0, hold=False, boss_wave=True, keep=4, single_red=True)
+        check("鎖定紅消失後自動切到下一顆紅（格 8）", len(drags) == 5 and drags[4] == (1, 8) and wb.anchor_red == 8)
+
+        # 6. 小怪扭曲波：MINION_WARP_GAP 內節流不連發，快漏怪（leaking=True）立刻解除節流
+        drags.clear()
+        wb.wave_state, wb.boss_out = "minion", False
+        wb.anchor_pair = None
+        wb.anchor_red = 8
+        wb.last_trig = 20.0
+        wb.trig_at.clear()
+        b[1] = ("boulder", 7, "charged")
+        B.field = lambda im, **k: (True, True, False)
+        wb.trigger_boulders(img, b, FRESH, {}, 20.2, hold=False, boss_wave=False, keep=4, single_red=True)
+        check("小怪扭曲波未滿 MINION_WARP_GAP 時節流不發", len(drags) == 0)
+        B.field = lambda im, **k: (True, True, True)
+        wb.trigger_boulders(img, b, FRESH, {}, 20.25, hold=False, boss_wave=False, keep=4, single_red=True)
+        check("小怪快漏怪（leaking=True）立刻突破節流保命", len(drags) == 1 and drags[0] == (1, 8))
+    finally:
+        B.field, B.c.drag_cell = old_field, old_drag
+
+
+def t_wave111_and_boss_warp_reserve():
+    """驗證 111+ 回合（+4/+12 與單雙回合備援）及 45+ 雙王扭曲留砲：
+    1. card_bonus 回傳 4 / 12 時正確切換 pre / boss；
+    2. card_bonus 回傳 None（例如未來超高回合出現新數字）時，45+ 依回合數奇偶切換 boss / pre 不卡死；
+    3. 45+ 雙王剛出生在傳送門（in_warp=False、< BOSS_WARP_WAIT）保留 BOSS_WARP_RESERVE 顆滿藍，
+       一進扭曲圈（in_warp=True）立刻全放秒王。"""
+    import numpy as np
+    img = np.zeros((960, 540, 3), np.uint8)
+    wb = B.WaveBossTracker()
+    old_cb, old_bi, old_wn, old_lm = B.card_bonus, B.boss_info, B.wave_number, B.late_mode
+    old_pz, old_field, old_drag = B.path_zones, B.field, B.c.drag_cell
+    drags = []
+    B.c.drag_cell = lambda a, c_, ms=250: drags.append((a, c_))
+    B.boss_info = lambda im, **k: (3, False, False)
+    B.late_mode = lambda im: True
+    B.path_zones = lambda im: {"top": 100, "bottom": 100, "warp": 100, "left": 100, "band": 100, "exit": 100}
+    try:
+        # 1. Wave 144 (+4) → pre；Wave 145 (+12) → boss
+        B.card_bonus = lambda im: 4
+        B.wave_number = lambda im: 144
+        wb.update_wave(img, 10.0)
+        wb.update_wave(img, 10.2)
+        check("111+ 回合 +4 正確進入 pre 留藍", wb.wave_state == "pre" and wb.is_late)
+        B.card_bonus = lambda im: 12
+        B.wave_number = lambda im: 145
+        wb.update_wave(img, 11.0)
+        check("111+ 回合 +12 立刻切換 boss 等王出場", wb.wave_state == "boss" and not wb.boss_out)
+
+        # 2. card_bonus=None 時（例如未來 +24）仍靠 45+ 回合單雙數正確切換 pre / boss
+        B.card_bonus = lambda im: None
+        B.wave_number = lambda im: 146
+        wb.update_wave(img, 20.0)
+        wb.update_wave(img, 20.2)
+        check("cb=None 時 45+ 偶數回合（146）備援切換回 pre", wb.wave_state == "pre")
+        B.wave_number = lambda im: 147
+        wb.update_wave(img, 21.0)
+        check("cb=None 時 45+ 奇數回合（147）備援切換回 boss", wb.wave_state == "boss" and not wb.boss_out)
+
+        # 3. 45+ 雙王剛出生在傳送門：就算扭曲光圈底噪讓 field 判 in_warp=True，只要 path_zones["warp"] < BOSS_WARP_PX (1200)
+        #    仍會保留 BOSS_WARP_RESERVE 顆滿藍給王真正進圈
+        old_rows = list(B.c.ROWS_Y)
+        B.c.force_layout("coop")
+        try:
+            wb.boss_out, wb.boss_seen = True, 30.0
+            b = {i: ("boulder", 7, "red") for i in range(15)}
+            for i in (1, 2, 4, 5):
+                b[i] = ("boulder", 7, "charged")
+            B.path_zones = lambda im: {"top": 100, "bottom": 2500, "warp": 650, "left": 2600, "band": 100, "exit": 100}
+            B.field = lambda im, **k: (True, True, False)
+            wb.trigger_boulders(img, b, FRESH, {}, 30.2, hold=False, boss_wave=True, keep=4)
+            check("45+ 王剛出生圈外（warp=650<1200）時保留 BOSS_WARP_RESERVE 顆滿藍", len(drags) == 4 - B.BOSS_WARP_RESERVE)
+
+            # 4. 王一踏進扭曲圈（warp=2000>=1200）：保留的 2 顆立刻全放一發秒殺
+            drags.clear()
+            b[1] = ("boulder", 7, "blue")
+            b[2] = ("boulder", 7, "blue")
+            B.path_zones = lambda im: {"top": 100, "bottom": 3000, "warp": 2000, "left": 4500, "band": 100, "exit": 100}
+            wb.trigger_boulders(img, b, FRESH, {}, 30.5, hold=False, boss_wave=True, keep=4)
+            check("45+ 王進扭曲圈（warp>=1200）後立刻全放保留的滿藍", len(drags) == 2 and {d[0] for d in drags} == {4, 5})
+        finally:
+            B.c.ROWS_Y[:] = old_rows
+    finally:
+        B.card_bonus, B.boss_info, B.wave_number, B.late_mode = old_cb, old_bi, old_wn, old_lm
+        B.path_zones, B.field, B.c.drag_cell = old_pz, old_field, old_drag
+
+
 if __name__ == "__main__":
     for f in (t_two_fails_ban, t_success_resets, t_swap_is_success, t_stale_ignored, t_not_seen_waits,
               t_expired_banned_dict_ignored, t_high_pip_blue_first,
               t_boss_instant_burst, t_layout_logic_fixes, t_blue_only_maintenance,
-              t_stable_anti_leak_and_red_protection):
+              t_stable_anti_leak_and_red_protection, t_single_red_anchor_tracking,
+              t_wave111_and_boss_warp_reserve):
         f()
     print("全部通過")
