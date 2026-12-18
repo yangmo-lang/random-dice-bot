@@ -175,8 +175,16 @@ class _WinCap:
         from ctypes import wintypes as W
         self.ct, self.W = ctypes, W
         self.u, self.g = ctypes.windll.user32, ctypes.windll.gdi32
-        # 不要宣告 DPI 感知：雷電自己也沒宣告，Windows 會把它整個放大 125% 顯示；
-        # 用同樣的「邏輯座標」去擷取，拿到的剛好是雷電原生 540x960 的畫面（跟 adb 截圖逐像素一樣）
+        # 雷電 9 的 RenderWindow 是 Per-Monitor DPI Aware；若本行程未宣告 DPI 感知，
+        # Windows 125%+ 縮放時 GetClientRect 會回傳縮小後的邏輯尺寸，PrintWindow 卻畫出物理尺寸，
+        # 導致畫面右下角（含底部 SP／升級列）被截斷、in_battle 永遠判 False。
+        try:
+            self.u.SetProcessDpiAwarenessContext(ctypes.c_void_p(-4))   # PER_MONITOR_AWARE_V2
+        except (AttributeError, OSError):
+            try:
+                ctypes.windll.shcore.SetProcessDpiAwareness(2)
+            except (AttributeError, OSError):
+                pass
         self.hwnd = None
         self.retry_at = 0.0
         self.resize_at = 0.0
@@ -234,19 +242,20 @@ class _WinCap:
         r = W.RECT()
         u.GetClientRect(self.hwnd, ct.byref(r))
         w, h = r.right, r.bottom
-        if (w, h) != (540, 960) and main and time.time() >= self.resize_at and self.resize_left > 0:
-            # 視窗被縮放時擷取到的是縮小的畫面（判斷都不準）→ 把雷電主視窗調回畫面剛好 540x960
-            # （不移動位置、不搶焦點）。調不回來就退回 adb，10 秒後再試
+        if (w, h) != (540, 960) and main and not u.IsZoomed(main) and time.time() >= self.resize_at and self.resize_left > 0:
+            # 視窗被縮放時嘗試把雷電主視窗調回畫面剛好 540x960（不移動位置、不搶焦點）；
+            # 若使用者把視窗拉寬／半螢幕貼齊（左右留黑邊 dw > 120）則不強拉，直接依 9:16 縮放擷取
             self.resize_at = time.time() + 10
             self.resize_left -= 1     # 最多試 3 次：調不回來（例如螢幕太小、雷電自己限制）就別一直跟使用者搶
             mr = W.RECT()
             u.GetWindowRect(main, ct.byref(mr))
             dw, dh = (mr.right - mr.left) - w, (mr.bottom - mr.top) - h
-            u.SetWindowPos(main, 0, 0, 0, 540 + dw, 960 + dh, 0x0002 | 0x0004 | 0x0010)  # NOMOVE|NOZORDER|NOACTIVATE
-            STATS["resized"] += 1
-            time.sleep(0.4)
-            u.GetClientRect(self.hwnd, ct.byref(r))
-            w, h = r.right, r.bottom
+            if dw <= 120:
+                u.SetWindowPos(main, 0, 0, 0, 540 + dw, 960 + dh, 0x0002 | 0x0004 | 0x0010)  # NOMOVE|NOZORDER|NOACTIVATE
+                STATS["resized"] += 1
+                time.sleep(0.4)
+                u.GetClientRect(self.hwnd, ct.byref(r))
+                w, h = r.right, r.bottom
         scaled = (w, h) != (540, 960)
         if scaled and not (w > 0 and h > 0 and abs(w / h - 540 / 960) < 0.02 * (540 / 960)):
             raise OSError(f"雷電視窗大小 {w}x{h}，不是 540x960")
