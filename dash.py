@@ -43,6 +43,9 @@ class Dash:
         self.best = max(self.best, n)
         if not self.history or t - self.history[-1][0] >= 1.0:
             self.history.append([t, n])
+            if len(self.history) > 2000:
+                # 長時間跑：每秒一筆會無限長，每次寫 state.json 都要整段重寫 → 超過就隔一筆刪一筆（舊的越來越粗）
+                self.history = self.history[::2]
         cells = []
         for i in range(15):
             d = board[i]

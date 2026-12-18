@@ -280,6 +280,7 @@ def health(ticks, since, errors_box):
     """每 HEALTH_EVERY 秒印一行：截圖方式、每秒幾輪、雷電記憶體、系統可用提交記憶體、錯誤次數。"""
     now = time.time()
     lower_priority()                 # 雷電可能重開過，再套一次
+    _prune_files()                   # 長時間跑：分解除錯圖每分鐘一張，只在啟動時清會一直堆
     st = dict(c.STATS)
     msg = (f"健康：每秒 {ticks / max(1e-6, now - since):.1f} 輪｜截圖 視窗 {st['window']}（其中放大 {st.get('scaled', 0)}）、adb {st['adb']}"
            f"｜視窗還原 {st['restored']}、調大小 {st.get('resized', 0)}｜出錯重來 {errors_box[0]}"
