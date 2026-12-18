@@ -74,17 +74,16 @@ MINION_WAIT_WARP = 5.0   # 有怪但還沒進扭曲範圍：先留著等它進�
                          # 46/55 次接著就進範圍
 MINION_TRIGGER_GAP = 2.0  # 小怪回合巨石一次只放一顆，間隔幾秒（使用者 2026-12-16：小怪層慢慢放；
                           # 2026-12-18 使用者改「打有效傷害為主」→ 先等 MINION_WAIT_WARP 秒讓怪進扭曲範圍）
-BOSS_HOLD_ALL = True    # 每隻 boss 都留：boss 前一回合起不放巨石，boss 出來再一次全放（使用者 2026-12-16：等 boss 出來直接秒）
+BOSS_HOLD_ALL = True    # 每隻 boss 都留：boss 前一回合起留充滿藍巨石，boss 一出生立刻全灌死
 BOSS_LIT_DELTA = 25      # boss 圖示比前一回合亮這麼多 = boss 出場了
-BOSS_SPAWN_PX = 2400     # 左上／左下出生區跟背景差這麼多像素 = boss 出生（沒怪 ≤450，boss 2400–5000）
-BOSS_WARP_PX = 1200      # 左邊 y410–735＋橫路 x95–380（格 0／3／10 扭曲範圍）差這麼多 = boss 進扭曲範圍（無怪 ≤880，剛進 ≥1570）
-BOSS_WARP_WAIT = 10.0    # boss 出生後最多等幾秒走進扭曲範圍，等不到就直接放
+BOSS_SPAWN_PX = 1000     # 左上／左下出生區跟背景差這麼多像素 = boss 剛露頭（沒怪 ≤210，剛出生 ≥1200）
+BOSS_WARP_PX = 1200      # 左邊 y410–735＋橫路 x95–380 差這麼多（小怪扭曲範圍判定用）
+BOSS_WARP_WAIT = 10.0    # 舊參數保留相容
 BOSS_GONE_PX = 1500     # boss 出生後左邊路線差異低於這個（加上橫路、出口也沒怪）= boss 沒了
-BOSS_FALLBACK = 15.0     # boss 回合開始幾秒還沒偵測到出場，就當作出來了（蛇的圖示不太會變亮）
-BOSS_KEEP_CHARGED = 1   # boss 前一回合留幾顆充滿的藍巨石（多的照常放）：一顆就秒 boss（使用者 2026-12-16，
-                        # 巨石 12 階＋扭曲 15 階 = 當前血量 180%，boss 要在扭曲範圍內）
-BOSS_KEEP_LATE = 2      # 45 回合後雙 boss：留 2 顆
-BOSS_SHOT_SETTLE = 1.0  # boss 放完 keep 顆巨石後等幾秒讓傷害結算（免得 0.03 秒後下一幀把剩餘巨石全倒光）
+BOSS_FALLBACK = 15.0     # boss 回合開始幾秒還沒偵測到出場，就當作出來了（練習模式沒有背景圖）
+BOSS_KEEP_CHARGED = 3   # boss 前一回合留幾顆充滿的藍巨石（多的照常清小怪），boss 一出生立刻全灌死
+BOSS_KEEP_LATE = 4      # 45 回合後雙 boss：多留幾顆確保出生瞬間直接灌死
+BOSS_SHOT_SETTLE = 0.0  # 出生全灌模式不等結算緩衝（保留常數供測試／設定相容）
 KNIGHT_WAVES = (15,)    # 騎士在第幾回合（左上「回合 N」讀得到時用這個，比數 boss 準：中途開跑、出錯重來都不會亂）
 KNIGHT_BOSS_NO = (3,)   # 合作第幾隻 boss 是騎士（第 15 回合；2026-12-16 三場都一樣）
 KNIGHT_HOLD = True      # 騎士 boss（合作第 15 回合）前留著充滿的藍巨石不放，騎士出現再一次全放秒掉
@@ -903,6 +902,8 @@ class WaveBossTracker:
         self.boss_fired_at = 0.0
         self.boss_seen = None
         self.boss_gone_n = 0
+        self.boss_active = False
+        self.is_late = False
         self.knight_next = False
         self.boss_count = 0
         self.last_trig = 0.0
@@ -934,9 +935,11 @@ class WaveBossTracker:
             # 連 2 張讀到一樣才換狀態（圓點填色、換回合變暗時會跳來跳去）
             self.wave_n = self.wave_n + 1 if wr == self.wave_raw else 1
             self.wave_raw = wr
-            late = late_mode(img)
-            keep = BOSS_KEEP_LATE if late else BOSS_KEEP_CHARGED
             wave_no = wave_number(img)              # 左上「回合 N」（讀不到 = None，退回數 boss）
+            if late_mode(img) or cb == 6 or (wave_no is not None and wave_no >= 45):
+                self.is_late = True                 # 進 45 回合後鎖定雙王模式，避免單幀誤判退回前期
+            late = self.is_late
+            keep = BOSS_KEEP_LATE if late else BOSS_KEEP_CHARGED
             # 連 2 張才換狀態；但「boss 前一回合 → boss 回合」看的是右上卡牌（每張都一樣、很穩），1 張就換：
             # 騎士在回合一開始就出生、約 1 秒轉盤面，多等一張（0.5–0.8 秒）就來不及（2026-12-18 mon4 第 15 回合）
             if (self.wave_n >= 2 or (wr == "boss" and self.wave_state == "pre")) and wr != self.wave_state:
@@ -969,33 +972,24 @@ class WaveBossTracker:
             boss_wave = self.wave_state == "boss"
             hold = self.wave_state == "pre"
             if boss_wave and not self.boss_out:
-                # boss 從左上或左下出生點出來（畫面跟沒怪背景差很多）才算出場；
-                # 騎士：出生約 1 秒就轉盤面 → 一出生就放；其他 boss：等走進格 0／10 扭曲範圍（傷害 180%）再放。
-                z = path_zones(img) or {"top": 0, "bottom": 0, "warp": 0}   # 練習模式沒有背景 → 靠逾時
+                # boss 從左上或左下出生點一露頭就立刻全放巨石灌死，不等走進扭曲範圍（防騎士／獅王等先放技）；
+                # 絕不在王還沒出生前只靠扭曲區光圈／橫幅淡出就空放。
+                z = path_zones(img) or {"top": 0, "bottom": 0, "warp": 0, "left": 0}
                 if self.boss_seen is None and max(z["top"], z["bottom"]) >= BOSS_SPAWN_PX:
                     self.boss_seen = now
-                    acts.append("boss 出生" + ("（騎士：立刻放）" if self.knight_next else "，等它走進扭曲範圍"))
                 why = None
-                # boss 出生後整條路又變回沒怪（例如隊友先打掉了）：連 2 張就當 boss 沒了，不浪費巨石
-                gone = (self.boss_seen is not None and now - self.boss_seen > 1.0 and z.get("left", 9999) < BOSS_GONE_PX
-                        and z.get("band", 9999) < 400 and z.get("exit", 9999) < 600)
-                self.boss_gone_n = self.boss_gone_n + 1 if gone else 0
-                if self.boss_gone_n >= 2:
-                    self.boss_out, self.boss_shots = True, 0
-                    acts.append("boss 消失了（被打掉），這隻不放")
-                elif self.boss_seen is not None and self.knight_next:
-                    why = "騎士出生"
-                elif gone:
-                    pass               # 疑似消失：這張先不放，等下一張確認（免得剛好撞到逾時又放一顆）
-                elif z["warp"] >= BOSS_WARP_PX and (self.boss_seen is not None or now - self.boss_since >= 0.8):
-                    why = "boss 進扭曲範圍"
-                elif self.boss_seen is not None and now - self.boss_seen > BOSS_WARP_WAIT:
-                    why = f"出生 {BOSS_WARP_WAIT:.0f} 秒還沒進扭曲範圍"
+                if self.boss_seen is not None:
+                    why = "騎士出生" if self.knight_next else "boss 出生"
+                elif z.get("left", 0) >= 3000 and not wave_banner(img) and now - self.boss_since >= 1.5:
+                    # 備援：若跳幀錯過出生點、boss 已走到左路中段（空路含扭曲光圈 ≤1200，boss ≥4000）
+                    self.boss_seen = now
+                    why = "boss 現身左路"
                 elif now - self.boss_since > BOSS_FALLBACK:
                     why = "逾時"
                 if why:
-                    self.boss_out, self.boss_shots = True, keep
-                    acts.append(f"{why}：放 {keep} 顆巨石秒 boss")
+                    self.boss_out = True
+                    self.boss_shots = 99
+                    acts.append(f"{why}：立刻全放巨石灌死")
         return acts, hold, boss_wave, keep
 
     def trigger_boulders(self, img, board, fresh, banned, now, hold, boss_wave, keep, allow_trigger=True):
@@ -1003,6 +997,9 @@ class WaveBossTracker:
         fired = set()
         acts = []
         on_field, in_warp, leaking = field(img, need_leaking=False) if BOULDER_TRIGGER else (False, False, False)
+        if boss_wave and self.boss_out and self.boss_seen is not None and now - self.boss_seen < 0.5:
+            on_field = True         # 剛偵測到 boss 露頭那瞬間直接放，不被 field() 的 1500 門檻擋掉
+        self.boss_active = bool(boss_wave and self.boss_out and on_field)
         if not on_field:
             self.out_since = None
         if BOULDER_TRIGGER and allow_trigger and on_field:
@@ -1016,21 +1013,19 @@ class WaveBossTracker:
                 i for i, t in self.trig_at.items() if now - t < TRIGGER_COOLDOWN}
             moves = plan_boulders_all(board, no_trig)
             if hold:
-                # boss 前：留 keep 顆充滿的，多的照常放（使用者 2026-12-16）
+                # boss 前：留 keep 顆充滿的，多的照常清小怪；快漏出口時仍放 1 顆防漏
                 charged = sum(1 for i, d in board.items()
                               if i not in no_trig and d[0] == "boulder" and d[2] == "charged")
-                moves = moves[:max(0, charged - keep)]
-            if boss_wave and (not self.boss_out or self.boss_shots > 0):
-                self.out_since = None   # boss 處理中：小怪「等進扭曲範圍」的計時歸零，boss 放完再重新算
+                allow_n = max(1 if leaking else 0, charged - keep)
+                moves = moves[:allow_n]
             if boss_wave and not self.boss_out:
-                moves = []              # boss 回合、boss 還沒出來：一顆都不放（使用者 2026-12-16）
-            elif boss_wave and self.boss_shots > 0:
-                moves = moves[:self.boss_shots]     # boss 出場：一次放 keep 顆（一顆就秒），點數高的紅先
-                self.boss_shots -= len(moves)
-                if moves and self.boss_shots == 0:
+                self.out_since = None
+                moves = []              # boss 回合、boss 還沒出來：全部留著，絕不空放
+            elif boss_wave:
+                # boss 已出場：只要場上還有怪（boss 還沒死），不等扭曲、不等結算緩衝，所有充滿巨石全灌死！
+                self.out_since = None
+                if moves:
                     self.boss_fired_at = now
-            elif boss_wave and now - self.boss_fired_at < BOSS_SHOT_SETTLE:
-                moves = []              # 剛放完 boss 巨石：等傷害結算，免得 0.03 秒後把剩餘巨石全倒光
             elif in_warp or leaking:
                 self.out_since = None
                 # 小怪在扭曲範圍內（傷害 180%）或快漏到出口：能放的全放（使用者 2026-12-16：一直漏怪）
@@ -1055,7 +1050,7 @@ class WaveBossTracker:
         fired, trig_acts = self.trigger_boulders(img, board, fresh, banned, now, hold, boss_wave, keep, allow_trigger)
         if trig_acts:
             acts.extend(trig_acts)
-        critical = (boss_wave and (not self.boss_out or self.boss_shots > 0)) or (hold and self.knight_next)
+        critical = (boss_wave and (not self.boss_out or self.boss_active)) or (hold and self.knight_next)
         return fired, acts, critical
 
 
@@ -1552,8 +1547,10 @@ def main():
         busy = any(not a.startswith("升級") for a in acts)
         idle = 0 if busy else idle + 1
         cap = IDLE_MAX_BOULDER if BOULDER_TRIGGER else IDLE_MAX
-        if critical:
-            time.sleep(0.15)       # 等 boss 出生／下一隻是騎士的前一回合：騎士 1 秒就轉盤面，要看得很勤
+        if wb.waiting_boss():
+            time.sleep(0.05)       # 等 boss 露頭：20 FPS 緊盯，一出生立刻全灌巨石
+        elif critical:
+            time.sleep(0.15)       # boss 還沒死或下一隻是騎士的前一回合：看得很勤
         elif not any(a.startswith("巨石觸發") for a in acts):   # 剛觸發過就馬上再看一次
             time.sleep(min(cap, TICK + 0.25 * idle))
 

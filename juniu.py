@@ -290,7 +290,7 @@ def main(argv=None):
                 critical = True
                 if args.seconds and time.time() - start > args.seconds:
                     break
-                time.sleep(0.15)
+                time.sleep(0.05)
                 continue
             wave_done = (w_acts, hold, boss_wave, keep)
         # ---- 讀盤 ----
@@ -338,7 +338,7 @@ def main(argv=None):
             fired, trig_acts = wb.trigger_boulders(img, board, fresh, banned, now, hold, boss_wave, keep, allow_trigger=True)
             if trig_acts:
                 acts.extend(trig_acts)
-            critical = (boss_wave and (not wb.boss_out or wb.boss_shots > 0)) or (hold and wb.knight_next)
+            critical = (boss_wave and (not wb.boss_out or wb.boss_active)) or (hold and wb.knight_next)
         else:
             fired, acts, critical = wb.step(img, board, fresh, banned, now, allow_trigger=True)
             record_late(img, now, wb.wave_state)
@@ -472,8 +472,10 @@ def main(argv=None):
         busy = any(not a.startswith("升級") for a in acts)
         idle = 0 if busy else idle + 1
         cap = B.IDLE_MAX_BOULDER if B.BOULDER_TRIGGER else B.IDLE_MAX
-        if critical:
-            time.sleep(0.15)       # 等 boss 出生／下一隻是騎士的前一回合：騎士 1 秒就轉盤面，要看得很勤
+        if wb.waiting_boss():
+            time.sleep(0.05)       # 等 boss 露頭：20 FPS 緊盯，一出生立刻全灌巨石
+        elif critical:
+            time.sleep(0.15)       # boss 還沒死或下一隻是騎士的前一回合：看得很勤
         elif not any(a.startswith("巨石觸發") for a in acts):   # 剛觸發過就馬上再看一次
             time.sleep(min(cap, B.TICK + 0.25 * idle))
 

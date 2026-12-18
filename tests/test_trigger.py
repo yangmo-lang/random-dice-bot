@@ -95,29 +95,36 @@ def t_high_pip_blue_first():
     check("高點藍巨石優先觸發", len(moves) == 2 and moves[0][0] == 11 and moves[1][0] == 1)
 
 
-def t_boss_shot_settle_no_dump():
-    """Boss 放完 keep 顆後，BOSS_SHOT_SETTLE 秒內不把剩餘巨石倒光；滿 1 秒若 Boss 還在才補放。"""
+def t_boss_instant_burst():
+    """Boss 未出場前絕不空放（即使扭曲區有光圈雜訊）；一露頭立刻把所有充滿藍巨石全灌出去。"""
     import numpy as np
     wb = B.WaveBossTracker()
-    wb.wave_state, wb.boss_out, wb.boss_shots = "boss", True, 1
+    wb.wave_state, wb.boss_out, wb.boss_since = "boss", False, 9.0
     b = {i: ("boulder", 5, "red") for i in range(15)}
     b[1] = ("boulder", 7, "charged")
     b[2] = ("boulder", 6, "charged")
+    b[3] = ("boulder", 5, "charged")
     img = np.zeros((960, 540, 3), np.uint8)
     old_field, old_drag = B.field, B.c.drag_cell
+    old_pz, old_cb, old_bi, old_wb = B.path_zones, B.card_bonus, B.boss_info, B.wave_banner
     drags = []
-    B.field = lambda im, **k: (True, True, False)
+    B.field = lambda im, **k: (True, False, False)
     B.c.drag_cell = lambda x, y, ms=250: drags.append((x, y))
+    B.card_bonus = lambda im: 6
+    B.boss_info = lambda im, **k: (1, False, False)
+    B.wave_banner = lambda im: False
     try:
-        wb.trigger_boulders(img, b, FRESH, {}, 10.0, hold=False, boss_wave=True, keep=1)
-        check("Boss 剛進範圍只放 keep=1 顆", len(drags) == 1 and drags[0][0] == 1)
-        b[1] = ("boulder", 7, "blue")   # 格 1 已放電
-        wb.trigger_boulders(img, b, FRESH, {}, 10.2, hold=False, boss_wave=True, keep=1)
-        check("結算緩衝內不倒光剩餘巨石", len(drags) == 1)
-        wb.trigger_boulders(img, b, FRESH, {}, 10.0 + B.BOSS_SHOT_SETTLE + 0.1, hold=False, boss_wave=True, keep=1)
-        check("緩衝後 Boss 還在範圍內才補放", len(drags) == 2 and drags[1][0] == 2)
+        # 1. 王還沒出來（top/bottom 很低，只有 warp 光圈雜訊）→ 即使過了 1 秒也不空放
+        B.path_zones = lambda im: {"top": 150, "bottom": 100, "warp": 1800, "left": 800, "band": 400, "exit": 200}
+        wb.step(img, b, FRESH, {}, now=10.2)
+        check("王未出場前不因扭曲區光圈空放", len(drags) == 0 and not wb.boss_out)
+        # 2. 王剛在左下出生點露頭（bottom >= BOSS_SPAWN_PX），不等進扭曲立刻全灌 3 顆
+        B.path_zones = lambda im: {"top": 180, "bottom": 1300, "warp": 200, "left": 1500, "band": 400, "exit": 200}
+        wb.step(img, b, FRESH, {}, now=10.3)
+        check("王剛露頭立刻全灌所有充滿巨石", wb.boss_out and [d[0] for d in drags] == [1, 2, 3])
     finally:
         B.field, B.c.drag_cell = old_field, old_drag
+        B.path_zones, B.card_bonus, B.boss_info, B.wave_banner = old_pz, old_cb, old_bi, old_wb
 
 
 def t_layout_logic_fixes():
@@ -144,6 +151,6 @@ def t_layout_logic_fixes():
 if __name__ == "__main__":
     for f in (t_two_fails_ban, t_success_resets, t_swap_is_success, t_stale_ignored, t_not_seen_waits,
               t_expired_banned_dict_ignored, t_high_pip_blue_first,
-              t_boss_shot_settle_no_dump, t_layout_logic_fixes):
+              t_boss_instant_burst, t_layout_logic_fixes):
         f()
     print("全部通過")
