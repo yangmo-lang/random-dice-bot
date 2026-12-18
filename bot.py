@@ -75,6 +75,7 @@ BOSS_LIT_DELTA = 25      # boss 圖示比前一回合亮這麼多 = boss 出場�
 BOSS_SPAWN_PX = 2400     # 左上／左下出生區跟背景差這麼多像素 = boss 出生（沒怪 ≤450，boss 2400–5000）
 BOSS_WARP_PX = 2000      # 左邊 y470–720（格 0／10 扭曲範圍）差這麼多 = boss 在扭曲範圍內
 BOSS_WARP_WAIT = 10.0    # boss 出生後最多等幾秒走進扭曲範圍，等不到就直接放
+BOSS_GONE_PX = 1500     # boss 出生後左邊路線差異低於這個（加上橫路、出口也沒怪）= boss 沒了
 BOSS_FALLBACK = 15.0     # boss 回合開始幾秒還沒偵測到出場，就當作出來了（蛇的圖示不太會變亮）
 BOSS_KEEP_CHARGED = 1   # boss 前一回合留幾顆充滿的藍巨石（多的照常放）：一顆就秒 boss（使用者 2026-12-16，
                         # 巨石 12 階＋扭曲 15 階 = 當前血量 180%，boss 要在扭曲範圍內）
@@ -387,6 +388,16 @@ def card_bonus(img):
 _PATH_BG = []
 
 
+BANNER_Y = (372, 430)     # 「回合 N」橫幅蓋住的那幾行（整個寬度）
+
+
+def wave_banner(img):
+    """每回合開始的「回合 N」橫幅：橫跨 y≈380–420 的深色條（2026-12-18 合作錄影 mon3/mon4）。
+    右側 (x440–540, y385–415) 平常亮度 ≥ 87.7，橫幅時 22–72。
+    橫幅會讓中間橫路／出口段跟背景差很多，被當成「怪在扭曲範圍、快漏出口」而一次放光巨石。"""
+    return float(img[385:415, 440:540, :3].mean()) < 85
+
+
 _PZ_LAST = [None, None]   # (圖, 結果)：同一張圖 field() 與 boss 判斷都會呼叫，只算一次（每次約 3.6 ms）
 
 
@@ -403,17 +414,28 @@ def _path_zones(img):
     top = 左上出生點 (y 0–120)、bottom = 左下出生點 (y 720–800)、
     warp = 格 0／格 10 扭曲範圍蓋到的那段路 (y 470–720)。
     背景是 templates_boss/path_bg_coop.png（119 張合作畫面取中位數）。
-    實測（2026-12-16 錄影 mon4）：沒怪 0–450；boss 2400–5000；boss 走在扭曲段 2000–3200。"""
+    實測（2026-12-16 錄影 mon4）：沒怪 0–450；boss 2400–5000；boss 走在扭曲段 2000–3200。
+    2026-12-18：templates_boss/path_ignore.png = 錄影裡一半以上畫面都跟背景不同的像素（背景本身不準／一直在動），
+    不算（中間橫路沒怪時原本就有 ~900，「場上有怪」等於永遠成立）；「回合 N」橫幅那幾行也不算。"""
     if not _PATH_BG:
         from PIL import Image
         p = os.path.join(BOSS_DIR, "path_bg_coop.png")
         _PATH_BG.append(np.asarray(Image.open(p).convert("RGB")).astype(np.int16) if os.path.exists(p) else None)
-    bg = _PATH_BG[0]
+        q = os.path.join(BOSS_DIR, "path_ignore.png")
+        _PATH_BG.append(np.asarray(Image.open(q).convert("L")) > 127 if os.path.exists(q) else None)
+    bg, ignore = _PATH_BG[0], _PATH_BG[1]
     if bg is None or img.shape[:2] != bg.shape[:2]:
         return None
+    banner = wave_banner(img)
+
     def zone(y0, y1, x0=0, x1=95):
         d = np.abs(img[y0:y1, x0:x1, :3].astype(np.int16) - bg[y0:y1, x0:x1])
-        return int((d.max(axis=2) > 70).sum())
+        m = d.max(axis=2) > 70
+        if ignore is not None:
+            m &= ~ignore[y0:y1, x0:x1]
+        if banner and y1 > BANNER_Y[0] and y0 < BANNER_Y[1]:
+            m[max(0, BANNER_Y[0] - y0):max(0, BANNER_Y[1] - y0)] = False
+        return int(m.sum())
     # 扭曲範圍：左下出生的 boss 往上走會經過格 10／格 0 的範圍（左邊 y470–720）；
     # 左上出生的 boss 往下走到 y≈410 就轉右，經過的是格 0／格 3 蓋到的中間橫路（x95–380, y380–440）
     return {"top": zone(0, 120), "bottom": zone(720, 800),
@@ -421,16 +443,39 @@ def _path_zones(img):
             "left": zone(0, 800), "band": zone(372, 452, 95, 380), "exit": zone(372, 452, 380, 540)}
 
 
+def white_zones(img):
+    """怪物底下的純白血量數字（白／淺灰、不偏色；路線的青白光不算），各區有幾個白點。
+    left = 左邊直路 (x0–95, y60–800)、warp = 扭曲範圍那段 (左邊 y470–720 ＋ 中間橫路 x95–380)、
+    exit = 出口段 (x380–540, y372–450)。中間橫路 x160–380 只在沒有「回合 N」橫幅時才算。"""
+    def white(y0, y1, x0, x1):
+        px = img[y0:y1, x0:x1, :3]
+        lo, hi = px.min(axis=2), px.max(axis=2)
+        return int(((lo > 215) & (hi - lo < 25)).sum())
+    banner = wave_banner(img)
+    mid = 0 if banner else white(372, 450, 160, 380)
+    band = white(372, 450, 95, 160) + mid
+    return {"left": white(60, 800, 0, 95), "warp": white(470, 720, 0, 95) + band, "band": band,
+            "exit": white(372, 450, 380, 540)}
+
+
+WHITE_ON = 30      # 血量數字白點超過這個 = 有怪（2026-12-16 實測沒怪 0–6、有怪 150 以上）
+
+
 def field(img):
-    """場上怪物狀況（合作模式用背景比對，涵蓋整條路；練習模式退回白色血量字）：
-    回傳 (有怪, 有怪在扭曲範圍, 有怪快到出口)。
-    合作實測沒怪：左邊路 ~600、中間橫路 10–65、出口段 ~250（mon4 87 張）。"""
+    """場上怪物狀況：回傳 (有怪, 有怪在扭曲範圍, 有怪快到出口)。
+    合作模式：背景相減（大隻、boss 準）或 血量白字（小隻小怪也抓得到）任一個有就算。
+    2026-12-18 mon4：一隻 142 血的小怪站在左路轉橫路的轉角，背景相減只有 591／256（低於門檻），白字抓得到。
+    練習模式沒有背景圖，只看白字。"""
+    w = white_zones(img)
     z = path_zones(img) if c.ROWS_Y == c.ROWS_Y_COOP else None
     if z is None:
-        m = monsters_on_field(img)
+        m = w["left"] + w["band"] + w["exit"] > WHITE_ON
         return m, m, False
-    on = z["left"] > 1500 or z["band"] > 400 or z["exit"] > 600
-    return on, z["warp"] > MINION_WARP_PX, z["exit"] > 600
+    on = (z["left"] > 1500 or z["band"] > 400 or z["exit"] > 600
+          or w["left"] + w["band"] + w["exit"] > WHITE_ON)
+    in_warp = z["warp"] > MINION_WARP_PX or w["warp"] > WHITE_ON
+    leaking = z["exit"] > 600 or w["exit"] > WHITE_ON
+    return on, in_warp, leaking
 
 
 def boss_wave_flag_lit(wave_state, k_lit):
@@ -735,6 +780,7 @@ def main():
     boss_since, boss_out = 0.0, True
     boss_shots = 0         # boss 出場後還要一次放幾顆
     boss_seen = None       # 這個 boss 回合看到 boss 出生的時間
+    boss_gone_n = 0        # boss 出生後連續幾張整條路都沒怪（boss 被打掉了）
     knight_next = False    # 下一隻 boss 是騎士
     boss_count = 0         # 這場第幾隻 boss（回到對戰畫面、而且中間停超過 15 秒 = 新的一場，歸零）
     paused_at = 0.0
@@ -847,10 +893,10 @@ def main():
                     knight_next = False        # boss 回合結束：騎士標記別帶到下一隻
                 elif raw == "boss":
                     boss_count += 1
-                    if boss_count in KNIGHT_BOSS_NO:
+                    if boss_count in KNIGHT_BOSS_NO and not late_mode(img):   # 45 回合後不會是第 3 隻；中途開跑時數字也不準
                         knight_next = True     # 合作模式第 3 隻 boss（第 15 回合）實測三場都是騎士
                     acts.append(f"boss 回合（第 {boss_count} 隻）：等 boss 出場" + ("（騎士）" if knight_next else ""))
-                    boss_since, boss_out, boss_seen = now, False, None
+                    boss_since, boss_out, boss_seen, boss_gone_n = now, False, None, 0
                 wave_state = raw
             lvl = boss_icon_level(img)
             if wave_state == "pre":
@@ -869,8 +915,17 @@ def main():
                     boss_seen = now
                     acts.append("boss 出生" + ("（騎士：立刻放）" if knight_next else "，等它走進扭曲範圍"))
                 why = None
-                if boss_seen is not None and knight_next:
+                # boss 出生後整條路又變回沒怪（例如隊友先打掉了）：連 2 張就當 boss 沒了，不浪費巨石
+                gone = (boss_seen is not None and now - boss_seen > 1.0 and z.get("left", 9999) < BOSS_GONE_PX
+                        and z.get("band", 9999) < 400 and z.get("exit", 9999) < 600)
+                boss_gone_n = boss_gone_n + 1 if gone else 0
+                if boss_gone_n >= 2:
+                    boss_out, boss_shots = True, 0
+                    acts.append("boss 消失了（被打掉），這隻不放")
+                elif boss_seen is not None and knight_next:
                     why = "騎士出生"
+                elif gone:
+                    pass               # 疑似消失：這張先不放，等下一張確認（免得剛好撞到逾時又放一顆）
                 elif boss_seen is not None and z["warp"] >= BOSS_WARP_PX:
                     why = "boss 進扭曲範圍"
                 elif boss_seen is not None and now - boss_seen > BOSS_WARP_WAIT:

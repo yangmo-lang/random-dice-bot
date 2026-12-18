@@ -201,6 +201,7 @@ def main(argv=None):
     boss_since, boss_out = 0.0, True
     boss_shots = 0         # boss 出場後還要一次放幾顆
     boss_seen = None       # 這個 boss 回合看到 boss 出生的時間
+    boss_gone_n = 0        # boss 出生後連續幾張整條路都沒怪（boss 被打掉了）
     knight_next = False    # 下一隻 boss 是騎士
     boss_count = 0         # 這場第幾隻 boss（回到對戰畫面、而且中間停超過 15 秒 = 新的一場，歸零）
     paused_at = 0.0
@@ -364,10 +365,10 @@ def main(argv=None):
                     knight_next = False        # boss 回合結束：騎士標記別帶到下一隻
                 elif wr == "boss":
                     boss_count += 1
-                    if boss_count in B.KNIGHT_BOSS_NO:
+                    if boss_count in B.KNIGHT_BOSS_NO and not B.late_mode(img):   # 45 回合後不會是第 3 隻；中途開跑時數字也不準
                         knight_next = True     # 合作模式第 3 隻 boss（第 15 回合）實測三場都是騎士
                     acts.append(f"boss 回合（第 {boss_count} 隻）：等 boss 出場" + ("（騎士）" if knight_next else ""))
-                    boss_since, boss_out, boss_seen = now, False, None
+                    boss_since, boss_out, boss_seen, boss_gone_n = now, False, None, 0
                 wave_state = wr
             if wave_state == "pre":
                 knight_next = knight_next or bool(k_gray)   # boss 前一回合只要有一張認出騎士圖示就記住
@@ -383,8 +384,17 @@ def main(argv=None):
                     boss_seen = now
                     acts.append("boss 出生" + ("（騎士：立刻放）" if knight_next else "，等它走進扭曲範圍"))
                 why = None
-                if boss_seen is not None and knight_next:
+                # boss 出生後整條路又變回沒怪（例如隊友先打掉了）：連 2 張就當 boss 沒了，不浪費巨石
+                gone = (boss_seen is not None and now - boss_seen > 1.0 and z.get("left", 9999) < B.BOSS_GONE_PX
+                        and z.get("band", 9999) < 400 and z.get("exit", 9999) < 600)
+                boss_gone_n = boss_gone_n + 1 if gone else 0
+                if boss_gone_n >= 2:
+                    boss_out, boss_shots = True, 0
+                    acts.append("boss 消失了（被打掉），這隻不放")
+                elif boss_seen is not None and knight_next:
                     why = "騎士出生"
+                elif gone:
+                    pass               # 疑似消失：這張先不放，等下一張確認（免得剛好撞到逾時又放一顆）
                 elif boss_seen is not None and z["warp"] >= B.BOSS_WARP_PX:
                     why = "boss 進扭曲範圍"
                 elif boss_seen is not None and now - boss_seen > B.BOSS_WARP_WAIT:
