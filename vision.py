@@ -12,6 +12,7 @@ import pips
 TPL_DIR = os.path.join(os.path.dirname(__file__), "templates")
 FEAT = 24
 STAR_SIM = 0.42     # 中央最像 7 點模板、而且相似度到這個值才算 ★（合作實測 ★ 0.45–1.0，非 ★ ≤0.3）
+CACHE_TOL = 12      # read_board 快取：格子畫面每個取樣點差都在這以內就沿用上次結果
 UNKNOWN_SIM = 0.7   # 最像的模板相似度低於這個就回報 unknown（實測王技能雜訊 0.47–0.66，正常 ≥0.8）
 
 
@@ -151,11 +152,20 @@ class Classifier:
         return (name, n)
 
     def read_board(self, img):
-        """回傳 15 格的 dict：{index: (name, pip, color)}，空格 name='empty'。"""
+        """回傳 15 格的 dict：{index: (name, pip, color)}，空格 name='empty'。
+        省 CPU：格子畫面跟上一次幾乎一樣（隔點取樣，每個像素差都 ≤ CACHE_TOL）就沿用上次的結果；
+        充電變色、點數變、被特效蓋到都會超過門檻而重新辨識。"""
         board = {}
+        cache = self.__dict__.setdefault("_cache", {})
         for i, x, y in c.cells():
             crop = c.crop_cell(img, x, y)
+            sig = crop[::2, ::2, :3].astype(np.int16)
+            hit = cache.get((i, y))
+            if hit is not None and np.abs(sig - hit[0]).max() <= CACHE_TOL:
+                board[i] = hit[1]
+                continue
             name, pip = self.predict(crop)
             color = boulder_color(crop) if name == "boulder" else None
             board[i] = (name, pip, color)
+            cache[(i, y)] = (sig, board[i])
         return board

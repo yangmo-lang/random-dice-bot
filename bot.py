@@ -196,9 +196,63 @@ HEALTH_EVERY = 300.0     # 幾秒記一次健康狀況
 ERRORS = [0]             # 出錯重來的次數（__main__ 會加）
 
 
+BOT_LOW_PRIORITY = True  # bot 自己：低於標準優先權＋Windows 效率模式（開別的遊戲時讓 CPU）
+LD_LOW_PRIORITY = True   # 雷電：低於標準優先權（沒人搶時照常全速；你玩別的遊戲時先讓給它）
+LD_AFFINITY = None       # 雷電只用哪些 CPU 核心，例如 [12, 13, 14, 15]；None = 不限制
+
+
+def _eco(pid):
+    """Windows 11 效率模式（EcoQoS）：SetProcessInformation(ProcessPowerThrottling)。"""
+    import ctypes
+    from ctypes import wintypes as W
+
+    class PPTS(ctypes.Structure):
+        _fields_ = [("Version", W.ULONG), ("ControlMask", W.ULONG), ("StateMask", W.ULONG)]
+    k = ctypes.windll.kernel32
+    h = k.OpenProcess(0x0200, False, pid)          # PROCESS_SET_INFORMATION
+    if not h:
+        return False
+    try:
+        st = PPTS(1, 1, 1)                           # EXECUTION_SPEED 節流 = 開
+        return bool(k.SetProcessInformation(h, 4, ctypes.byref(st), ctypes.sizeof(st)))
+    finally:
+        k.CloseHandle(h)
+
+
+def lower_priority():
+    """降低 bot 與雷電的 CPU 優先權（重開就恢復，所以啟動時跟每次健康檢查都套一次）。回傳說明字串。"""
+    out = []
+    try:
+        import psutil
+    except ImportError:
+        return "沒有 psutil，略過"
+    if BOT_LOW_PRIORITY:
+        try:
+            me = psutil.Process()
+            me.nice(psutil.BELOW_NORMAL_PRIORITY_CLASS)
+            out.append("bot 低優先" + ("＋效率模式" if _eco(me.pid) else ""))
+        except (psutil.Error, OSError):
+            pass
+    if LD_LOW_PRIORITY or LD_AFFINITY:
+        n = 0
+        for p in psutil.process_iter(["name"]):
+            if p.info["name"] in ("Ld9BoxHeadless.exe", "dnplayer.exe"):
+                try:
+                    if LD_LOW_PRIORITY and p.nice() != psutil.BELOW_NORMAL_PRIORITY_CLASS:
+                        p.nice(psutil.BELOW_NORMAL_PRIORITY_CLASS)
+                    if LD_AFFINITY:
+                        p.cpu_affinity(list(LD_AFFINITY))
+                    n += 1
+                except (psutil.Error, OSError):
+                    pass
+        out.append(f"雷電 {n} 個程序低優先" + (f"、只用核心 {LD_AFFINITY}" if LD_AFFINITY else ""))
+    return "、".join(out)
+
+
 def health(ticks, since, errors_box):
     """每 HEALTH_EVERY 秒印一行：截圖方式、每秒幾輪、雷電記憶體、系統可用提交記憶體、錯誤次數。"""
     now = time.time()
+    lower_priority()                 # 雷電可能重開過，再套一次
     st = dict(c.STATS)
     msg = (f"健康：每秒 {ticks / max(1e-6, now - since):.1f} 輪｜截圖 視窗 {st['window']}、adb {st['adb']}"
            f"｜視窗還原 {st['restored']}、調大小 {st.get('resized', 0)}｜出錯重來 {errors_box[0]}")
@@ -619,6 +673,7 @@ def main():
     if not args.dry:
         _prune_files()
         _tee_log()
+        print("省資源：" + lower_priority(), flush=True)
     if args.deck:
         apply_deck(args.deck)
     print(f"牌組：{DECK_NAME}", flush=True)

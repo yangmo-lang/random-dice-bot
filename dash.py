@@ -61,7 +61,8 @@ class Dash:
         with open(tmp, "w", encoding="utf-8") as f:
             json.dump(state, f, ensure_ascii=False)
         os.replace(tmp, os.path.join(DIR, "state.json"))
-        if img is not None and now - self.last_shot > 5.0:
+        if img is not None and now - self.last_shot > 10.0:
             self.last_shot = now
-            Image.fromarray(np.asarray(img)[380:760]).save(os.path.join(DIR, "screen.tmp.png"))
+            Image.fromarray(np.asarray(img)[380:760]).save(os.path.join(DIR, "screen.tmp.png"),
+                                                            compress_level=1)   # 壓縮少一點，省 CPU
             os.replace(os.path.join(DIR, "screen.tmp.png"), os.path.join(DIR, "screen.png"))
