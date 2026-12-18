@@ -203,6 +203,7 @@ class _WinCap:
             if not self.hwnd:
                 self.retry_at = time.time() + 10
                 raise OSError("找不到雷電視窗")
+            self.resize_left, self.resize_at = 3, 0.0   # 新視窗（雷電重開過）：調整大小的次數重算
         main = u.GetAncestor(self.hwnd, 2)          # GA_ROOT：雷電主視窗
         if main and u.IsIconic(main):
             # 最小化時擷取不到畫面（會退回 adb、又開始漏記憶體）→ 還原但不搶焦點

@@ -10,7 +10,7 @@ import time
 from PIL import Image
 
 import core as c
-from bot import WANT, show, split_board
+from bot import show, split_board
 from vision import Classifier
 
 def main():

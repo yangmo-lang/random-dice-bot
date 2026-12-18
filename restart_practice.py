@@ -4,7 +4,6 @@
 import os as _os
 _os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")   # 多執行緒時 OpenBLAS 偶爾要不到記憶體而當掉
 
-import numpy as np
 
 import core as c
 
