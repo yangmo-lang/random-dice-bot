@@ -17,6 +17,7 @@
 | `vision.py`、`pips.py` | 模板比對辨識骰子種類與點數 |
 | `soul.py` | 卡魂（月劍魂）：魂數辨識、挑目標、切出遊戲 |
 | `launcher.py`、`啟動器.bat` | 圖形啟動器（選牌組、模式） |
+| `optimize_ld.py` | 雷電模擬器 9 省資源最佳化（E-core 綁核、停用背景冗餘套件、調整記憶體上限／鎖視窗，支援 `--restore` 一鍵還原） |
 | `restart_practice.py`、`collect*.py`、`setup_layout.py`、`boulder_test.py` | 練習模式工具、模板收集、巨石實驗 |
 | `decks/*.json` | 牌組設定：骰子、目標版面、參數 |
 | `templates/`、`templates_boss/`、`templates_soul/` | 辨識用模板 |
@@ -47,8 +48,8 @@ python -X utf8 sim.py compare mon4  # 離線模擬：用錄影比較 juniu 與 b
 
 ## 省資源
 - 讀盤面加格子快取：畫面沒變的格子沿用上次結果（16.8 → 4.5–12.6 ms／張，結果完全一樣）。
-- bot 低於標準優先權＋Windows 效率模式；雷電低於標準優先權（開別的遊戲時 CPU 先讓給它）。`LD_AFFINITY` 可把雷電綁在指定核心。
-- 雷電建議 30 FPS、2 核心；視窗維持 100%（畫面 540×960，可被蓋住、不要最小化）。
+- bot 低於標準優先權＋Windows 效率模式；雷電低於標準優先權並自動綁定混合架構 CPU 的後 4 顆 E-core（`LD_AFFINITY = "auto"`，不搶前景程式的 P-core）。
+- 雷電建議 30 FPS、2 核心、3072 MB 記憶體、ASTC 開啟；視窗維持 100%（畫面 540×960，可鎖定視窗、可被蓋住、不要最小化）。可用 `python -X utf8 optimize_ld.py --apply-config --restart` 一鍵最佳化（`--restore` 可還原）。
 
 ## 注意
 - 座標、顏色門檻都是在 540×960 的雷電上量的；換解析度需重新校正。

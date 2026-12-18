@@ -230,7 +230,7 @@ ERRORS = [0]             # 出錯重來的次數（__main__ 會加）
 
 BOT_LOW_PRIORITY = True  # bot 自己：低於標準優先權＋Windows 效率模式（開別的遊戲時讓 CPU）
 LD_LOW_PRIORITY = True   # 雷電：低於標準優先權（沒人搶時照常全速；你玩別的遊戲時先讓給它）
-LD_AFFINITY = None       # 雷電只用哪些 CPU 核心，例如 [12, 13, 14, 15]；None = 不限制
+LD_AFFINITY = "auto"     # "auto" = 混合架構 CPU 自動綁最後 4 顆 E-core（例如 i5-12500H 的 [12,13,14,15]）；也可填清單或 None
 
 
 def _eco(pid):
@@ -297,6 +297,47 @@ _BOT_PRIO_DONE = False
 _HEALTH_N = 0
 
 
+_ECORE_CACHE = [False, None]   # [已查詢?, E-core 邏輯核心清單或 None]
+
+
+def _resolve_affinity():
+    """把 LD_AFFINITY 解析成邏輯核心編號清單；"auto" 時偵測 Intel/混合架構的 E-core（取最後 4 顆）。"""
+    if not LD_AFFINITY:
+        return None
+    if LD_AFFINITY != "auto":
+        return list(LD_AFFINITY)
+    if _ECORE_CACHE[0]:
+        return _ECORE_CACHE[1]
+    _ECORE_CACHE[0] = True
+    try:
+        import ctypes
+        import struct
+        from ctypes import wintypes as W
+        k32 = ctypes.windll.kernel32
+        n = W.DWORD(0)
+        k32.GetSystemCpuSetInformation(None, 0, ctypes.byref(n), 0, 0)
+        if n.value:
+            buf = (ctypes.c_ubyte * n.value)()
+            if k32.GetSystemCpuSetInformation(buf, n.value, ctypes.byref(n), 0, 0):
+                off, effs = 0, []
+                while off < n.value:
+                    size, typ = struct.unpack_from("<II", buf, off)
+                    if typ == 0:
+                        _, _, lpi, _, _, _, eff = struct.unpack_from("<IHBBBBB", buf, off + 8)
+                        effs.append((lpi, eff))
+                    off += size
+                # 同時有不同 EfficiencyClass 才是混合架構（P-core > 0，E-core == 0）
+                classes = {e for _, e in effs}
+                if len(classes) > 1:
+                    low = min(classes)
+                    ecores = [lpi for lpi, e in effs if e == low]
+                    if len(ecores) >= 4:
+                        _ECORE_CACHE[1] = ecores[-4:]
+    except Exception:
+        pass
+    return _ECORE_CACHE[1]
+
+
 def lower_priority():
     """降低 bot 與雷電的 CPU 優先權（重開就恢復，所以啟動時跟每次健康檢查都套一次）。回傳說明字串。"""
     global _BOT_PRIO_DONE
@@ -305,27 +346,30 @@ def lower_priority():
         import psutil
     except ImportError:
         return "沒有 psutil，略過"
+    aff = _resolve_affinity()
     if BOT_LOW_PRIORITY and not _BOT_PRIO_DONE:
         try:
             me = psutil.Process()
             if me.nice() != psutil.BELOW_NORMAL_PRIORITY_CLASS:
                 me.nice(psutil.BELOW_NORMAL_PRIORITY_CLASS)
+            if aff:
+                me.cpu_affinity(aff)
             out.append("bot 低優先" + ("＋效率模式" if _eco(me.pid) else ""))
             _BOT_PRIO_DONE = True
         except (psutil.Error, OSError):
             pass
-    if LD_LOW_PRIORITY or LD_AFFINITY:
+    if LD_LOW_PRIORITY or aff:
         n = 0
         for p in _ld_procs(psutil):
             try:
                 if LD_LOW_PRIORITY and p.nice() != psutil.BELOW_NORMAL_PRIORITY_CLASS:
                     p.nice(psutil.BELOW_NORMAL_PRIORITY_CLASS)
-                if LD_AFFINITY:
-                    p.cpu_affinity(list(LD_AFFINITY))
+                if aff and p.cpu_affinity() != aff:
+                    p.cpu_affinity(aff)
                 n += 1
             except (psutil.Error, OSError):
                 pass
-        out.append(f"雷電 {n} 個程序低優先" + (f"、只用核心 {LD_AFFINITY}" if LD_AFFINITY else ""))
+        out.append(f"雷電 {n} 個程序低優先" + (f"、綁定 E-core {aff}" if aff else ""))
     return "、".join(out)
 
 
