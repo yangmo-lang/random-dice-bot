@@ -110,9 +110,21 @@ def t_freeze_adb_dead():
     run(clk, wd, 5)
     be.alive = False
     run(clk, wd, 35, frozen=True)
-    check("凍結+adb 死：重開雷電（quit→launch→LAUNCH→reset_capture）",
+    check("凍結+adb 死：重開雷電（quit→launch→reset_capture→LAUNCH）",
           wd.n_ld == 1 and be.calls.index("quit") < be.calls.index("launch")
-          and "shell:LAUNCH" in be.calls and be.calls[-1] == "reset_capture")
+          < be.calls.index("reset_capture") < be.calls.index("shell:LAUNCH"))
+
+
+def t_launch_retry():
+    clk, be, logs, wd = make()
+    n = {"k": 0}
+    def front():
+        n["k"] += 1
+        return n["k"] >= 3               # 前兩次確認時遊戲還沒進前景
+    be.game_in_front = front
+    wd.restart_ld("測試")
+    check("開機後遊戲沒進前景：重送 LAUNCH 直到進前景",
+          be.calls.count("shell:LAUNCH") == 3 and any("遊戲已在前景" in x for x in logs))
 
 
 def t_adb_three_fails():
@@ -176,6 +188,6 @@ def t_no_false_freeze():
 
 if __name__ == "__main__":
     for f in (t_freeze_adb_alive, t_freeze_adb_dead, t_adb_three_fails, t_ld_not_running, t_limit,
-              t_away, t_no_false_freeze, t_freeze_capture_stuck):
+              t_away, t_no_false_freeze, t_freeze_capture_stuck, t_launch_retry):
         f()
     print("全部通過")

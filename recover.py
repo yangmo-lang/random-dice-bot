@@ -30,6 +30,8 @@ QUIT_WAIT = 10.0
 BOOT_TIMEOUT = 180.0
 BOOT_POLL = 3.0
 AFTER_BOOT_WAIT = 10.0
+LAUNCH_RETRY = 15.0      # 開機後叫遊戲：每幾秒確認一次有沒有進前景
+LAUNCH_TIMEOUT = 120.0
 GAME_PKG = "com.percent.royaldice"
 
 
@@ -235,8 +237,18 @@ class Watchdog:
             else:
                 self.log("雷電開機完成")
             self.sleep(AFTER_BOOT_WAIT)
-            self.b.shell(soul.LAUNCH)
             self.b.reset_capture()
+            # 2026-12-18 實測：開機完成 10 秒後送 LAUNCH 會被吃掉（停在桌面）→ 確認遊戲進前景，沒有就每 15 秒重送，最多 2 分鐘
+            t1 = self.now()
+            while True:
+                self.b.shell(soul.LAUNCH)
+                self.sleep(LAUNCH_RETRY)
+                if self.b.game_in_front():
+                    self.log("遊戲已在前景")
+                    break
+                if self.now() - t1 > LAUNCH_TIMEOUT:
+                    self.log("叫不起遊戲（之後由前景檢查繼續處理）")
+                    break
         except (OSError, subprocess.SubprocessError) as e:
             self.log(f"重開雷電過程出錯：{e}")
         t = self.now()

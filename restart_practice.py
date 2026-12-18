@@ -20,8 +20,27 @@ def leave():
     c.tap(270, 866); c.sleep(20)      # 確認 → 回大廳（會重新載入）
 
 
+def rdtv_open(img):
+    """大廳的「RD TV」公告（YouTube 影片連結）開著：右上白色 X 鈕亮、下方對戰／合作鈕被蓋暗。
+    2026-12-18：雷電重開後會跳出來，盲點會點到影片連結開瀏覽器。"""
+    x = img[55:85, 467:497].reshape(-1, 3).astype(int).mean(0)
+    coop = img[740:790, 300:500].reshape(-1, 3).astype(int).mean(0)
+    return x.min() > 180 and coop.max() < 70
+
+
 def enter():
-    """從大廳進練習模式並開無敵。"""
+    """從大廳進練習模式並開無敵。不在大廳就不點（載入中、公告、別的 app 都可能點錯）。"""
+    for _ in range(30):                  # 先等到真的是大廳；有 RD TV 公告就按右上 X 關掉
+        img = c.screencap()
+        if screen_state(img) == "lobby":
+            break
+        if screen_state(img) != "practice" and rdtv_open(img):
+            c.tap(482, 70)
+            print("關掉 RD TV 公告")
+        c.sleep(2)
+    else:
+        print("等不到大廳，不點")
+        return
     # 剛回大廳時畫面還在跑動畫，點擊常被吃掉 → 沒進到練習就整套重點
     for _ in range(4):
         c.tap(270, 905); c.sleep(2)   # 戰鬥分頁
@@ -43,7 +62,11 @@ def screen_state(img):
     r, g, b = img[100:250, 300:500].reshape(-1, 3).astype(int).mean(0)
     if g > 55 and b > 80 and g > r + 30:
         return "practice"
-    if b > r + 15 and g < 40:
+    # 大廳：下方橘色「對戰模式」＋藍色「合作模式」按鈕（2026-12-18 實測 (235,145,51)／(91,147,198)）。
+    # 舊判斷（上方深紫）會把「正在載入」的紫色畫面也當成大廳 → 盲點到公告的影片連結開了瀏覽器
+    pvp = img[740:790, 40:250].reshape(-1, 3).astype(int).mean(0)
+    coop = img[740:790, 300:500].reshape(-1, 3).astype(int).mean(0)
+    if pvp[0] > 200 and pvp[2] < 100 and coop[2] > coop[0] + 60 and coop[2] > 150:
         return "lobby"
     return "other"
 
