@@ -80,6 +80,7 @@ BOSS_FALLBACK = 15.0     # boss 回合開始幾秒還沒偵測到出場，就當
 BOSS_KEEP_CHARGED = 1   # boss 前一回合留幾顆充滿的藍巨石（多的照常放）：一顆就秒 boss（使用者 2026-12-16，
                         # 巨石 12 階＋扭曲 15 階 = 當前血量 180%，boss 要在扭曲範圍內）
 BOSS_KEEP_LATE = 2      # 45 回合後雙 boss：留 2 顆
+KNIGHT_WAVES = (15,)    # 騎士在第幾回合（左上「回合 N」讀得到時用這個，比數 boss 準：中途開跑、出錯重來都不會亂）
 KNIGHT_BOSS_NO = (3,)   # 合作第幾隻 boss 是騎士（第 15 回合；2026-12-16 三場都一樣）
 KNIGHT_HOLD = True      # 騎士 boss（合作第 15 回合）前留著充滿的藍巨石不放，騎士出現再一次全放秒掉
 KNIGHT_HOLD_DOTS = 3    # 上方 boss 進度圓點白了幾顆（= 再幾回合到 boss）就開始留；3 = 第 14 回合
@@ -380,6 +381,44 @@ def monsters_on_field(img):
         return int(((lo > 215) & (hi - lo < 25)).sum())   # 白／淺灰字；路徑的青白光不算
     # 先切區域再算（原本整張圖算 min/max，一次 19 ms）
     return white(60, 800, 0, 95) + white(372, 450, 95, 160) + white(372, 450, 380, 540) > 30
+
+
+_WAVE_T = []
+
+
+def wave_number(img):
+    """左上「回合 N」的 N（白字黑框）。讀不到（換畫面、被遮住）回 None。
+    數字模板 templates_boss/wave_digits.npy（0–9，8x14），2026-12-18 用 mon4 依時間自動標註建的：
+    mon4 261/261 全對、mon3（45 回合後）46–56 也對。"""
+    if not _WAVE_T:
+        p = os.path.join(BOSS_DIR, "wave_digits.npy")
+        _WAVE_T.append(np.load(p) if os.path.exists(p) else None)
+    T = _WAVE_T[0]
+    if T is None:
+        return None
+    from scipy import ndimage
+    from PIL import Image
+    m = img[14:52, 140:258, :3].min(axis=2) > 200
+    lab, _ = ndimage.label(m)
+    ds = []
+    for k, s in enumerate(ndimage.find_objects(lab)):
+        h, w = s[0].stop - s[0].start, s[1].stop - s[1].start
+        if 13 <= h <= 19 and 3 <= w <= 14 and 8 <= s[0].start <= 14 and s[1].start >= 45:
+            g = Image.fromarray((lab[s] == k + 1).astype(np.uint8) * 255).resize((8, 14), Image.BILINEAR)
+            ds.append((s[1].start, np.asarray(g, dtype=np.float32) / 255))
+    if not 1 <= len(ds) <= 3:
+        return None
+    n = 0
+    for _, b in sorted(ds, key=lambda t: t[0]):
+        d = np.abs(T - b).sum(axis=(1, 2))
+        k = int(d.argmin())
+        if d[k] > WAVE_DIGIT_MAX:
+            return None
+        n = n * 10 + k
+    return n
+
+
+WAVE_DIGIT_MAX = 25.0   # 數字跟最像模板的差（112 格加總）超過這個就當讀不到
 
 
 _CARD = []
@@ -899,27 +938,32 @@ def main():
             wave_n = wave_n + 1 if raw == wave_raw else 1
             wave_raw = raw
             keep = BOSS_KEEP_LATE if late_mode(img) else BOSS_KEEP_CHARGED
+            wave_no = wave_number(img)       # 左上「回合 N」（讀不到 = None，退回數 boss）
             # 連 2 張才換狀態；但「boss 前一回合 → boss 回合」看的是右上卡牌（每張都一樣、很穩），1 張就換：
             # 騎士在回合一開始就出生、約 1 秒轉盤面，多等一張（0.5–0.8 秒）就來不及（2026-12-18 mon4 第 15 回合）
             if (wave_n >= 2 or (raw == "boss" and wave_state == "pre")) and raw != wave_state:
                 if raw == "pre":
                     # 下一隻是騎士：圖示認得出來，或這場已經數到第 2 隻（下一隻是第 3 隻＝第 15 回合騎士）
-                    knight_next = bool(k_gray) or (boss_count + 1 in KNIGHT_BOSS_NO and not late_mode(img))
+                    knight_next = bool(k_gray) or (
+                        wave_no + 1 in KNIGHT_WAVES if wave_no is not None
+                        else boss_count + 1 in KNIGHT_BOSS_NO and not late_mode(img))
                     acts.append(f"boss 快到了：留 {keep} 顆充滿的藍巨石")
                     pre_icon = None
                 elif raw == "minion":
                     knight_next = False        # boss 回合結束：騎士標記別帶到下一隻
                 elif raw == "boss":
                     boss_count += 1
-                    if boss_count in KNIGHT_BOSS_NO and not late_mode(img):   # 45 回合後不會是第 3 隻；中途開跑時數字也不準
+                    if (wave_no in KNIGHT_WAVES if wave_no is not None
+                            else boss_count in KNIGHT_BOSS_NO and not late_mode(img)):   # 讀不到回合數才數 boss
                         knight_next = True     # 合作模式第 3 隻 boss（第 15 回合）實測三場都是騎士
-                    acts.append(f"boss 回合（第 {boss_count} 隻）：等 boss 出場" + ("（騎士）" if knight_next else ""))
+                    acts.append(f"boss 回合（第 {boss_count} 隻{f"、回合 {wave_no}" if wave_no is not None else ""}）：等 boss 出場" + ("（騎士）" if knight_next else ""))
                     boss_since, boss_out, boss_seen, boss_gone_n = now, False, None, 0
                 wave_state = raw
             lvl = boss_icon_level(img)
             if wave_state == "pre":
                 pre_icon = lvl if pre_icon is None else 0.7 * pre_icon + 0.3 * lvl
-                knight_next = knight_next or bool(k_gray)   # boss 前一回合只要有一張認出騎士圖示就記住
+                knight_next = (knight_next or bool(k_gray)   # boss 前一回合只要有一張認出騎士圖示就記住
+                               or (wave_no is not None and wave_no + 1 in KNIGHT_WAVES))
             if boss_wave_flag_lit(wave_state, k_lit):
                 knight_next = True                          # boss 回合圖示亮起是亮的騎士
             boss_wave = wave_state == "boss"
