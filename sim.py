@@ -93,7 +93,7 @@ class FakeWatchdog:
     def __init__(self, log=print, **k):
         pass
 
-    def tick(self, img, in_battle_now):
+    def tick(self, img, in_battle_now, defer_slow=False):
         FakeWatchdog.ticks += 1
 
     def summary(self):

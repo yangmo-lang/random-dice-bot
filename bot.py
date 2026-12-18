@@ -251,6 +251,48 @@ def _eco(pid):
         k.CloseHandle(h)
 
 
+_LD_PROCS = []   # 快取雷電行程（Ld9BoxHeadless.exe／dnplayer.exe），避免每次掃描全系統 350 個行程（約 500 ms）
+
+
+def _ld_procs(psutil):
+    global _LD_PROCS
+    names = ("Ld9BoxHeadless.exe", "dnplayer.exe")
+    alive = []
+    for p in _LD_PROCS:
+        try:
+            if p.is_running() and p.name() in names:
+                alive.append(p)
+        except (psutil.Error, OSError):
+            pass
+    if alive:
+        _LD_PROCS = alive
+        return alive
+    found = []
+    for p in psutil.process_iter(["name"]):
+        if p.info["name"] in names:
+            found.append(p)
+    _LD_PROCS = found
+    return found
+
+
+def _avail_commit_mb():
+    """Windows 可用提交記憶體（MB）。用 GlobalMemoryStatusEx 只要 ~0.03 ms（psutil.swap_memory 要 350–630 ms）。"""
+    import ctypes
+
+    class MEMORYSTATUSEX(ctypes.Structure):
+        _fields_ = [
+            ("dwLength", ctypes.c_ulong), ("dwMemoryLoad", ctypes.c_ulong),
+            ("ullTotalPhys", ctypes.c_ulonglong), ("ullAvailPhys", ctypes.c_ulonglong),
+            ("ullTotalPageFile", ctypes.c_ulonglong), ("ullAvailPageFile", ctypes.c_ulonglong),
+            ("ullTotalVirtual", ctypes.c_ulonglong), ("ullAvailVirtual", ctypes.c_ulonglong),
+            ("ullAvailExtendedVirtual", ctypes.c_ulonglong),
+        ]
+    ms = MEMORYSTATUSEX(dwLength=ctypes.sizeof(MEMORYSTATUSEX))
+    if ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(ms)):
+        return ms.ullAvailPageFile / 2**20
+    return None
+
+
 def lower_priority():
     """降低 bot 與雷電的 CPU 優先權（重開就恢復，所以啟動時跟每次健康檢查都套一次）。回傳說明字串。"""
     out = []
@@ -261,22 +303,22 @@ def lower_priority():
     if BOT_LOW_PRIORITY:
         try:
             me = psutil.Process()
-            me.nice(psutil.BELOW_NORMAL_PRIORITY_CLASS)
+            if me.nice() != psutil.BELOW_NORMAL_PRIORITY_CLASS:
+                me.nice(psutil.BELOW_NORMAL_PRIORITY_CLASS)
             out.append("bot 低優先" + ("＋效率模式" if _eco(me.pid) else ""))
         except (psutil.Error, OSError):
             pass
     if LD_LOW_PRIORITY or LD_AFFINITY:
         n = 0
-        for p in psutil.process_iter(["name"]):
-            if p.info["name"] in ("Ld9BoxHeadless.exe", "dnplayer.exe"):
-                try:
-                    if LD_LOW_PRIORITY and p.nice() != psutil.BELOW_NORMAL_PRIORITY_CLASS:
-                        p.nice(psutil.BELOW_NORMAL_PRIORITY_CLASS)
-                    if LD_AFFINITY:
-                        p.cpu_affinity(list(LD_AFFINITY))
-                    n += 1
-                except (psutil.Error, OSError):
-                    pass
+        for p in _ld_procs(psutil):
+            try:
+                if LD_LOW_PRIORITY and p.nice() != psutil.BELOW_NORMAL_PRIORITY_CLASS:
+                    p.nice(psutil.BELOW_NORMAL_PRIORITY_CLASS)
+                if LD_AFFINITY:
+                    p.cpu_affinity(list(LD_AFFINITY))
+                n += 1
+            except (psutil.Error, OSError):
+                pass
         out.append(f"雷電 {n} 個程序低優先" + (f"、只用核心 {LD_AFFINITY}" if LD_AFFINITY else ""))
     return "、".join(out)
 
@@ -293,14 +335,16 @@ def health(ticks, since, errors_box):
     try:
         import psutil
         ld = 0
-        for p in psutil.process_iter(["name"]):
-            if p.info["name"] == "Ld9BoxHeadless.exe":
-                try:
+        for p in _ld_procs(psutil):
+            try:
+                if p.name() == "Ld9BoxHeadless.exe":
                     ld += p.memory_info().private
-                except (psutil.Error, OSError):
-                    pass
-        vm, sw = psutil.virtual_memory(), psutil.swap_memory()
-        msg += f"｜雷電 {ld / 2**20:.0f} MB｜可用記憶體約 {(vm.available + sw.free) / 2**20:.0f} MB"
+            except (psutil.Error, OSError):
+                pass
+        avail = _avail_commit_mb()
+        if avail is None:
+            avail = psutil.virtual_memory().available / 2**20
+        msg += f"｜雷電 {ld / 2**20:.0f} MB｜可用記憶體約 {avail:.0f} MB"
     except Exception:
         pass
     print(time.strftime("%H:%M:%S"), msg, flush=True)
@@ -844,7 +888,8 @@ class WaveBossTracker:
             # 同一顆藍巨石 TRIGGER_COOLDOWN 秒內不重複觸發（誤判充電時會整輪不睡、狂拖）
             for b, r in self.tw.check(board, fresh, now):
                 acts.append(f"巨石觸發沒反應（被沉默？）：{self.fmt_cell(b)}／{self.fmt_cell(r)} 暫停 {TRIG_BAN:.0f} 秒")
-            no_trig = set(banned) | self.tw.banned() | (set(board) - fresh) | {
+            active_ban = {i for i, t in banned.items() if now <= t} if isinstance(banned, dict) else set(banned)
+            no_trig = active_ban | self.tw.banned() | (set(board) - fresh) | {
                 i for i, t in self.trig_at.items() if now - t < TRIGGER_COOLDOWN}
             moves = plan_boulders_all(board, no_trig)
             if hold:
@@ -1116,6 +1161,7 @@ def main():
     errors_box = ERRORS
     off = 0                # 連續幾張不是對戰畫面
     paused_at = 0.0
+    critical = False
     wb = WaveBossTracker()
     first = c.screencap()
     import restart_practice
@@ -1136,12 +1182,12 @@ def main():
             except OSError:
                 raise e
         ticks += 1
-        if not args.dry and time.time() - health_at >= HEALTH_EVERY:
+        if not args.dry and not critical and time.time() - health_at >= HEALTH_EVERY:
             health_at = health(ticks, health_at, errors_box)
             ticks = 0
         battle_now = args.dry or in_battle(img)
         if WD is not None and not args.dry:
-            WD.tick(img, battle_now)     # 斷線／當機恢復（含暫停分支；需要時會在裡面阻塞處理）
+            WD.tick(img, battle_now, defer_slow=critical)     # 斷線／當機恢復（騎士／等 boss 關鍵期延後慢探測）
         off = 0 if battle_now else off + 1
         if off >= 3 or (paused and off):      # 特效偶爾蓋住 SP 圖示 → 連 3 張都不是才算離開對戰
             if not paused:
@@ -1182,6 +1228,8 @@ def main():
             print(show(board))
             return
         now = time.time()
+        for i in [i for i, t in banned.items() if now > t]:
+            del banned[i]
         # 巨石觸發最優先：每輪一開始就把所有充滿的藍巨石各拖到一顆紅巨石（回合高時王前搖短，要快）
         fired, acts, critical = wb.step(img, board, fresh, banned, now, allow_trigger=not args.basic)
         has_empty = any(d[0] == "empty" for d in board.values())
@@ -1221,7 +1269,7 @@ def main():
                     last_sword = now
                     acts.append(f"魔劍主人 {label(board[m])}")
                     c.sleep(0.3)
-                    board = clf.read_board(c.screencap())
+                    board, fresh = merge_board_reads(clf.read_board(c.screencap()), seen, stable, time.time())
                     keepers, fodder, need = split_board(board)
             # 魔劍本身不花 SP，但骰子消失後補位要召喚（費用越來越高）。
             # 實測前期一直清 1 點骰，SP 被補位吃光、盤面清空 → 盤沒滿時只砍 2 點以上（減半不會消失）
@@ -1254,8 +1302,6 @@ def main():
                     banned[la] = now + 3
                     acts.append(f"格 {lb} 沒反應，暫停 15 秒")
                 last_move = None
-            for i in [i for i, t in banned.items() if now > t]:
-                del banned[i]
             ban = set(banned) | fired
             usable = fodder - ban
             move = (move or plan_transfer_layout(board, usable, keepers) or plan_joker(board, usable, need, ban)

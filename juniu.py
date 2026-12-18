@@ -60,7 +60,7 @@ class _NullWatchdog:
     def __init__(self, log=print):
         self.log = log
 
-    def tick(self, img, in_battle_now):
+    def tick(self, img, in_battle_now, defer_slow=False):
         pass
 
     def summary(self):
@@ -179,6 +179,7 @@ def main(argv=None):
     ticks, health_at = 0, time.time()
     off = 0                # 連續幾張不是對戰畫面
     paused_at = 0.0
+    critical = False
     wb = B.WaveBossTracker(fmt_cell=cell_zh)
     # --- 維持期 ---
     maint = False          # 是不是維持期
@@ -212,8 +213,8 @@ def main(argv=None):
         ticks += 1
         inb = B.in_battle(img)
         if wd is not None:
-            wd.tick(img, inb)               # 斷線／當機恢復（需要時會在裡面阻塞處理）
-        if not args.dry and time.time() - health_at >= B.HEALTH_EVERY:
+            wd.tick(img, inb, defer_slow=critical)            # 斷線／當機恢復（騎士／等 boss 關鍵期延後慢探測）
+        if not args.dry and not critical and time.time() - health_at >= B.HEALTH_EVERY:
             health_at = B.health(ticks, health_at, B.ERRORS)
             if wd is not None and not hasattr(B, "WD"):    # bot.health 沒印恢復摘要時自己補一行
                 print(stamp(), "斷線恢復：" + wd.summary(), flush=True)
@@ -269,6 +270,8 @@ def main(argv=None):
             return
         last_board = dict(board)
         now = time.time()
+        for i in [i for i, t in banned.items() if now > t]:
+            del banned[i]
 
         # ---- 維持期進出 ----
         if maint:
@@ -342,8 +345,6 @@ def main(argv=None):
                     banned[la] = now + 3
                     acts.append(f"{cell_zh(lb)}沒反應，暫停 15 秒")
                 last_move = None
-            for i in [i for i, t in banned.items() if now > t]:
-                del banned[i]
             ban = set(banned) | fired
             usable = fodder - ban
             move = (B.plan_joker(board, usable, need, ban)

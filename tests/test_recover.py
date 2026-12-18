@@ -220,9 +220,20 @@ def t_no_false_freeze():
     check("非對戰靜止畫面不判凍結", wd.n_game == 0 and wd.n_ld == 0)
 
 
+def t_defer_slow_in_critical():
+    clk, be, logs, wd = make()
+    clk.t += 65                                        # 超過 PROBE_EVERY（60 秒）
+    wd.tick(frame(1), True, defer_slow=True)           # 騎士關鍵期：延後慢探測
+    check("關鍵期延後 adb 定期探測", "probe" not in be.calls)
+    clk.t += 1
+    wd.tick(frame(2), True, defer_slow=False)          # 關鍵期結束：立刻補做探測
+    check("關鍵期結束後立即補做探測", "probe" in be.calls)
+
+
 if __name__ == "__main__":
     for f in (t_freeze_adb_alive, t_freeze_adb_dead, t_adb_three_fails, t_ld_not_running, t_limit,
               t_away, t_no_false_freeze, t_freeze_capture_stuck, t_launch_retry,
-              t_mem_restart_outside_battle, t_mem_below_limit, t_mem_no_base_before_battle):
+              t_mem_restart_outside_battle, t_mem_below_limit, t_mem_no_base_before_battle,
+              t_defer_slow_in_critical):
         f()
     print("全部通過")

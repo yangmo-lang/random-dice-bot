@@ -67,14 +67,14 @@ def edge_feature(crop):
 def is_blocked(crop):
     """被深色方塊（敵人技能）蓋住。充好電的巨石是深藍，不算。"""
     inner = crop[10:-10, 10:-10]
-    return float(inner.mean()) < 70 and float(inner[:, :, 1].mean()) < 45
+    return int(inner.sum()) < 70 * inner.size and int(inner[:, :, 1].sum()) < 45 * inner[:, :, 1].size
 
 
 def is_charged(crop):
     """藍巨石充滿電時底色變深藍。"""
     x = crop[8:-8, 8:-8]
     r, b = x[:, :, 0], x[:, :, 2]
-    return float(((r < 60) & (b > 60) & (b < 170)).mean()) >= 0.22
+    return int(((r < 60) & (b > 60) & (b < 170)).sum()) >= 0.22 * r.size
 
 
 def boulder_color(crop, charged=None):
@@ -163,14 +163,15 @@ class Classifier:
     @staticmethod
     def _quick_empty(crop):
         """空格內部幾乎單色而且偏暗（剛放完電的藍巨石一片單色但很亮，不算空格）。
-        先看亮度（便宜）再看標準差，亮格直接短路。"""
+        先看亮度（便宜）再看標準差，亮格直接短路，同時回傳 (結果或 None, 亮度平均) 供 is_blocked 重用。"""
         inner = crop[10:-10, 10:-10]
-        if float(inner.mean()) < 110:
+        mean = int(inner.sum()) / inner.size
+        if mean < 110:
             if inner.astype(np.float32).std(axis=(0, 1)).mean() < 25:
-                return ("blocked", 0) if is_blocked(crop) else ("empty", 0)
-        return None
+                return (("blocked", 0) if is_blocked(crop) else ("empty", 0)), mean
+        return None, mean
 
-    def _predict_from_scores(self, crop, d):
+    def _predict_from_scores(self, crop, d, inner_mean=None):
         """由模板相似度向量 d 決定 (name, pip, charged_flag)。"""
         j0 = int(np.argmax(d))
         name = self.y[j0][0]
@@ -179,7 +180,7 @@ class Classifier:
             return ("unknown", 0, None)
         if name == "empty":
             return ("empty", 0, None)
-        if is_blocked(crop):
+        if (inner_mean is None or inner_mean < 70) and is_blocked(crop):
             return ("blocked", 0, None)
         charged = is_charged(crop) if name == "boulder" else None
         if charged and self._charged_mat is not None:
@@ -221,10 +222,10 @@ class Classifier:
 
     def predict(self, crop):
         """種類用模板最近鄰；點數 7（星星）看模板，其餘數點位。"""
-        quick = self._quick_empty(crop)
+        quick, mean = self._quick_empty(crop)
         if quick is not None:
             return quick
-        name, n, _ = self._predict_from_scores(crop, self.X @ feature(crop))
+        name, n, _ = self._predict_from_scores(crop, self.X @ feature(crop), inner_mean=mean)
         return (name, n)
 
     def read_board(self, img, idxs=None):
@@ -247,7 +248,7 @@ class Classifier:
                 if not (sub > hi).any() and not (sub < lo).any():
                     board[i] = hit[3]
                     continue
-            quick = self._quick_empty(crop)
+            quick, mean = self._quick_empty(crop)
             if quick is not None:
                 res = (quick[0], quick[1], None)
                 board[i] = res
@@ -256,11 +257,11 @@ class Classifier:
                                  np.minimum(s16 + CACHE_TOL, 255).astype(np.uint8),
                                  CACHE_TOL, res)
                 continue
-            pending.append((i, y, sub, crop, feature(crop)))
+            pending.append((i, y, sub, crop, mean, feature(crop)))
         if pending:
-            D = self.X @ np.stack([p[4] for p in pending]).T   # (N_tpl, M) 單次 SGEMM
-            for idx, (i, y, sub, crop, _) in enumerate(pending):
-                name, pip, charged = self._predict_from_scores(crop, D[:, idx])
+            D = self.X @ np.stack([p[5] for p in pending]).T   # (N_tpl, M) 單次 SGEMM
+            for idx, (i, y, sub, crop, mean, _) in enumerate(pending):
+                name, pip, charged = self._predict_from_scores(crop, D[:, idx], inner_mean=mean)
                 color = boulder_color(crop, charged=charged) if name == "boulder" else None
                 res = (name, pip, color)
                 board[i] = res

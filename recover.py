@@ -44,6 +44,9 @@ GAME_PKG = "com.percent.royaldice"
 class Backend:
     """真的去碰雷電／adb 的函式都集中在這裡，測試時換成假的。"""
 
+    def __init__(self):
+        self._ld_procs = []   # 快取 Ld9BoxHeadless.exe 行程，免得每 60 秒掃描全系統 350 個行程（~500 ms）
+
     def adb_alive(self, timeout=PROBE_TIMEOUT):
         try:
             return b"ok" in c._service("shell:echo ok", timeout=timeout)
@@ -73,10 +76,12 @@ class Backend:
             return True      # 查不到就當作在跑，免得誤殺
 
     def ld_quit(self):
+        self._ld_procs = []
         subprocess.run([c.LDCONSOLE, "quit", "--index", str(c.LD_INDEX)],
                        capture_output=True, timeout=60, creationflags=c.NOWIN)
 
     def ld_launch(self):
+        self._ld_procs = []
         subprocess.run([c.LDCONSOLE, "launch", "--index", str(c.LD_INDEX)],
                        capture_output=True, timeout=60, creationflags=c.NOWIN)
 
@@ -104,13 +109,22 @@ class Backend:
         """雷電模擬器主機程序（Ld9BoxHeadless.exe）的私有記憶體（MB）；量不到回 None。"""
         try:
             import psutil
+            alive = []
+            for p in self._ld_procs:
+                try:
+                    if p.is_running() and p.name() == "Ld9BoxHeadless.exe":
+                        alive.append(p)
+                except (psutil.Error, OSError):
+                    pass
+            if not alive:
+                alive = [p for p in psutil.process_iter(["name"]) if p.info["name"] == "Ld9BoxHeadless.exe"]
+            self._ld_procs = alive
             n = 0
-            for p in psutil.process_iter(["name"]):
-                if p.info["name"] == "Ld9BoxHeadless.exe":
-                    try:
-                        n += p.memory_info().private
-                    except (psutil.Error, OSError):
-                        pass
+            for p in alive:
+                try:
+                    n += p.memory_info().private
+                except (psutil.Error, OSError):
+                    pass
             return n / 2**20 if n else None
         except Exception:
             return None
@@ -149,7 +163,7 @@ class Watchdog:
                 f"adb 無回應 {self.n_adb}、重抓視窗 {self.n_cap}{base}")
 
     # ---- 主入口 ----
-    def tick(self, img, in_battle_now):
+    def tick(self, img, in_battle_now, defer_slow=False):
         t = self.now()
         h = hash(img[::8, ::8].tobytes()) if img is not None else None
         if h != self.last_hash:
@@ -175,6 +189,10 @@ class Watchdog:
                 self.log("adb 無回應：重開雷電")
                 self.restart_ld("畫面凍結且 adb 無回應")
             return
+        # 5. 離開對戰計時先更新；騎士／等 boss 關鍵期（defer_slow）延後非緊急的慢探測（ldconsole／adb／記憶體）
+        self.off_since = None if in_battle_now else (self.off_since or t)
+        if defer_slow:
+            return
         # 2./3. adb 探測與雷電是否在跑
         if t >= self.next_probe:
             self.next_probe = t + PROBE_EVERY
@@ -192,7 +210,6 @@ class Watchdog:
                     self.restart_ld(f"adb 連續 {self.fails} 次無回應")
                     return
         # 5. 記憶體
-        self.off_since = None if in_battle_now else (self.off_since or t)
         if MEM_RESTART and self._check_mem(t, in_battle_now):
             return
         # 4. 前景

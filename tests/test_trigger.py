@@ -68,7 +68,26 @@ def t_not_seen_waits():
     check("那格沒讀到就先不判", 1 in tw.pending and not tw.fails.get(1))
 
 
+def t_expired_banned_dict_ignored():
+    """維持期等情境下，banned 字典裡已過期的封鎖格不應擋住巨石觸發。"""
+    import numpy as np
+    wb = B.WaveBossTracker()
+    img = np.zeros((960, 540, 3), np.uint8)
+    old_field, old_drag = B.field, B.c.drag_cell
+    drags = []
+    B.field = lambda im: (True, True, False)
+    B.c.drag_cell = lambda a, b, ms=250: drags.append((a, b))
+    old_kh = B.KNIGHT_HOLD
+    B.KNIGHT_HOLD = False
+    try:
+        wb.step(img, board("charged"), FRESH, {1: 5.0}, now=10.0)   # 格 1 封鎖已於 t=5 過期
+        check("banned 過期後不再擋巨石觸發", len(drags) == 1 and drags[0][0] == 1)
+    finally:
+        B.field, B.c.drag_cell, B.KNIGHT_HOLD = old_field, old_drag, old_kh
+
+
 if __name__ == "__main__":
-    for f in (t_two_fails_ban, t_success_resets, t_swap_is_success, t_stale_ignored, t_not_seen_waits):
+    for f in (t_two_fails_ban, t_success_resets, t_swap_is_success, t_stale_ignored, t_not_seen_waits,
+              t_expired_banned_dict_ignored):
         f()
     print("全部通過")
