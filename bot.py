@@ -1142,7 +1142,7 @@ class WaveBossTracker:
             self.wave_n = self.wave_n + 1 if wr == self.wave_raw else 1
             self.wave_raw = wr
             late = self.is_late
-            keep = BOSS_KEEP_LATE if (late or self.knight_next) else BOSS_KEEP_CHARGED
+            keep = BOSS_KEEP_LATE if (late or self.knight_next or wave_no == 44) else BOSS_KEEP_CHARGED
             # 連 2 張才換狀態；但「boss 前一回合 → boss 回合」看的是右上卡牌（每張都一樣、很穩），1 張就換：
             # 騎士在回合一開始就出生、約 1 秒轉盤面，多等一張（0.5–0.8 秒）就來不及（2026-12-18 mon4 第 15 回合）
             if (self.wave_n >= 2 or (wr == "boss" and self.wave_state == "pre")) and wr != self.wave_state:
@@ -1151,7 +1151,7 @@ class WaveBossTracker:
                     self.knight_next = bool(k_gray) or (
                         wave_no + 1 in KNIGHT_WAVES if wave_no is not None
                         else self.boss_count + 1 in KNIGHT_BOSS_NO and not late)
-                    keep = BOSS_KEEP_LATE if (late or self.knight_next) else BOSS_KEEP_CHARGED
+                    keep = BOSS_KEEP_LATE if (late or self.knight_next or wave_no == 44) else BOSS_KEEP_CHARGED
                     self.boss_shots = 0
                     self.boss_fired_at = 0.0
                     acts.append(f"boss 快到了：留 {keep} 顆充滿的藍巨石")
@@ -1190,6 +1190,11 @@ class WaveBossTracker:
                     # 備援：若跳幀錯過左下出生點，或隊友上路王走到共用轉角（0.5s 即可介入，搶在 4500+ 1.0s 前搖前秒王）
                     self.boss_seen = now
                     why = "boss 現身左路"
+                elif (white_zones(img)["exit"] > WHITE_ON
+                      or (z.get("exit", 0) > 600 and not wave_banner(img) and now - self.boss_since >= 2.0)):
+                    # 緊急備援：中途開跑／短暫重連或 300% 高速王已現身出口（血量白字不受淡出橫幅影響；背景差等 2 秒橫幅全消）
+                    self.boss_seen = now
+                    why = "boss 現身出口"
                 elif now - self.boss_since > BOSS_FALLBACK:
                     why = "逾時"
                 if why:
@@ -1556,15 +1561,18 @@ def sword_phase(board, keepers=None):
     return len(keepers) >= SWORD_FROM
 
 
-def only_swords_left(board, fodder=None):
-    """除了魔劍以外全部排好（錯位的只剩魔劍）。"""
-    if fodder is None:
-        fodder = split_board(board)[1]
-    return bool(fodder) and all(board[i][0] == "sword" for i in fodder)
+def only_swords_left(board, fodder=None, keepers=None):
+    """除了魔劍以外全部排好（盤面 15 格皆已辨識且無空格／unknown／blocked，其餘全是 keepers，錯位的只剩魔劍）。"""
+    if keepers is None or fodder is None:
+        k2, f2, _ = split_board(board)
+        keepers = k2 if keepers is None else keepers
+        fodder = f2 if fodder is None else fodder
+    return (bool(fodder) and len(keepers) + len(fodder) == len(board)
+            and all(board[i][0] == "sword" for i in fodder))
 
 
 def kept_swords(board, keepers=None, fodder=None):
-    if not sword_phase(board, keepers) or only_swords_left(board, fodder):
+    if not sword_phase(board, keepers) or only_swords_left(board, fodder, keepers):
         return set()
     # 優先留 1 點的魔劍當「按魔劍鈕用」；若場上沒有 1 點魔劍，保底留 1 顆 2 點魔劍免得把最後一把魔劍合掉／分解掉
     ss = sorted((i for i, d in board.items() if d[0] == "sword" and d[1] == 1))
@@ -1579,7 +1587,7 @@ def pick_sword_victim(board, fodder, keepers=None, all_fodder=None):
         k2, f2, _ = split_board(board)
         keepers = k2 if keepers is None else keepers
         all_fodder = f2 if all_fodder is None else all_fodder
-    if only_swords_left(board, all_fodder):   # 其他都排好了 → 魔劍自己當主人，點數減半到 1 點後消失
+    if only_swords_left(board, all_fodder, keepers):   # 其他都排好了 → 魔劍自己當主人，點數減半到 1 點後消失
         return min(fodder, key=lambda i: board[i][1], default=None)   # fodder 可能被這輪觸發的格子扣光
     skip = kept_transfers(board, keepers) | kept_swords(board, keepers, all_fodder) | kept_red_boulders(board) | kept_blue_boulders(board)
     cand = [i for i in fodder if i not in skip

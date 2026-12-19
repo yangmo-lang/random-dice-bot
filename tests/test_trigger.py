@@ -1083,6 +1083,38 @@ def t_melody_deck_and_farm():
             B.wave_number = lambda im: 5
             wb_50.update_wave(img_z, 400.0)
             check("46–110 回合 cb=2 單幀誤讀 wave=5 時 is_late 鎖定不退回 False", wb_50.is_late)
+
+            # 15. only_swords_left 遇空格或特效 unknown 時絕不解除唯一魔劍保護（防誤殺／誤分解魔劍）
+            bs_unk = {i: ("warp", 7, None) if B.WANT[i] == "warp" else ("boulder", 7, "red") for i in range(15)}
+            bs_unk[12] = ("unknown", 0, None)    # 特效蓋住一格
+            bs_unk[14] = ("sword", 1, None)      # 場上唯一魔劍
+            ks_u, fs_u, _ = B.split_board(bs_unk)
+            check("盤面有 unknown 時 only_swords_left 為 False 且保留唯一魔劍",
+                  not B.only_swords_left(bs_unk, fs_u, ks_u) and 14 in B.kept_swords(bs_unk, ks_u, fs_u))
+            check("盤面有 unknown 時 pick_sword_victim 不會讓唯一魔劍自殺",
+                  B.pick_sword_victim(bs_unk, fs_u, ks_u, fs_u) is None)
+            bs_unk[12] = ("boulder", 7, "blue")  # 15 格全明朗只剩魔劍：才允許收尾自砍
+            ks_f, fs_f, _ = B.split_board(bs_unk)
+            check("15 格全明朗僅剩魔劍時 only_swords_left 為 True 並自砍收尾",
+                  B.only_swords_left(bs_unk, fs_f, ks_f) and B.pick_sword_victim(bs_unk, fs_f, ks_f, fs_f) == 14)
+
+            # 16. 第 44 回合（第 1 波雙王 45 回合前）自動留 4 顆滿藍；高速王已到出口時即使 boss_out=False 也立刻保命開火
+            wb_44 = B.WaveBossTracker()
+            B.card_bonus = lambda im: 1
+            B.boss_info = lambda im, **k: (3, False, False)
+            B.wave_number = lambda im: 44
+            B.late_mode = lambda im: False
+            wb_44.update_wave(img_z, 500.0)
+            _, hold44, _, keep44 = wb_44.update_wave(img_z, 500.2)
+            check("第 44 回合（雙王 45 前）自動留 BOSS_KEEP_LATE (4) 顆滿藍", hold44 and keep44 == 4)
+            img_noban = np.full((960, 540, 3), 120, np.uint8)
+            wb_44.wave_state, wb_44.boss_out, wb_44.boss_since = "boss", False, 510.0
+            B.path_zones = lambda im: {"top": 0, "bottom": 0, "warp": 0, "own_left": 0, "left": 0, "band": 100, "exit": 900}
+            B.wave_number = lambda im: 45
+            wb_44.update_wave(img_noban, 510.8)   # 0.8s 內淡出橫幅不誤觸發
+            check("0.8s 內淡出橫幅造成 exit 背景差不誤切 boss_out", not wb_44.boss_out)
+            wb_44.update_wave(img_noban, 512.1)   # 滿 2.0s 橫幅全消仍為 exit > 600：立刻觸發
+            check("高速王／中途開跑王現身出口（≥2.0s 或白字血量）立刻切 boss_out=True 不空等 15 秒", wb_44.boss_out)
         finally:
             B.c.ROWS_Y[:] = old_rows
             B.field, B.path_zones, B.c.drag_cell = old_f, old_pz, old_d
