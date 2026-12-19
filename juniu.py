@@ -399,10 +399,11 @@ def main(argv=None):
                 last_full = now
                 print(stamp(), "版面排好，進入維持期", flush=True)
 
-        # 巨石觸發最優先：滿藍 → 紅巨石（維持期啟用 single_red，固定只打同一顆紅巨石並追蹤換位，其餘紅巨石完全不動）
-        single_red = maint and MAINT_SINGLE_RED
+        # 巨石觸發最優先：滿藍 → 紅巨石
+        # 維持期小怪／留藍回合啟用 single_red 保護其餘紅巨石不動；Boss 回合解除單紅改多紅並行爆發，讓王連技能都放不出來就秒殺
         if wave_done is not None:
             acts, hold, boss_wave, keep = wave_done
+            single_red = maint and MAINT_SINGLE_RED and not boss_wave
             fired, trig_acts = wb.trigger_boulders(img, board, fresh, banned, now, hold, boss_wave, keep,
                                                    allow_trigger=True, single_red=single_red)
             if trig_acts:
@@ -410,8 +411,13 @@ def main(argv=None):
             critical = (boss_wave and (not wb.boss_out or wb.boss_active)) or (hold and (wb.knight_next or wb.is_late))
             record_late(img, now, wb.wave_state, async_save=True, is_late=wb.is_late)
         else:
-            fired, acts, critical = wb.step(img, board, fresh, banned, now,
-                                            allow_trigger=True, single_red=single_red)
+            acts, hold, boss_wave, keep = wb.update_wave(img, now)
+            single_red = maint and MAINT_SINGLE_RED and not boss_wave
+            fired, trig_acts = wb.trigger_boulders(img, board, fresh, banned, now, hold, boss_wave, keep,
+                                                   allow_trigger=True, single_red=single_red)
+            if trig_acts:
+                acts.extend(trig_acts)
+            critical = (boss_wave and (not wb.boss_out or wb.boss_active)) or (hold and (wb.knight_next or wb.is_late))
             record_late(img, now, wb.wave_state, async_save=True, is_late=wb.is_late)
         if not maint:
             has_empty = any(d[0] == "empty" for d in board.values())
@@ -569,8 +575,8 @@ def main(argv=None):
         busy = any(not a.startswith("升級") for a in acts)
         idle = 0 if busy else idle + 1
         cap = B.IDLE_MAX_BOULDER if B.BOULDER_TRIGGER else B.IDLE_MAX
-        if wb.waiting_boss() or wb.boss_active:
-            time.sleep(0.05)       # 等 boss 露頭或 Boss 在場（含等進扭曲圈／單紅連發）：20 FPS 緊盯
+        if wb.waiting_boss() or wb.wave_state == "boss":
+            time.sleep(0.05)       # 王回合全程 20 FPS 緊盯（含等露頭、雙王第 1／2 隻空檔與進扭曲圈爆發），絕不睡 0.8s 錯過王
         elif critical:
             time.sleep(0.15)       # boss 還沒死或下一隻是騎士的前一回合：看得很勤
         elif wb.anchor_pending:

@@ -707,6 +707,69 @@ def t_seven_star_not_misread_as_one():
         check("真實 1 星巨石不被誤判成 7 星", clf.predict(cr1) == ("boulder", 1))
 
 
+def t_boss_parallel_burst_and_double_boss_reset():
+    """驗證王波多紅並行爆發與 45+ 雙王第 2 隻重置：
+    1. 45+ 雙王進扭曲圈（warp >= BOSS_WARP_PX=950）：單輪並行連發 BOSS_LATE_BURST_CAP (3) 發，保留其餘滿藍給第 2 隻；
+    2. 第 1 隻清完（on_field=False）後自動重置 boss_seen，第 2 隻在圈外出生時同樣保留 BOSS_WARP_RESERVE (3) 顆，
+       一進扭曲圈立刻並行連發 3 發秒殺；
+    3. 前期（<45 回合，如第 15 回合騎士）單王不限發數，所有滿藍單輪並行一次全灌。"""
+    import numpy as np
+    img = np.zeros((960, 540, 3), np.uint8)
+    old_rows = list(B.c.ROWS_Y)
+    B.c.force_layout("coop")
+    old_field, old_pz, old_drag = B.field, B.path_zones, B.c.drag_cell
+    drags = []
+    B.c.drag_cell = lambda a, b_, ms=250: drags.append((a, b_))
+    try:
+        # 6 顆 7 星滿藍（0..5）＋ 6 顆 7 星紅（6..11）
+        b = {i: ("warp", 7, None) for i in range(15)}
+        for i in range(6):
+            b[i] = ("boulder", 7, "charged")
+        for i in range(6, 12):
+            b[i] = ("boulder", 7, "red")
+
+        # 1. 45+ 雙王：第 1 隻已進扭曲圈（warp=1000 >= 950）→ 單輪並行連發 3 發（不鎖成單發，也保留 3 顆給第 2 隻）
+        wb = B.WaveBossTracker()
+        wb.is_late, wb.wave_state, wb.boss_out, wb.boss_seen = True, "boss", True, 10.0
+        B.field = lambda im, **k: (True, True, False)
+        B.path_zones = lambda im: {"top": 100, "bottom": 1800, "warp": 1000, "own_left": 2500, "left": 2600, "band": 100, "exit": 100}
+        wb.trigger_boulders(img, b, FRESH, {}, 10.4, hold=False, boss_wave=True, keep=4, single_red=False)
+        check("45+ 雙王進扭曲圈單輪並行連發 BOSS_LATE_BURST_CAP (3) 發", len(drags) == B.BOSS_LATE_BURST_CAP)
+        check("並行連發打在不同紅巨石上（不卡單紅等待）", len({r for _, r in drags}) == B.BOSS_LATE_BURST_CAP)
+
+        # 2. 第 1 隻死掉（on_field=False）→ boss_seen 重置為 None
+        B.field = lambda im, **k: (False, False, False)
+        wb.trigger_boulders(img, b, FRESH, {}, 11.0, hold=False, boss_wave=True, keep=4, single_red=False)
+        check("雙王第 1 隻清掉後重置 boss_seen", wb.boss_seen is None)
+
+        # 第 2 隻剛在傳送門圈外出生（warp=650 < 950），盤上剩 3 顆滿藍（3,4,5）→ 保留 3 顆不浪費在圈外
+        drags.clear()
+        for i in range(3):
+            b[i] = ("boulder", 7, "blue")
+        B.field = lambda im, **k: (True, False, False)
+        B.path_zones = lambda im: {"top": 100, "bottom": 1200, "warp": 650, "own_left": 1400, "left": 1500, "band": 100, "exit": 100}
+        wb.trigger_boulders(img, b, FRESH, {}, 13.5, hold=False, boss_wave=True, keep=4, single_red=False)
+        check("雙王第 2 隻圈外出生重新記錄 boss_seen 並保留 3 顆滿藍", wb.boss_seen == 13.5 and len(drags) == 0)
+
+        # 0.4 秒後第 2 隻踏進扭曲圈（warp=1050 >= 950）→ 剩餘 3 顆瞬間並行連發秒殺
+        B.path_zones = lambda im: {"top": 100, "bottom": 1800, "warp": 1050, "own_left": 2400, "left": 2500, "band": 100, "exit": 100}
+        wb.trigger_boulders(img, b, FRESH, {}, 13.9, hold=False, boss_wave=True, keep=4, single_red=False)
+        check("雙王第 2 隻一碰扭曲圈立刻並行連發 3 發秒殺", len(drags) == 3 and {src for src, _ in drags} == {3, 4, 5})
+
+        # 3. 前期單王（如第 15 回合騎士，is_late=False）→ 5 顆滿藍單輪並行一次全灌不限發數
+        drags.clear()
+        for i in range(5):
+            b[i] = ("boulder", 5, "charged")
+        b[5] = ("boulder", 5, "blue")
+        wb_early = B.WaveBossTracker()
+        wb_early.is_late, wb_early.wave_state, wb_early.boss_out, wb_early.boss_seen = False, "boss", True, 20.0
+        wb_early.trigger_boulders(img, b, FRESH, {}, 20.1, hold=False, boss_wave=True, keep=4, single_red=False)
+        check("前期單王（如騎士）所有 5 顆滿藍單輪並行全灌", len(drags) == 5)
+    finally:
+        B.c.ROWS_Y[:] = old_rows
+        B.field, B.path_zones, B.c.drag_cell = old_field, old_pz, old_drag
+
+
 if __name__ == "__main__":
     for f in (t_two_fails_ban, t_success_resets, t_swap_is_success, t_stale_ignored, t_not_seen_waits,
               t_expired_banned_dict_ignored, t_high_pip_blue_first,
@@ -714,6 +777,7 @@ if __name__ == "__main__":
               t_stable_anti_leak_and_red_protection, t_single_red_anchor_tracking,
               t_wave111_and_boss_warp_reserve, t_five_digit_wave_support,
               t_sword_merge_decompose_rules, t_similar_layout_and_trigger_safeguards,
-              t_coop_flow_fixes, t_seven_star_not_misread_as_one):
+              t_coop_flow_fixes, t_seven_star_not_misread_as_one,
+              t_boss_parallel_burst_and_double_boss_reset):
         f()
     print("全部通過")

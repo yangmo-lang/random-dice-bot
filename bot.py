@@ -80,14 +80,15 @@ MINION_WARP_GAP = 0.5     # 維持期單紅模式：小怪在扭曲內（未快�
 ANCHOR_SETTLE_MAX = 0.45  # 單紅模式觸發後，最多等幾秒讓畫面反映 50% 換位／放電結果（> TRIG_CHECK 0.40）
 BOSS_HOLD_ALL = True    # 每隻 boss 都留：boss 前一回合起留充滿藍巨石，boss 一出生立刻全灌死
 BOSS_LIT_DELTA = 25      # boss 圖示比前一回合亮這麼多 = boss 出場了
-BOSS_SPAWN_PX = 750      # 左上／左下出生區跟背景差這麼多像素 = boss 剛露頭（沒怪 ≤210，剛露頭 ≥840）
-BOSS_WARP_PX = 1200      # 左邊 y410–735＋橫路 x95–380 差這麼多（小怪扭曲範圍判定用）
+BOSS_SPAWN_PX = 500      # 左下出生區跟背景差這麼多像素 = boss 剛露頭（沒怪 ≤330，剛露頭 ≥840；降門檻提前 1–2 幀反應）
+BOSS_WARP_PX = 950       # 扭曲範圍門檻（3 顆 7 星扭曲光圈底噪 ≤667，王一碰圈邊 ≥950 立刻全速秒殺）
 BOSS_GONE_PX = 1500     # boss 出生後左邊路線差異低於這個（加上橫路、出口也沒怪）= boss 沒了
 BOSS_FALLBACK = 15.0     # boss 回合開始幾秒還沒偵測到出場，就當作出來了（練習模式沒有背景圖）
 BOSS_KEEP_CHARGED = 2   # boss 前一回合留幾顆充滿的藍巨石（依場上藍總數動態封頂，至少留藍清小怪）
 BOSS_KEEP_LATE = 4      # 45 回合後雙 boss：最多留 4 顆（至少留 1–2 顆清小怪，快漏怪時解除保留）
-BOSS_WARP_RESERVE = 2   # 45+ 雙王出生在左下傳送門（扭曲圈外，單發只打 57.5% 打不死）：進扭曲圈前至少留幾顆滿藍，進圈瞬間 107% 一發秒
-BOSS_WARP_WAIT = 1.5    # 最多保留幾秒就強制全放（避免沒走到扭曲區時卡住）
+BOSS_WARP_RESERVE = 3   # 45+ 雙王出生在左下傳送門（圈外單發 57.5% 打不死）：進圈前保留 3 顆滿藍，一碰扭曲圈並行 3 發直接秒
+BOSS_WARP_WAIT = 0.9    # 進扭曲圈最多等 0.9 秒就強制全放（王從傳送門踏進扭曲圈僅約 0.4 秒，絕不等到王放技能）
+BOSS_LATE_BURST_CAP = 3 # 45+ 雙王單輪並行連發上限（3 發 ~0.35 秒秒掉第 1 隻並留彈給第 2 隻；若沒死 50ms 後立刻再補 3 發）
 BOSS_SHOT_SETTLE = 0.0  # 出生全灌模式不等結算緩衝（保留常數供測試／設定相容）
 KNIGHT_WAVES = (15,)    # 騎士在第幾回合（左上「回合 N」讀得到時用這個，比數 boss 準：中途開跑、出錯重來都不會亂）
 KNIGHT_BOSS_NO = (3,)   # 合作第幾隻 boss 是騎士（第 15 回合；2026-12-16 三場都一樣）
@@ -1165,8 +1166,14 @@ class WaveBossTracker:
         self.boss_active = bool(boss_wave and self.boss_out and on_field)
         if not on_field:
             self.out_since = None
+            if boss_wave and self.boss_out and self.is_late:
+                self.boss_seen = None   # 雙王第 1 隻清掉後重置，讓第 2 隻出生也能精準等 0.4 秒進扭曲圈秒殺
             if single_red and not blue_only and self.anchor_pair is not None:
                 self._resolve_anchor_red(board, fresh, set(), (), (), now, want_wait=False)
+        elif boss_wave and self.boss_out and self.boss_seen is None:
+            self.boss_seen = now        # 雙王第 2 隻露頭：記錄新出生時間
+        if not single_red:
+            self.anchor_pair = None     # 王波切回多紅並行連發時清掉舊單紅配對，回小怪波再重新鎖定
         if BOULDER_TRIGGER and allow_trigger and on_field:
             # 場上沒怪就先別放（使用者 2026-12-16：有怪再放巨石技能）
             # 來源藍巨石必須是這張圖真的看到充滿電；目標紅巨石若因剛射雷射粉紅閃光暫時 unknown，
@@ -1202,9 +1209,9 @@ class WaveBossTracker:
                 self.out_since = None
                 moves = []              # boss 回合、boss 還沒出來：全部留著，絕不空放
             elif boss_wave:
-                # boss 已出場：前期（血量低）立刻全灌；45+ 雙王血量數十億，剛在傳送門（扭曲圈外）單發只打 57.5% 打不死，
-                # 進扭曲圈（z["warp"] >= BOSS_WARP_PX）才 107% 一發秒殺 → 進圈前（最多 BOSS_WARP_WAIT 秒）保留
-                # BOSS_WARP_RESERVE 顆滿藍，避免把全盤滿藍浪費在圈外、等王踏進扭曲圈時沒藍可用而被獅子吼！
+                # boss 已出場：前期（血量低）立刻多紅並行全灌；45+ 雙王剛在傳送門（圈外單發 57.5% 打不死）先保留
+                # BOSS_WARP_RESERVE 顆滿藍，一碰扭曲圈（warp >= BOSS_WARP_PX）立刻並行連發秒殺（單輪最多 BOSS_LATE_BURST_CAP
+                # 發保留彈藥給第 2 隻，若未死 50ms 後下一幀立即續補），讓王連技能都放不出來就死。
                 self.out_since = None
                 if (self.is_late and BOSS_WARP_RESERVE > 0 and not leaking
                         and self.boss_seen is not None and now - self.boss_seen < BOSS_WARP_WAIT):
@@ -1214,6 +1221,8 @@ class WaveBossTracker:
                         charged = sum(1 for i, d in board.items()
                                       if i not in no_src and d[0] == "boulder" and d[2] == "charged")
                         moves = moves[:max(0, charged - BOSS_WARP_RESERVE)]
+                if self.is_late and not leaking and BOSS_LATE_BURST_CAP > 0:
+                    moves = moves[:BOSS_LATE_BURST_CAP]
                 if moves:
                     self.boss_fired_at = now
             elif in_warp or leaking:
@@ -1878,8 +1887,8 @@ def main():
         busy = any(not a.startswith("升級") for a in acts)
         idle = 0 if busy else idle + 1
         cap = IDLE_MAX_BOULDER if BOULDER_TRIGGER else IDLE_MAX
-        if wb.waiting_boss():
-            time.sleep(0.05)       # 等 boss 露頭：20 FPS 緊盯，一出生立刻全灌巨石
+        if wb.waiting_boss() or wb.wave_state == "boss":
+            time.sleep(0.05)       # 王回合全程 20 FPS 緊盯（含雙王第 1、2 隻間隔），絕不拉長休眠錯過出王
         elif critical:
             time.sleep(0.15)       # boss 還沒死或下一隻是騎士的前一回合：看得很勤
         elif not any(a.startswith("巨石觸發") for a in acts):   # 剛觸發過就馬上再看一次
