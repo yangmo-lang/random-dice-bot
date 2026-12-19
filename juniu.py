@@ -329,7 +329,7 @@ def main(argv=None):
             wrong_since.clear()
         if not maint:
             mode_before = list(c.ROWS_Y)
-            if not (c.ROWS_Y == c.ROWS_Y_COOP and B.card_bonus(img) is not None):
+            if not (c.ROWS_Y == c.ROWS_Y_COOP and (B.card_bonus(img) is not None or wb.is_late)):
                 c.set_layout(img)
             if c.ROWS_Y != mode_before:
                 print(f"盤面座標切換 → {c.ROWS_Y}", flush=True)

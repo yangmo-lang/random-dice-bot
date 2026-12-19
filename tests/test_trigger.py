@@ -982,7 +982,8 @@ def t_melody_deck_and_farm():
               B.ensure_melody_slot(bnm, knm, fnm) and fnm == {8} and len(knm) == 14)
         check("釋放格 8 後 pick_decompose 立即分解以重抽旋律", B.pick_decompose(bnm, fnm, knm, fnm) == 8)
 
-        # 9. 45+ 回合偶數 pre 波時 boss_critical() 為 False（不鎖死旋律刷藍／魔劍／分解／Watchdog），僅王波為 True
+        # 9. 45+ 回合偶數 pre 波時 boss_critical() 為 False（不鎖死旋律刷藍／魔劍／分解／Watchdog）；
+        #    45+ 雙王波全程（含第 1／2 隻王間隔）保持 True；前期單王波清完後恢復 False
         wb_c = B.WaveBossTracker()
         wb_c.is_late, wb_c.wave_state, wb_c.boss_out, wb_c.boss_active = True, "pre", True, False
         check("45+ 偶數 pre 波 boss_critical() 為 False（不鎖死旋律與監控）", not wb_c.boss_critical())
@@ -991,7 +992,9 @@ def t_melody_deck_and_farm():
         wb_c.boss_out, wb_c.boss_active = True, True
         check("王在場上激戰時 boss_critical() 為 True", wb_c.boss_critical())
         wb_c.boss_active = False
-        check("王已清完後 boss_critical() 恢復 False", not wb_c.boss_critical())
+        check("45+ 雙王第 1 隻清完等第 2 隻空檔 boss_critical() 維持 True", wb_c.boss_critical())
+        wb_c.is_late = False
+        check("前期單王已清完後 boss_critical() 恢復 False", not wb_c.boss_critical())
 
         # 10. TriggerWatch 單次失敗超過 TRIG_BAN*2（10 秒）自動過期，不再整場卡 soft_banned
         tw_e = B.TriggerWatch()
@@ -1039,6 +1042,12 @@ def t_melody_deck_and_farm():
                 b_l7[i] = ("boulder", 7, "red")
             wb_l7.trigger_boulders(img_z, b_l7, FRESH, {}, 200.05, hold=False, boss_wave=True, keep=4, single_red=False)
             check("45+ 雙王傳送門露頭當幀零延遲並行連發 3 發秒殺（保留 4 藍給第 2 隻）", len(drags_em) == 3)
+            # 第 1 隻在 0.33s 秒殺完畢，0.38s (<0.5s) 場上已空：絕不再對空場多灌 3 發浪費第 2 隻彈藥！
+            drags_em.clear()
+            B.field = lambda im, **k: (False, False, False)
+            wb_l7.trigger_boulders(img_z, b_l7, FRESH, {}, 200.38, hold=False, boss_wave=True, keep=4, single_red=False)
+            check("雙王第 1 隻秒殺後（<0.5s 場上已空）不對空場續灌並重置 boss_seen 留彈給第 2 隻",
+                  len(drags_em) == 0 and wb_l7.boss_seen is None and wb_l7.boss_critical())
 
             # 13. 前期第 4/14 回合就算圓點閃爍（white=2 < 3），依 wave_no % 5 == 4 仍穩判 pre 不亂跳
             wb_w4 = B.WaveBossTracker()

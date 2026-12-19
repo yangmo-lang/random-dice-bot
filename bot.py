@@ -1072,9 +1072,10 @@ class WaveBossTracker:
         return self.wave_state == "boss" and not self.boss_out
 
     def boss_critical(self):
-        """真正處於王波（等王出生或王仍在場上）：此時才暫停魔劍／分解／旋律／Watchdog 慢探測；
-        45+ 回合偶數 pre 小怪波只加密輪詢（critical），絕不鎖死旋律刷藍、排版恢復與監控。"""
-        return self.wave_state == "boss" and (not self.boss_out or self.boss_active)
+        """真正處於王波（等王出生、王仍在場上，或 45+ 雙王波全程含第 1／2 隻間隔）：
+        此時暫停魔劍／分解／旋律／Watchdog 慢探測，避免第 2 隻王露頭時被 300–850 ms 操作卡住；
+        45+ 回合偶數 pre 小怪波仍為 False，絕不鎖死旋律刷藍、排版恢復與監控。"""
+        return self.wave_state == "boss" and (not self.boss_out or self.boss_active or self.is_late)
 
     def update_wave(self, img, now):
         """更新回合／boss／騎士狀態機，回傳 (acts, hold, boss_wave, keep)。"""
@@ -1255,8 +1256,9 @@ class WaveBossTracker:
         on_field, in_warp, leaking = (
             field(img, need_leaking=hold or boss_wave or single_red) if BOULDER_TRIGGER else (False, False, False)
         )
-        if boss_wave and self.boss_out and self.boss_seen is not None and now - self.boss_seen < 0.5:
-            on_field = True         # 剛偵測到 boss 露頭那瞬間直接放，不被 field() 的 1500 門檻擋掉
+        if (boss_wave and self.boss_out and self.boss_seen is not None
+                and self.boss_fired_at < self.boss_seen and now - self.boss_seen < 0.5):
+            on_field = True         # 剛偵測到 boss 露頭且該王尚未開火：保證第一輪立刻放，開完火若已清場（on_field=False）絕不對空續灌浪費第 2 隻彈藥
         self.boss_active = bool(boss_wave and self.boss_out and on_field)
         if not on_field:
             self.out_since = None
@@ -1357,7 +1359,7 @@ class WaveBossTracker:
                                                  allow_trigger, blue_only=blue_only, single_red=single_red)
         if trig_acts:
             acts.extend(trig_acts)
-        critical = (boss_wave and (not self.boss_out or self.boss_active)) or (hold and (self.knight_next or self.is_late))
+        critical = self.boss_critical() or (hold and (self.knight_next or self.is_late))
         return fired, acts, critical
 
 
@@ -1827,7 +1829,7 @@ def main():
             stable.clear()                 # 連續讀數也作廢（換場後同一格可能剛好同樣讀數）
             last_move = decomp = sword_victim = None
         mode_before = list(c.ROWS_Y)
-        if not (c.ROWS_Y == c.ROWS_Y_COOP and card_bonus(img) is not None):
+        if not (c.ROWS_Y == c.ROWS_Y_COOP and (card_bonus(img) is not None or wb.is_late)):
             c.set_layout(img)
         if c.ROWS_Y != mode_before:
             print(f"盤面座標切換 → {c.ROWS_Y}", flush=True)
