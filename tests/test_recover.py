@@ -184,6 +184,16 @@ def t_freeze_capture_stuck():
           and wd.n_game == 0 and wd.n_ld == 0 and wd.n_cap == 1)
 
 
+def t_freeze_adb_moving_none():
+    clk, be, logs, wd = make()
+    run(clk, wd, 5)
+    be.moving = None
+    run(clk, wd, 35, frozen=True)
+    check("凍結但 adb 截圖暫時失敗（None）：只重抓視窗，絕不 force-stop 誤殺對局",
+          "reset_capture" in be.calls and not any("force-stop" in x for x in be.calls)
+          and wd.n_game == 0 and wd.n_ld == 0 and wd.n_cap == 1)
+
+
 def t_mem_restart_outside_battle():
     clk, be, logs, wd = make()
     run(clk, wd, 250)                               # 對戰 250 秒：滿 180 秒後記基準 2000
@@ -232,7 +242,7 @@ def t_defer_slow_in_critical():
 
 if __name__ == "__main__":
     for f in (t_freeze_adb_alive, t_freeze_adb_dead, t_adb_three_fails, t_ld_not_running, t_limit,
-              t_away, t_no_false_freeze, t_freeze_capture_stuck, t_launch_retry,
+              t_away, t_no_false_freeze, t_freeze_capture_stuck, t_freeze_adb_moving_none, t_launch_retry,
               t_mem_restart_outside_battle, t_mem_below_limit, t_mem_no_base_before_battle,
               t_defer_slow_in_critical):
         f()

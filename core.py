@@ -147,8 +147,13 @@ def screencap_raw():
     for k in range(3):
         try:
             n = _service_into("exec:screencap", _BUF)
+            if n < 16:
+                raise ValueError(f"截圖表頭不完整（{n} 位元組）")
             w, h, _ = struct.unpack("<III", bytes(_BUF[:12]))
-            data = np.frombuffer(_BUF, dtype=np.uint8, count=w * h * 4, offset=n - w * h * 4)
+            need = w * h * 4
+            if w < 100 or h < 100 or w > 4096 or h > 4096 or n < need + 12:
+                raise ValueError(f"截圖尺寸異常（{w}x{h}，收到 {n} 位元組）")
+            data = np.frombuffer(_BUF, dtype=np.uint8, count=need, offset=n - need)
             px = data.reshape(h, w, 4)[:, :, :3]
             return px.copy()
         except (OSError, ValueError, struct.error):

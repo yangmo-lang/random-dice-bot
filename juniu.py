@@ -269,7 +269,7 @@ def main(argv=None):
             n_ld_before = getattr(wd, "n_ld", 0)
             wd.tick(img, inb, defer_slow=critical and inb)    # 斷線／當機恢復（騎士／等 boss 關鍵期延後慢探測）
             if getattr(wd, "n_ld", 0) > n_ld_before:
-                B.lower_priority()   # 雷電剛被重開：立刻重套低優先＋E-core 綁核
+                B.lower_priority()   # 雷電剛被重開：重新確認宿主防干擾設定
         if not args.dry and not critical and time.time() - health_at >= B.HEALTH_EVERY:
             health_at = B.health(ticks, health_at, B.ERRORS)
             if wd is not None and not hasattr(B, "WD"):    # bot.health 沒印恢復摘要時自己補一行
@@ -325,6 +325,7 @@ def main(argv=None):
             if c.ROWS_Y != mode_before:
                 print(f"盤面座標切換 → {c.ROWS_Y}", flush=True)
                 seen.clear()
+                stable.clear()
                 maint, ok_since, last_board = False, None, None
                 last_ok.clear()
                 last_fired.clear()
@@ -496,7 +497,8 @@ def main(argv=None):
                         banned[v] = t_sw + 5.0                    # 該格點不掉（剛換位？）：暫時避開 5 秒
                         acts.append(f"魔劍清除 {B.label(board[v])}（{cell_zh(v)}）：選單沒關，已取消")
                     img = c.screencap()
-                    board, fresh = B.merge_board_reads(clf.read_board(img), seen, stable, time.time())
+                    now = time.time()
+                    board, fresh = B.merge_board_reads(clf.read_board(img), seen, stable, now)
                     last_board = dict(board)
                     has_empty = any(d[0] == "empty" for d in board.values())
                     keepers, fodder, need = B.split_board(board)

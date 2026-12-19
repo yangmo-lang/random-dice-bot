@@ -58,6 +58,7 @@ def cut(ref=None, timeout=6.0, out=0.0):
     while time.time() - t < timeout + out:
         if float(board_sig(c.screencap_fast()) @ ref) > 0.6:
             return time.time() - t
+        time.sleep(0.05)
     return None
 
 
@@ -77,9 +78,9 @@ _DIG_MT = [0.0, 0.0]  # (資料夾 mtime, 上次檢查時間)
 def _canvas(m, dx=0):
     c = np.zeros((10, 12), np.float32)
     h, w = m.shape
-    w = min(w, 10)
+    h, w = min(h, 10), min(w, 10)
     x0 = (12 - w) // 2 + dx
-    c[:h, x0:x0 + w] = m[:10, :w]
+    c[:h, x0:x0 + w] = m[:h, :w]
     c -= c.mean()
     return c.ravel() / (np.linalg.norm(c) + 1e-6)
 
@@ -171,9 +172,11 @@ def observe(img, board):
         if d[0] != "soul":
             _SEEN.pop(i, None)
             continue
-        digits, n = soul_count(img, i, save_unknown=now - _LAST_SAVE[0] > 20)   # 認不出的數字每 20 秒存一張等標註
+        can_save = now - _LAST_SAVE[0] > 20
+        digits, n = soul_count(img, i, save_unknown=can_save)   # 認不出的數字每 20 秒存一張等標註
         if n is None:
-            _LAST_SAVE[0] = now
+            if can_save and digits > 0:
+                _LAST_SAVE[0] = now
         else:
             _SEEN[i] = (digits, n, now)
 
@@ -303,6 +306,7 @@ def dupe(cell, delay=CUT_DELAY, log=print, board=None):
                + (f" 增加 {gain}" + (f"（{gain / removed:.2f} 倍）" if removed else "")))
         log("卡魂結果：" + msg)
         try:
+            os.makedirs(DIGIT_DIR, exist_ok=True)
             with open(os.path.join(DIGIT_DIR, "results.log"), "a", encoding="utf-8") as f:
                 f.write(msg + "\n")
         except OSError:

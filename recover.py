@@ -201,10 +201,17 @@ class Watchdog:
             self.log(f"畫面凍結超過 {int(t - self.last_change)} 秒，探測 adb")
             self.last_change = t
             if self.b.adb_alive():
-                if self.b.adb_moving():
+                moving = self.b.adb_moving()
+                if moving is True:
                     # 誤判保護：Android 畫面在動，只是視窗擷取拿到舊圖 → 重抓視窗，不要關遊戲（會掉整場）
                     self.n_cap += 1
                     self.log("adb 截圖畫面有在動：是視窗擷取卡住，重新抓雷電視窗（不關遊戲）")
+                    self.b.reset_capture()
+                    return
+                if moving is None:
+                    # adb 截圖暫時失敗無法確認是否當住 → 先重抓視窗，絕不誤殺進行中的對局
+                    self.n_cap += 1
+                    self.log("adb 截圖失敗，無法確認是否當住：先重抓雷電視窗（不關遊戲）")
                     self.b.reset_capture()
                     return
                 self.log("adb 有回應、畫面也不動：遊戲當住，強制關閉後重新叫起")

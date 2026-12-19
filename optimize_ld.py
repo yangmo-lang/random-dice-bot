@@ -1,7 +1,7 @@
 """雷電模擬器 9 省資源最佳化工具（兼顧順跑 Random Dice，支援一鍵還原）。
 
 用法：
-    python -X utf8 optimize_ld.py                       # 套用即時生效的優化（E-core 綁核＋Android 安全精簡）
+    python -X utf8 optimize_ld.py                       # 套用即時生效的優化（宿主防干擾＋Android 安全精簡）
     python -X utf8 optimize_ld.py --apply-config        # 另外修改雷電設定檔（需先關閉模擬器，或搭配 --restart）
     python -X utf8 optimize_ld.py --apply-config --restart
     python -X utf8 optimize_ld.py --restore             # 還原 Android 精簡與雷電設定檔（搭配 --restart 自動重開）
@@ -184,7 +184,7 @@ def main():
         return
 
     if _ld_running():
-        print("套用宿主 CPU 優先權與 E-core 綁定：" + B.lower_priority())
+        print("套用宿主防干擾設定：" + B.lower_priority())
         optimize_android()
     else:
         print("雷電目前沒在跑，跳過即時 Android 精簡（啟動後再跑一次即可）")

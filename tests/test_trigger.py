@@ -844,6 +844,22 @@ def t_anti_keeper_corruption():
     im_ban[385:415, 0:95] = 40       # 真正橫幅：左右全寬變暗
     check("全寬回合橫幅左右皆暗時 wave_banner 正確判 True", B.wave_banner(im_ban))
 
+    # 8. plan_transfer_layout 來源轉換不在 fodder（例如被封鎖或未連 2 幀穩定）時不拖曳；pick_master 排除 unknown
+    old_kt = B.KEEP_TRANSFERS
+    try:
+        B.KEEP_TRANSFERS = 1
+        bt = {i: ("empty", 0, None) for i in range(15)}
+        bt[0] = ("transfer", 4, None)   # 格 0 要 warp
+        bt[1] = ("warp", 2, None)       # 格 1 放錯的 warp 2
+        check("plan_transfer_layout 來源轉換不在 sure_usable 時不拖曳",
+              B.plan_transfer_layout(bt, {1}, set()) is None)
+        check("plan_transfer_layout 來源與目標都在 sure_usable 時正常調位",
+              B.plan_transfer_layout(bt, {0, 1}, set()) is not None)
+        bm = {i: ("unknown", 0, None) for i in range(15)}
+        check("pick_master 全為 unknown 時回傳 None", B.pick_master(bm) is None)
+    finally:
+        B.KEEP_TRANSFERS = old_kt
+
 
 if __name__ == "__main__":
     for f in (t_two_fails_ban, t_success_resets, t_swap_is_success, t_stale_ignored, t_not_seen_waits,

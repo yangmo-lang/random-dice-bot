@@ -1515,8 +1515,9 @@ def pick_sword_victim(board, fodder, keepers=None, all_fodder=None):
 
 def plan_transfer_layout(board, fodder, keepers=None):
     """轉換 T 在格 q；把 T 拖到「q 格要的種類、但放錯位置、點數比 T 低」的骰子 X 上，
-    交換後 X 就到了 q 格。"""
-    for t in sorted(kept_transfers(board, keepers), key=lambda i: -board[i][1]):
+    交換後 X 就到了 q 格。來源轉換本身也須在 fodder（已通過封鎖與連續穩定檢查）內。"""
+    fodder_set = set(fodder)
+    for t in sorted(kept_transfers(board, keepers) & fodder_set, key=lambda i: -board[i][1]):
         tp = board[t][1]
         cand = [x for x in fodder if x != t and board[x][0] not in ("transfer", "joker")
                 and board[x][1] < tp and fits(t, board[x])]
@@ -1580,7 +1581,7 @@ def plan_transfer(board):
 
 def pick_master(board):
     rank = {k: n for n, k in enumerate(MASTER_ORDER)}
-    cand = [i for i, d in board.items() if d[0] not in ("empty", "blocked")]
+    cand = [i for i, d in board.items() if d[0] not in ("empty", "blocked", "unknown")]
     if not cand:
         return None
     return min(cand, key=lambda i: (rank.get(kind(board[i]), 99), board[i][1]))
@@ -1663,7 +1664,7 @@ def main():
             n_ld_before = getattr(WD, "n_ld", 0)
             WD.tick(img, battle_now, defer_slow=critical and battle_now)
             if getattr(WD, "n_ld", 0) > n_ld_before:
-                lower_priority()     # 雷電剛被重開：立刻重套低優先＋E-core 綁核，不必等 5 分鐘健康檢查
+                lower_priority()     # 雷電剛被重開：重新確認宿主防干擾設定
         off = 0 if battle_now else off + 1
         if off and not paused and not args.dry and sword_close_n < 2 and "sword" in DICE and sword_menu_open(img):
             # 魔劍選單卡住時蓋住 SP 圖示 → 立刻關掉（最多連續試 2 次，免得誤判卡無限迴圈）
@@ -1708,6 +1709,7 @@ def main():
         if c.ROWS_Y != mode_before:
             print(f"盤面座標切換 → {c.ROWS_Y}", flush=True)
             seen.clear()
+            stable.clear()
         tnow = time.time()
         board, fresh = merge_board_reads(clf.read_board(img), seen, stable, tnow)
         if args.dry:
@@ -1804,7 +1806,8 @@ def main():
                         banned[v] = t_sw + 5.0                  # 該格點不掉（剛換位？）：暫時避開 5 秒
                         acts.append(f"魔劍清除 {label(board[v])}（格 {v}）：選單沒關，已取消")
                     img = c.screencap()
-                    board, fresh = merge_board_reads(clf.read_board(img), seen, stable, time.time())
+                    now = time.time()
+                    board, fresh = merge_board_reads(clf.read_board(img), seen, stable, now)
                     has_empty = any(d[0] == "empty" for d in board.values())
                     keepers, fodder, need = split_board(board)
                     unstick_monocolor(board, keepers, fodder)
