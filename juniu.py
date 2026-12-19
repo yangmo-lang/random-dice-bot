@@ -514,7 +514,7 @@ def main(argv=None):
             pending_move = set()
             if last_move:
                 la, lb, da, db, lt = last_move
-                if board[la] != da or board[lb] != db:
+                if (la in fresh and board[la] != da) or (lb in fresh and board[lb] != db):
                     last_move = None
                 elif now - lt > 0.8:
                     banned[lb] = now + 15
@@ -525,7 +525,7 @@ def main(argv=None):
                     pending_move = {la, lb}
             if decomp:
                 di, before, dt = decomp
-                if board[di] != before:
+                if di in fresh and board[di] != before:
                     decomp = None
                 elif now - dt > 1.0:        # 超過 1 秒骰子還在：分解冷卻中
                     decomp_wait = now + B.DECOMPOSE_RETRY

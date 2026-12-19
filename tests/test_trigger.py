@@ -964,6 +964,17 @@ def t_melody_deck_and_farm():
         bw[0] = ("melody", 1, None)
         check("扭曲格上的錯位旋律不當刷藍來源", B.plan_melody_farm(bw, {0}) is None)
 
+        # 6b. 扭曲格（格 10）上的錯位紅巨石絕不計入紅數、也絕不當旋律刷藍目標（以免高星旋律把扭曲格洗成 7 星卡死）
+        bw2 = {i: ("warp", 7, None) if B.WANT[i] == "warp" else ("boulder", 7, "blue") for i in range(15)}
+        bw2[5] = ("melody", 7, None)
+        for idx in (1, 4, 7, 8):       # 巨石格剛好 4 紅
+            bw2[idx] = ("boulder", 7, "red")
+        bw2[10] = ("boulder", 1, "red")  # 優先扭曲格 10 上的 1 星錯位紅
+        check("扭曲格 10 上的錯位紅不計入目標紅數，4 紅時不亂刷", B.plan_melody_farm(bw2, {5}) is None)
+        bw2[12] = ("boulder", 5, "red")  # 巨石格變 5 紅：只能刷巨石格（格 1/4/7/8/12），絕不選格 10
+        mv_w2 = B.plan_melody_farm(bw2, {5})
+        check("巨石格 5 紅時旋律絕不選扭曲格 10 的錯位紅當目標", mv_w2 is not None and mv_w2[1] != 10)
+
         # 7. 7 星旋律換低星紅時挑最高星低紅（6 > 1），保住旋律高星數不掉到 1 星
         bh = {i: ("warp", 7, None) if B.WANT[i] == "warp" else ("boulder", 7, "blue") for i in range(15)}
         bh[5] = ("melody", 7, None)

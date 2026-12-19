@@ -1612,7 +1612,8 @@ def plan_melody_farm(board, allowed_src, ban_dst=(), target_reds=None, avoid_red
     m = ms[0]
     pm = board[m][1]
     ban_set = set(ban_dst) | {m}
-    reds = [i for i, d in board.items() if kind(d) == "boulder_red"]
+    # 只統計與交換「真正巨石格」上的紅／藍巨石：絕不拿高星旋律去換扭曲格（0/3/10）上的錯位巨石，以免把扭曲格洗成高星卡死
+    reds = [i for i, d in board.items() if WANT.get(i, "").startswith("boulder") and kind(d) == "boulder_red"]
     if len(reds) > target:
         cand = [r for r in reds if r not in ban_set]
         if not cand:
@@ -1623,7 +1624,8 @@ def plan_melody_farm(board, allowed_src, ban_dst=(), target_reds=None, avoid_red
         r = min(cand, key=lambda i: (0 if board[i][1] == pm else (1 if board[i][1] < pm else 2),
                                      -board[i][1] if board[i][1] < pm else board[i][1], i))
         return (m, r, f"旋律刷藍 {label(board[m])} → {label(board[r])}（紅 {len(reds)}→≤{target}）")
-    blues = [i for i, d in board.items() if d[0] == "boulder" and d[2] in ("blue", "charged")]
+    blues = [i for i, d in board.items()
+             if WANT.get(i, "").startswith("boulder") and d[0] == "boulder" and d[2] in ("blue", "charged")]
     if len(reds) == 0 and len(blues) >= 2:
         cand = [b for b in blues if b not in ban_set]
         if not cand:
@@ -1951,7 +1953,7 @@ def main():
             pending_move = set()
             if last_move:
                 la, lb, da, db, lt = last_move
-                if board[la] != da or board[lb] != db:
+                if (la in fresh and board[la] != da) or (lb in fresh and board[lb] != db):
                     last_move = None
                 elif now - lt > 0.8:
                     banned[lb] = now + 15
@@ -1962,7 +1964,7 @@ def main():
                     pending_move = {la, lb}
             if decomp:
                 di, before, dt = decomp
-                if board[di] != before:
+                if di in fresh and board[di] != before:
                     decomp = None
                 elif now - dt > 1.0:        # 超過 1 秒骰子還在：分解冷卻中
                     decomp_wait = now + DECOMPOSE_RETRY
