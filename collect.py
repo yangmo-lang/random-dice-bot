@@ -26,13 +26,23 @@ def clear_board():
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--only", help="只收集指定單一骰子（例如 melody），不重收其他 4 顆")
+    ap.add_argument("--index", type=int, default=0, help="雷電模擬器編號（0=本、1=非本）")
+    ap.add_argument("--slot", type=int, default=None, help="手動指定調色盤第幾格（0–4），搭配 --only 使用")
     args = ap.parse_args()
+    if args.index != 0:
+        c.LD_INDEX = args.index
+        c.DEVICE = f"127.0.0.1:{5555 + 2 * args.index}"
+        c._MONKEY.PORT_PC = 11080 + args.index
+        c.reset_capture()
     if args.only:
-        if args.only not in NAMES:
-            raise SystemExit(f"目前牌組 {NAMES} 裡沒有 {args.only}（請設定環境變數 RDBOT_DECK）")
-        targets = [NAMES.index(args.only)]
+        if args.slot is not None:
+            targets = [(args.slot, args.only)]
+        elif args.only in NAMES:
+            targets = [(NAMES.index(args.only), args.only)]
+        else:
+            raise SystemExit(f"目前牌組 {NAMES} 裡沒有 {args.only}（請設定環境變數 RDBOT_DECK 或加 --slot）")
     else:
-        targets = list(range(5))
+        targets = [(t, NAMES[t]) for t in range(5)]
     c.force_layout("practice")
     os.makedirs(OUT, exist_ok=True)
     clear_board()
@@ -44,7 +54,7 @@ def main():
             c.tap(*c.PIP_PLUS)
             c.sleep(0.3)
         # 一次只擺一種骰子，避免轉換/小丑/旋律效果把位置換掉
-        for t in targets:
+        for t, dice_name in targets:
             slots = [t * 3 + k for k in range(3)]
             for n, cell in enumerate(slots):
                 c.swipe(c.PALETTE_X[t], c.PALETTE_Y, c.COLS_X[cell % 5], c.ROWS_Y[cell // 5], 200)
@@ -52,19 +62,19 @@ def main():
                     # 先收單獨一顆的樣子（月骰 3 顆以上會變「活躍」外觀，兩種都要）
                     c.sleep(0.8)
                     img = c.screencap()
-                    np.save(os.path.join(OUT, f"{NAMES[t]}_{pip}_{cell}_solo.npy"),
+                    np.save(os.path.join(OUT, f"{dice_name}_{pip}_{cell}_solo.npy"),
                             c.crop_cell(img, c.COLS_X[cell % 5], c.ROWS_Y[cell // 5]))
             c.sleep(0.8)
             for s in range(SHOTS):
                 img = c.screencap()
                 for i in slots:
                     crop = c.crop_cell(img, c.COLS_X[i % 5], c.ROWS_Y[i // 5])
-                    np.save(os.path.join(OUT, f"{NAMES[t]}_{pip}_{i}_{s}.npy"), crop)
+                    np.save(os.path.join(OUT, f"{dice_name}_{pip}_{i}_{s}.npy"), crop)
                 c.sleep(0.5)
             for i in slots:
                 c.swipe(c.COLS_X[i % 5], c.ROWS_Y[i // 5], *c.TRASH, 150)
             c.sleep(0.4)
-        print("pip", pip, "done")
+        print("pip", pip, "done", flush=True)
     # 空格模板（已有就不重收）
     if not os.path.exists(os.path.join(OUT, "empty_0_0_0.npy")):
         img = c.screencap()
