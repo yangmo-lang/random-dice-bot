@@ -710,14 +710,17 @@ def _path_zones(img):
     ml = mask(img[0:800, 0:95, :3], *pre[1], 0, 800)
     mb = mask(img[372:452, 95:540, :3], *pre[2], 372, 452)
     # 扭曲範圍：格 10／格 0 蓋到的左路（含 y410 轉角與左下 y735 下緣）＋ 格 0／格 3 蓋到的中間橫路（x95–380, y380–440）
+    # own_left = 我方打得到的左路（共用轉角 y365–450 ＋ 我方下路 y450–800），排除隊友上方私人直路 y0–364
     return {"top": int(ml[0:120].sum()), "bottom": int(ml[720:800].sum()),
             "warp": int(ml[410:735].sum()) + int(mb[8:68, :285].sum()),
+            "own_left": int(ml[365:800].sum()),
             "left": int(ml.sum()), "band": int(mb[:, :285].sum()), "exit": int(mb[:, 285:].sum())}
 
 
 def white_zones(img):
     """怪物底下的純白血量數字（白／淺灰、不偏色；路線的青白光不算），各區有幾個白點。
-    left = 左邊直路 (x0–95, y60–800)、warp = 扭曲範圍那段 (左邊 y410–735 ＋ 中間橫路 x95–380)、
+    left = 左邊整條直路 (x0–95, y60–800)、own_left = 我方打得到的左路＋共用轉角 (y365–800)、
+    warp = 扭曲範圍那段 (左邊 y410–735 ＋ 中間橫路 x95–380)、
     exit = 警戒防漏段（無橫幅時提前到橫路中段 x280–540，離終點約 4 秒即可清怪；有橫幅時只看 x380–540）。"""
     ml = _white_mask(img, 60, 800, 0, 95)
     if wave_banner(img):
@@ -727,7 +730,8 @@ def white_zones(img):
         mh = _white_mask(img, 372, 450, 95, 540)
         band = int(mh[:, :285].sum())
         ex = int(mh[:, 185:].sum())     # x = 95 + 185 = 280 到 540：怪過橫路中段就判 leaking 立刻清場
-    return {"left": int(ml.sum()), "warp": int(ml[350:675].sum()) + band, "band": band, "exit": ex}
+    return {"left": int(ml.sum()), "own_left": int(ml[305:].sum()),
+            "warp": int(ml[350:675].sum()) + band, "band": band, "exit": ex}
 
 
 WHITE_ON = 30      # 血量數字白點超過這個 = 有怪（2026-12-16 實測沒怪 0–6、有怪 150 以上）
@@ -735,7 +739,8 @@ WHITE_ON = 30      # 血量數字白點超過這個 = 有怪（2026-12-16 實測
 
 def field(img, need_leaking=True):
     """場上怪物狀況：回傳 (有怪, 有怪在扭曲範圍, 有怪快到出口)。
-    合作模式：背景相減（大隻、boss 準）或 血量白字（小隻小怪也抓得到）任一個有就算。
+    合作模式只看我方打得到的路線（下路＋共用轉角 y365–800＋橫路／出口），不因隊友上方私人直路（y<365）空放巨石；
+    背景相減（大隻、boss 準）或 血量白字（小隻小怪也抓得到）任一個有就算。
     need_leaking=False 時，只要白字已確認怪在扭曲範圍或出口段就直接返回，免算 path_zones 省 CPU。
     練習模式沒有背景圖，只看白字。"""
     w = white_zones(img)
@@ -748,10 +753,11 @@ def field(img, need_leaking=True):
         return True, w_warp, w_exit
     z = path_zones(img)
     if z is None:
-        m = w["left"] + w["band"] + w["exit"] > WHITE_ON
+        m = w["own_left"] + w["band"] + w["exit"] > WHITE_ON
         return m, m, False
-    on = (z["left"] > 1500 or z["band"] > 400 or z["exit"] > 600
-          or w["left"] + w["band"] + w["exit"] > WHITE_ON)
+    own_left = z.get("own_left", z["left"])
+    on = (own_left > 1200 or z.get("bottom", 0) >= BOSS_SPAWN_PX or z["band"] > 400 or z["exit"] > 600
+          or w["own_left"] + w["band"] + w["exit"] > WHITE_ON)
     in_warp = z["warp"] > MINION_WARP_PX or w_warp
     leaking = z["exit"] > 600 or w_exit
     return on, in_warp, leaking
@@ -838,15 +844,36 @@ def split_board(board):
     return keepers, fodder, need
 
 
+def unstick_monocolor(board, keepers, fodder):
+    """防極端鎖死：15 格全排對但 12 顆巨石全是同色（0 紅或 0 藍）無法觸發技能時，
+    釋放 1 顆最低點數巨石當材料（優先選目標為缺色那格），讓分解／合成洗出另一色。"""
+    if not BOULDER_TRIGGER or fodder or len(keepers) < 15:
+        return False
+    reds = [i for i, d in board.items() if kind(d) == "boulder_red"]
+    blues = [i for i, d in board.items() if d[0] == "boulder" and d[2] in ("blue", "charged")]
+    if reds and blues:
+        return False
+    pool = reds or blues
+    if not pool:
+        return False
+    want_missing = "boulder_blue" if not blues else "boulder_red"
+    pick = min(pool, key=lambda i: (0 if WANT[i] == want_missing else 1, board[i][1], i))
+    keepers.discard(pick)
+    fodder.add(pick)
+    return True
+
+
 class TriggerWatch:
     """巨石觸發有沒有吃到：拖完 TRIG_CHECK 秒後那格還是「充滿的藍」＝沒觸發（被沉默 Silence／駭入 1x10 等）。
-    連續 TRIG_FAIL_N 次沒吃到 → 只暫停那對 (藍, 紅) 配對 TRIG_BAN 秒，不封鎖整顆紅巨石
-    （避免場上只剩 1 顆紅巨石時，因單次誤判把整張盤面鎖死 10 秒）。"""
+    連續 TRIG_FAIL_N 次沒吃到 → 暫停那對 (藍, 紅) 配對 TRIG_BAN 秒，同時累計同一顆紅目標的連續失敗次數；
+    當場上還有其他紅巨石時，紅目標連 2 次無效即暫時繞開該紅（避免單紅模式被沉默卡死 5 秒），若只剩 1 顆紅絕不封死。"""
 
     def __init__(self):
         self.pending = {}     # 藍格 → (紅格, 拖的時間, both_charged)
         self.fails = {}       # 藍格 → 連續沒吃到幾次
         self.ban = {}         # (藍格, 紅格) → 暫停到的時間
+        self.red_fails = {}   # 目標紅格 → 連續沒吃到幾次（不論來源藍格）
+        self.red_ban = {}     # 目標紅格 → 暫停到的時間（場上有 ≥2 顆紅時繞開）
 
     def record(self, b, r, now, both_charged=False):
         self.pending[b] = (r, now, both_charged)
@@ -868,19 +895,35 @@ class TriggerWatch:
             if both_charged:
                 still_charged = still_charged and (dr[0] == "boulder" and dr[2] == "charged")
             if still_charged:
+                added = False
                 self.fails[b] = self.fails.get(b, 0) + 1
                 if self.fails[b] >= TRIG_FAIL_N:
                     self.ban[(b, r)] = now + TRIG_BAN
                     self.fails[b] = 0
                     out.append((b, r))
+                    added = True
+                if not both_charged:
+                    self.red_fails[r] = self.red_fails.get(r, 0) + 1
+                    if self.red_fails[r] >= TRIG_FAIL_N:
+                        self.red_ban[r] = now + TRIG_BAN
+                        self.red_fails[r] = 0
+                        if not added:
+                            out.append((b, r))
             else:
                 self.fails[b] = 0
+                self.red_fails[r] = 0
+                self.red_ban.pop(r, None)
         for pair in [k for k, t in self.ban.items() if now > t]:
             del self.ban[pair]
+        for r in [k for k, t in self.red_ban.items() if now > t]:
+            del self.red_ban[r]
         return out
 
     def banned_pairs(self):
         return set(self.ban)
+
+    def banned_reds(self):
+        return set(self.red_ban)
 
     def banned(self):
         """相容舊介面：回傳目前被暫停配對涉及的所有格子。"""
@@ -890,6 +933,8 @@ class TriggerWatch:
         self.pending.clear()
         self.fails.clear()
         self.ban.clear()
+        self.red_fails.clear()
+        self.red_ban.clear()
 
 
 def merge_board_reads(raw, seen, stable, tnow, base=None):
@@ -998,6 +1043,7 @@ class WaveBossTracker:
                     self.knight_next = bool(k_gray) or (
                         wave_no + 1 in KNIGHT_WAVES if wave_no is not None
                         else self.boss_count + 1 in KNIGHT_BOSS_NO and not late)
+                    keep = BOSS_KEEP_LATE if (late or self.knight_next) else BOSS_KEEP_CHARGED
                     self.boss_shots = 0
                     self.boss_fired_at = 0.0
                     acts.append(f"boss 快到了：留 {keep} 顆充滿的藍巨石")
@@ -1024,16 +1070,16 @@ class WaveBossTracker:
             boss_wave = self.wave_state == "boss"
             hold = self.wave_state == "pre"
             if boss_wave and not self.boss_out:
-                # boss 從左上或左下出生點一露頭就立刻全放巨石灌死，不等走進扭曲範圍（防騎士／獅王等先放技）；
+                # 我方左下出生點一露頭就立刻出擊；不因隊友上方私人直路剛出生（我方還打不到）就過早開槍。
                 # 絕不在王還沒出生前只靠扭曲區光圈／橫幅淡出就空放。
-                z = path_zones(img) or {"top": 0, "bottom": 0, "warp": 0, "left": 0}
-                if self.boss_seen is None and max(z["top"], z["bottom"]) >= BOSS_SPAWN_PX:
+                z = path_zones(img) or {"top": 0, "bottom": 0, "warp": 0, "own_left": 0, "left": 0}
+                if self.boss_seen is None and z.get("bottom", 0) >= BOSS_SPAWN_PX:
                     self.boss_seen = now
                 why = None
                 if self.boss_seen is not None:
                     why = "騎士出生" if self.knight_next else "boss 出生"
-                elif z.get("left", 0) >= 3000 and not wave_banner(img) and now - self.boss_since >= 1.5:
-                    # 備援：若跳幀錯過出生點、boss 已走到左路中段（空路含扭曲光圈 ≤1200，boss ≥4000）
+                elif z.get("own_left", z.get("left", 0)) >= 2200 and not wave_banner(img) and now - self.boss_since >= 1.5:
+                    # 備援：若跳幀錯過左下出生點，或隊友上路王走到共用轉角（我方開始打得到，空路 own_left ≤950、boss ≥2200）
                     self.boss_seen = now
                     why = "boss 現身左路"
                 elif now - self.boss_since > BOSS_FALLBACK:
@@ -1130,7 +1176,11 @@ class WaveBossTracker:
             active_ban = {i for i, t in banned.items() if now <= t} if isinstance(banned, dict) else set(banned)
             cd = BOSS_TRIGGER_COOLDOWN if (boss_wave and self.boss_out) else TRIGGER_COOLDOWN
             no_src = active_ban | (set(board) - fresh) | {i for i, t in self.trig_at.items() if now - t < cd}
-            no_dst = active_ban | {i for i in set(board) - fresh if kind(board[i]) != "boulder_red"}
+            red_cells = {i for i, d in board.items() if kind(d) == "boulder_red"}
+            ban_reds = self.tw.banned_reds()
+            if ban_reds and not (red_cells - ban_reds):
+                ban_reds = set()     # 場上所有紅都被標記時不封死，保留最後手段
+            no_dst = active_ban | ban_reds | {i for i in set(board) - fresh if kind(board[i]) != "boulder_red"}
             ban_pairs = self.tw.banned_pairs()
             only_red = None
             if single_red and not blue_only:
@@ -1660,6 +1710,7 @@ def main():
             acts.append("召喚")
 
         keepers, fodder, need = split_board(board)
+        unstick_monocolor(board, keepers, fodder)
         if STOP_WHEN_DONE and not args.dry:
             # 版面排完就自己停：15 格都是這張圖真的看到（不是沿用的舊讀數）而且位置正確，連續 STOP_CONFIRM 秒
             full = all(i in fresh and fits(i, board[i]) for i in range(15))
@@ -1683,6 +1734,7 @@ def main():
                     c.sleep(0.3)
                     board, fresh = merge_board_reads(clf.read_board(c.screencap()), seen, stable, time.time())
                     keepers, fodder, need = split_board(board)
+                    unstick_monocolor(board, keepers, fodder)
             # 魔劍本身不花 SP，但骰子消失後補位要召喚（費用越來越高）。
             # 實測前期一直清 1 點骰，SP 被補位吃光、盤面清空 → 盤沒滿時只砍 2 點以上（減半不會消失）
             # 使用者指定：分解優先，分解冷卻中才用魔劍
@@ -1729,6 +1781,7 @@ def main():
                     board, fresh = merge_board_reads(clf.read_board(img), seen, stable, time.time())
                     has_empty = any(d[0] == "empty" for d in board.values())
                     keepers, fodder, need = split_board(board)
+                    unstick_monocolor(board, keepers, fodder)
             if not move and TRANSFER_EVERY and now - last_transfer > TRANSFER_EVERY:
                 move = plan_transfer(board)
                 if move:
@@ -1798,7 +1851,8 @@ def main():
                     decomp_wait = t_dec + DECOMPOSE_COOLDOWN
                     fired.add(i)
                     acts.append(f"分解 {label(board[i])}（格 {i}）")
-            if not has_empty and UPGRADE_ORDER:
+            will_open = (decomp is not None) or (move is not None and move[2].startswith("合成"))
+            if not has_empty and not will_open and UPGRADE_ORDER:
                 # 滿級（MAX）或升不起的鈕，下面 SP 圖示會變灰 → 跳過，全灰就不點
                 for _ in range(len(UPGRADE_ORDER)):
                     k = UPGRADE_ORDER[up_i % len(UPGRADE_ORDER)]

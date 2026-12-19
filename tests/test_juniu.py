@@ -214,7 +214,7 @@ def test_blocked_and_unknown_not_wrong():
 
 
 def test_exit_by_warp_cell_needs_full_reads():
-    """扭曲格不在每輪讀的 12 顆巨石格裡，要等 3 次全盤讀（5 秒一次）才發現。"""
+    """扭曲格平時每 5 秒全盤掃到一次；一旦掃到第 1 次放錯，接下來兩輪立刻全盤確認，不拖滿 15 秒。"""
     t_bad = {}
 
     def f(n, b):
@@ -225,8 +225,17 @@ def test_exit_by_warp_cell_needs_full_reads():
     lines, _ = run(s, 60)
     out = find(lines, "版面跑掉")
     assert len(out) == 1, lines
-    assert out[0] - t_bad["t"] >= 9, (out, t_bad)
+    assert out[0] - t_bad["t"] <= 8.5, (out, t_bad)
     assert [m for t, m in lines if "版面跑掉" in m][0].startswith("版面跑掉：第1行第1列")
+
+
+def test_not_enter_maint_when_monocolor():
+    """全盤 12 顆巨石全是紅（0 藍）時絕不進維持期，避免永遠放不出巨石技能而鎖死。"""
+    def f(n, b):
+        for i in BOULDERS:
+            b[i] = ("boulder", 5, "red")
+    lines, _ = run(Script(f), 25, upgrade=False)
+    assert not find(lines, "進入維持期"), lines
 
 
 def test_empty_cell_exits_and_summons():

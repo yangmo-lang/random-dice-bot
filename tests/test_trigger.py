@@ -587,12 +587,111 @@ def t_similar_layout_and_trigger_safeguards():
     check("保底後不把最後兩把 2 點魔劍合成消失", B.plan_merge(b3, fodder3 - ks) is None)
 
 
+def t_coop_flow_fixes():
+    """驗證整體合作流程修正：
+    1. 不因隊友上方私人直路（y<365）空放巨石或過早判出王；
+    2. 維持期單紅被沉默時，不同藍巨石連撞同一紅 2 次即快速換紅（但唯一紅永不封死）；
+    3. 全單色 15/15（0 藍或 0 紅）時 unstick_monocolor 釋放 1 格解鎖；
+    4. 第 14 回合（騎士前）切換瞬間日誌即正確印出留 4 顆。"""
+    import numpy as np
+    B.apply_deck("巨扭")
+    img = np.zeros((960, 540, 3), np.uint8)
+    old_rows = list(B.c.ROWS_Y)
+    B.c.force_layout("coop")
+    old_pz, old_wz, old_cb, old_bi, old_wn, old_lm, old_wb = (
+        B.path_zones, B.white_zones, B.card_bonus, B.boss_info, B.wave_number, B.late_mode, B.wave_banner
+    )
+    try:
+        # 1a. 只有隊友上方私人直路有怪（left 很大但 own_left / bottom / band / exit 都低）→ field() 判無怪
+        B.white_zones = lambda im: {"left": 250, "own_left": 0, "warp": 0, "band": 0, "exit": 0}
+        B.path_zones = lambda im: {"top": 4000, "bottom": 100, "warp": 650, "own_left": 700, "left": 5500, "band": 200, "exit": 100}
+        check("只有隊友上方路線有怪時 field 不判場上有怪", B.field(img)[0] is False)
+        # 一進共用轉角／下路（own_left > 1200 或 own_left 白字 > 30）→ 立刻判有怪
+        B.white_zones = lambda im: {"left": 120, "own_left": 110, "warp": 0, "band": 0, "exit": 0}
+        check("怪進共用轉角／我方路線時 field 立刻判有怪", B.field(img)[0] is True)
+
+        # 1b. 等王時只有隊友上路出生（top=4000, bottom=100, own_left=700）→ 不過早開槍；進轉角（own_left>=2200）才開槍
+        wb = B.WaveBossTracker()
+        wb.wave_state, wb.boss_out, wb.boss_since = "boss", False, 10.0
+        B.card_bonus = lambda im: 3
+        B.boss_info = lambda im, **k: (4, False, False)
+        B.wave_number = lambda im: 5
+        B.late_mode = lambda im: False
+        B.wave_banner = lambda im: False
+        B.path_zones = lambda im: {"top": 4000, "bottom": 100, "warp": 650, "own_left": 700, "left": 5500, "band": 200, "exit": 100}
+        wb.update_wave(img, 12.0)
+        check("只有隊友上路出王（我方打不到）時不提前判 boss_out", not wb.boss_out)
+        B.path_zones = lambda im: {"top": 100, "bottom": 100, "warp": 1800, "own_left": 2600, "left": 2800, "band": 200, "exit": 100}
+        wb.update_wave(img, 12.2)
+        check("隊友上路王走到共用轉角（own_left>=2200）時立刻判 boss_out", wb.boss_out)
+
+        # 4. 第 14 回合進 pre 瞬間日誌即正確印出留 4 顆
+        wb14 = B.WaveBossTracker()
+        B.card_bonus = lambda im: 1
+        B.boss_info = lambda im, **k: (3, True, False)
+        B.wave_number = lambda im: 14
+        wb14.update_wave(img, 10.0)
+        acts14, hold14, _, keep14 = wb14.update_wave(img, 10.2)
+        check("第 14 回合切換瞬間日誌與實際都留 4 顆藍", hold14 and keep14 == 4 and any("留 4 顆" in a for a in acts14))
+    finally:
+        B.c.ROWS_Y[:] = old_rows
+        B.path_zones, B.white_zones, B.card_bonus, B.boss_info, B.wave_number, B.late_mode, B.wave_banner = (
+            old_pz, old_wz, old_cb, old_bi, old_wn, old_lm, old_wb
+        )
+
+    # 2. 維持期單紅被沉默：兩顆不同滿藍連撞同一紅（格 6）失敗後，立刻換打其他未沉默紅（格 8）
+    wb_s = B.WaveBossTracker()
+    old_field, old_drag = B.field, B.c.drag_cell
+    drags = []
+    B.field = lambda im, **k: (True, True, False)
+    B.c.drag_cell = lambda a, b_, ms=250: drags.append((a, b_))
+    try:
+        b = {i: ("warp", 7, None) for i in range(15)}
+        for i in (6, 8, 9, 12):
+            b[i] = ("boulder", 7, "red")
+        for i in (1, 2, 13, 14):
+            b[i] = ("boulder", 7, "charged")
+        wb_s.wave_state, wb_s.boss_out, wb_s.boss_seen = "boss", True, 10.0
+        # 第 1 發（1 → 6）被沉默沒放電
+        wb_s.trigger_boulders(img, b, FRESH, {}, 10.0, hold=False, boss_wave=True, keep=4, single_red=True)
+        # 0.50s 後：tw.check 記格 6 失敗第 1 次，anchor_pair 逾時，改拿藍 2 再撞格 6
+        wb_s.trigger_boulders(img, b, FRESH, {}, 10.50, hold=False, boss_wave=True, keep=4, single_red=True)
+        # 再 0.50s 後：tw.check 記格 6 連 2 次失敗 → red_ban[6] 生效 → 立刻改打未沉默紅格 8
+        wb_s.trigger_boulders(img, b, FRESH, {}, 11.00, hold=False, boss_wave=True, keep=4, single_red=True)
+        check("單紅被沉默連 2 次失敗（不同藍撞同一紅）立刻切到未沉默紅格 8",
+              len(drags) == 3 and drags[0][1] == 6 and drags[1][1] == 6 and drags[2][1] == 8 and wb_s.anchor_red == 8)
+
+        # 若場上只剩唯一 1 顆紅（格 6），即使 red_ban[6] 也不封死
+        drags.clear()
+        wb_one = B.WaveBossTracker()
+        wb_one.wave_state, wb_one.boss_out, wb_one.boss_seen = "boss", True, 20.0
+        wb_one.tw.red_ban[6] = 30.0
+        b_one = {i: ("boulder", 7, "charged") for i in range(15)}
+        b_one[6] = ("boulder", 7, "red")
+        wb_one.trigger_boulders(img, b_one, FRESH, {}, 20.5, hold=False, boss_wave=True, keep=4, single_red=True)
+        check("場上只剩唯一紅巨石時即使在 red_ban 也不封死", len(drags) == 1 and drags[0][1] == 6)
+    finally:
+        B.field, B.c.drag_cell = old_field, old_drag
+
+    # 3. 全單色（12 紅 0 藍）15/15 時 unstick_monocolor 釋放 1 顆最低點數巨石當材料，分解可立刻解鎖
+    b_mono = {i: ("boulder", 5, "red") if B.WANT[i].startswith("boulder") else ("warp", 5, None) for i in range(15)}
+    b_mono[5] = ("boulder", 1, "red")   # 格 5 原本 WANT=boulder_blue 且點數最低
+    k_m, f_m, _ = B.split_board(b_mono)
+    released = B.unstick_monocolor(b_mono, k_m, f_m)
+    check("全紅 0 藍 15/15 時釋放 1 顆最低點數巨石解鎖", released and f_m == {5} and len(k_m) == 14)
+    check("釋放後 pick_decompose 會立刻分解該格打破鎖死", B.pick_decompose(b_mono, f_m, k_m, f_m) == 5)
+    b_mono[2] = ("boulder", 5, "blue")
+    k_ok, f_ok, _ = B.split_board(b_mono)
+    check("紅藍俱全時 unstick_monocolor 不動盤面", not B.unstick_monocolor(b_mono, k_ok, f_ok) and not f_ok)
+
+
 if __name__ == "__main__":
     for f in (t_two_fails_ban, t_success_resets, t_swap_is_success, t_stale_ignored, t_not_seen_waits,
               t_expired_banned_dict_ignored, t_high_pip_blue_first,
               t_boss_instant_burst, t_layout_logic_fixes, t_blue_only_maintenance,
               t_stable_anti_leak_and_red_protection, t_single_red_anchor_tracking,
               t_wave111_and_boss_warp_reserve, t_five_digit_wave_support,
-              t_sword_merge_decompose_rules, t_similar_layout_and_trigger_safeguards):
+              t_sword_merge_decompose_rules, t_similar_layout_and_trigger_safeguards,
+              t_coop_flow_fixes):
         f()
     print("全部通過")

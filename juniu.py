@@ -343,8 +343,9 @@ def main(argv=None):
                 continue
             wave_done = (w_acts, hold, boss_wave, keep)
         # ---- 讀盤 ----
-        if maint and MAINT_PARTIAL and last_board is not None and tnow - last_full < MAINT_FULL_EVERY:
-            raw = read_cells(clf, img, boulder_cells)       # 維持期：只讀 12 顆巨石格
+        need_full = any(wrong_n.values()) or wb.boss_active
+        if maint and MAINT_PARTIAL and not need_full and last_board is not None and tnow - last_full < MAINT_FULL_EVERY:
+            raw = read_cells(clf, img, boulder_cells)       # 維持期平時只讀 12 顆巨石格；王在場或任一格讀錯立刻全盤確認
         else:
             raw = clf.read_board(img)
             last_full = tnow
@@ -386,7 +387,10 @@ def main(argv=None):
                     elif raw[i][0] != "blocked":
                         last_ok.pop(i, None)
                         has_wrong = True
-            full = (not has_wrong) and all(i in last_ok and now - last_ok[i] <= MAINT_CONFIRM + 2.0 for i in range(15))
+            has_red = any(B.kind(d) == "boulder_red" for d in board.values())
+            has_blue = any(d[0] == "boulder" and d[2] in ("blue", "charged") for d in board.values())
+            full = (not has_wrong and has_red and has_blue
+                    and all(i in last_ok and now - last_ok[i] <= MAINT_CONFIRM + 2.0 for i in range(15)))
             ok_since = (ok_since or now) if full else None
             if ok_since and now - ok_since >= MAINT_CONFIRM:
                 maint, ok_since = True, None
@@ -426,6 +430,7 @@ def main(argv=None):
                 acts.append("召喚")
 
             keepers, fodder, need = B.split_board(board)
+            B.unstick_monocolor(board, keepers, fodder)
             if sword_victim:
                 sv, sv_dice, sv_until = sword_victim
                 cur_sv = board.get(sv, ("unknown", 0, None))
@@ -472,6 +477,7 @@ def main(argv=None):
                     last_board = dict(board)
                     has_empty = any(d[0] == "empty" for d in board.values())
                     keepers, fodder, need = B.split_board(board)
+                    B.unstick_monocolor(board, keepers, fodder)
             # 上一次拖曳後兩格都沒變 → 失敗（例如被王沉默）：目標格封鎖 15 秒、來源格 3 秒；
             # 若剛拖完未滿 0.8 秒但格子已變化就立刻清掉，未變化則先鎖住這兩格避免重複拖曳覆蓋計時
             pending_move = set()
@@ -523,7 +529,8 @@ def main(argv=None):
                     decomp_wait = t_dec + B.DECOMPOSE_COOLDOWN
                     fired.add(i)
                     acts.append(f"分解 {B.label(board[i])}（{cell_zh(i)}）")
-            if not has_empty and B.UPGRADE_ORDER:
+            will_open = (decomp is not None) or (move is not None and move[2].startswith("合成"))
+            if not has_empty and not will_open and B.UPGRADE_ORDER:
                 # 滿級（MAX）或升不起的鈕，下面 SP 圖示會變灰 → 跳過，全灰就不點
                 for _ in range(len(B.UPGRADE_ORDER)):
                     k = B.UPGRADE_ORDER[up_i % len(B.UPGRADE_ORDER)]
