@@ -1064,6 +1064,10 @@ def t_melody_deck_and_farm():
             wb_l7.trigger_boulders(img_z, b_l7, FRESH, {}, 200.38, hold=False, boss_wave=True, keep=4, single_red=False)
             check("雙王第 1 隻秒殺後（<0.5s 場上已空）不對空場續灌並重置 boss_seen 留彈給第 2 隻",
                   len(drags_em) == 0 and wb_l7.boss_seen is None and wb_l7.boss_critical())
+            # 即使第 1 隻秒掉後場上已空（on_field=False），滿 0.45s 仍照常核對 TriggerWatch，立刻抓出被沉默的藍巨石進 soft_banned
+            wb_l7.trigger_boulders(img_z, b_l7, FRESH, {}, 200.60, hold=False, boss_wave=True, keep=4, single_red=False)
+            check("雙王空檔 on_field=False 時 TriggerWatch 仍即時核對並標記未放電藍巨石進 soft_banned",
+                  bool(wb_l7.tw.soft_banned(200.60)))
 
             # 13. 前期第 4/14 回合就算圓點閃爍（white=2 < 3），依 wave_no % 5 == 4 仍穩判 pre 不亂跳
             wb_w4 = B.WaveBossTracker()

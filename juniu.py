@@ -253,12 +253,12 @@ def main(argv=None):
                 img = c.screencap()
             except (OSError, subprocess.SubprocessError):
                 raise e
-        if not layout_init:
+        ticks += 1
+        inb = B.in_battle(img)
+        if not layout_init and (inb or args.dry):
             layout_init = True
             c.force_layout("practice" if restart_practice.screen_state(img) == "practice" else "coop")
             print(f"盤面座標：{'練習' if c.ROWS_Y == c.ROWS_Y_PRACTICE else '合作'} {c.ROWS_Y}", flush=True)
-        ticks += 1
-        inb = B.in_battle(img)
         if inb or args.dry:
             sword_close_n = 0
         else:
@@ -309,6 +309,7 @@ def main(argv=None):
             if time.time() - paused_at > 15:
                 wb.reset_match()           # 停很久 = 換了一場
                 lr.reset_match()
+                c.force_layout("practice" if restart_practice.screen_state(img) == "practice" else "coop")
             else:
                 lr.reset_transient()
             seen.clear()

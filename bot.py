@@ -1293,12 +1293,15 @@ class WaveBossTracker:
         use_single_red = single_red and not leaking
         if not use_single_red:
             self.anchor_pair = None     # 王波或出口漏怪緊急保命切回多紅並行連發時清掉舊單紅配對，回平時小怪波再重新鎖定
+        if BOULDER_TRIGGER and allow_trigger:
+            # 每輪都核對 0.4 秒前的觸發結果（即使場上剛清完怪 on_field=False）：
+            # 確保雙王第 1 隻清掉後的空檔也能立刻偵測到被沉默的藍巨石並進 soft_banned，絕不在第 2 隻王浪費爆發名額
+            for b, r in self.tw.check(board, fresh, now):
+                acts.append(f"巨石觸發沒反應（被沉默？）：{self.fmt_cell(b)}／{self.fmt_cell(r)} 暫停 {TRIG_BAN:.0f} 秒")
         if BOULDER_TRIGGER and allow_trigger and on_field:
             # 場上沒怪就先別放（使用者 2026-12-16：有怪再放巨石技能）
             # 來源藍巨石必須是這張圖真的看到充滿電；目標紅巨石若因剛射雷射粉紅閃光暫時 unknown，
             # 仍允許沿用 seen 記憶（不卡頓 1 秒），且 TriggerWatch 只暫停 (藍,紅) 配對不鎖死整顆紅。
-            for b, r in self.tw.check(board, fresh, now):
-                acts.append(f"巨石觸發沒反應（被沉默？）：{self.fmt_cell(b)}／{self.fmt_cell(r)} 暫停 {TRIG_BAN:.0f} 秒")
             active_ban = {i for i, t in banned.items() if now <= t} if isinstance(banned, dict) else set(banned)
             cd = BOSS_TRIGGER_COOLDOWN if (boss_wave and self.boss_out) else TRIGGER_COOLDOWN
             no_src = active_ban | (set(board) - fresh) | {i for i, t in self.trig_at.items() if now - t < cd}
@@ -2030,12 +2033,12 @@ def main():
                 img = c.screencap()
             except (OSError, subprocess.SubprocessError):
                 raise e
-        if not layout_init:
+        ticks += 1
+        battle_now = args.dry or in_battle(img)
+        if not layout_init and battle_now:
             layout_init = True
             c.force_layout("practice" if restart_practice.screen_state(img) == "practice" else "coop")
             print(f"盤面座標：{'練習' if c.ROWS_Y == c.ROWS_Y_PRACTICE else '合作'} {c.ROWS_Y}", flush=True)
-        ticks += 1
-        battle_now = args.dry or in_battle(img)
         if battle_now:
             sword_close_n = 0
         else:
@@ -2083,6 +2086,7 @@ def main():
             if time.time() - paused_at > 15:
                 wb.reset_match()           # 停很久 = 換了一場
                 lr.reset_match()
+                c.force_layout("practice" if restart_practice.screen_state(img) == "practice" else "coop")
             else:
                 lr.reset_transient()
             seen.clear()
