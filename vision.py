@@ -246,18 +246,27 @@ class Classifier:
         j0 = int(np.argmax(d))
         name = self.y[j0][0]
         if d[j0] < UNKNOWN_SIM:
-            # 紅巨石發射粉紅雷射瞬間會整格亮粉紅（sim ~0.54、R>190 且 R-G>60、B-G>35），
-            # 直接辨識回紅巨石，避免單紅連發時因當幀變 unknown 卡頓 1 秒（2026-12-18 回合 105 實測）
-            if name == "boulder" and d[j0] >= 0.48 and boulder_color(crop) == "red":
-                p = crop[8:-8, 8:-8].astype(np.float32)
-                rm, gm, bm = p.mean(axis=(0, 1))
-                if rm > 190 and rm - gm > 60 and bm > gm + 35:
-                    return ("boulder", self.y[j0][1], False)
-            # 滿電藍巨石垂直白閃電脈衝瞬間會把相似度拉到 0.55–0.69，確認符合深海藍滿電特徵時直接救回
+            # 滿電藍巨石垂直白閃電脈衝瞬間會把相似度拉到 0.55–0.69，確認符合深海藍滿電特徵時直接救回；
+            # 不再把粉紅低分塊救成紅巨石：隊友暗殺準星／升級箭頭蓋在扭曲格上也是粉紅（0.50–0.54），誤救會導致把排好的扭曲合成或分解掉
             if name == "boulder" and d[j0] >= 0.52 and is_charged(crop):
                 return ("boulder", self._vote_charged_pip(crop, self.y[j0][1]), True)
-            # 跟所有模板都不像：王技能的雜訊、變身中的骰子… 不猜，交給 bot 跳過
+            # 跟所有模板都不像：王技能的雜訊、暗殺準星、變身中的骰子… 不猜，交給 bot 沿用記憶或跳過
             return ("unknown", 0, None)
+        if name == "sword":
+            # 全部真實魔劍模板皆無青綠色（teal=0）；剛放完電 0% 水位的 6 星藍巨石（teal≈860、purple≈1）
+            # 偶爾與魔劍6同分被誤判並遭分解 → 有明顯青綠且幾乎無紫時，改取非魔劍的最佳候選（否則回 unknown）
+            px = crop[4:-4, 4:-4].astype(np.int16)
+            r_, g_, b_ = px[:, :, 0], px[:, :, 1], px[:, :, 2]
+            teal = int(((b_ > r_ + 25) & (g_ > r_ + 15)).sum())
+            purple = int(((r_ > g_ + 15) & (b_ > g_ + 15)).sum())
+            if teal >= 200 and purple < 50:
+                non_sw = [idx for idx, yn in enumerate(self.y) if yn[0] != "sword"]
+                if not non_sw:
+                    return ("unknown", 0, None)
+                j0 = max(non_sw, key=lambda idx: float(d[idx]))
+                if d[j0] < UNKNOWN_SIM:
+                    return ("unknown", 0, None)
+                name = self.y[j0][0]
         if name == "empty":
             return ("empty", 0, None)
         if (inner_mean is None or inner_mean < 70) and is_blocked(crop):

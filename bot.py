@@ -1311,6 +1311,11 @@ def plan_boulders_all(board, ban=(), blue_only=False, dst_ban=None, ban_pairs=()
         ok = [r for r in reds if (b, r) not in ban_pairs and (BOULDER_SAME_PIP_OK or board[r][1] != d[1] or d[1] == 7)]
         if not ok:
             continue
+        if d[1] < 7:
+            # 非 7 星優先打不同點數紅巨石：萬一拖曳瞬間剛好放電／延遲，不同點絕不會誤合成變成別種骰子
+            diff = [r for r in ok if board[r][1] != d[1]]
+            if diff:
+                ok = diff
         r = ok[0]
         reds.remove(r)
         moves.append((b, r, f"巨石觸發 {label(d)} → {label(board[r])}"))
@@ -1766,9 +1771,11 @@ def main():
                     and now - last_sword > SWORD_EVERY
                     and any(d[0] == "sword" for d in board.values())):
                 decomp_pending = {decomp[0]} if decomp else set()
-                # 盤沒滿時先篩出 2 點以上再挑目標，同時排除無反應封鎖格（banned）與待分解／已砍格
+                # 盤沒滿時先篩出 2 點以上再挑目標，同時排除無反應封鎖格（banned）與待分解／已砍格；
+                # 須連續至少 2 幀讀到同一顆錯位骰才用魔劍砍，防止單幀特效誤讀把排好的骰子砍掉
                 sword_pool = {i for i in fodder - fired - decomp_pending - sword_lock - set(banned)
-                              if not has_empty or board[i][1] >= 2}
+                              if (not has_empty or board[i][1] >= 2)
+                              and i in stable and stable[i][0] == board[i] and stable[i][1] >= 2}
                 v = pick_sword_victim(board, sword_pool, keepers, fodder)
                 if v is not None:
                     res = sword_pick(v)
@@ -1818,12 +1825,14 @@ def main():
             pending_decomp = {decomp[0]} if decomp else set()
             ban = set(banned) | fired | pending_move | pending_decomp | sword_lock
             usable = fodder - ban
-            move = (move or plan_transfer_layout(board, usable, keepers) or plan_joker(board, usable, need, ban)
-                    or (plan_merge(board, usable - kept_transfers(board, keepers) - kept_swords(board, keepers, fodder))
+            # 合成／卡住湊對會改變骰子種類：只對連續 ≥2 幀讀到同一顆錯位骰的格子操作，避免單幀誤讀把排好的骰子合掉
+            sure_usable = {i for i in usable if i in stable and stable[i][0] == board[i] and stable[i][1] >= 2}
+            move = (move or plan_transfer_layout(board, sure_usable, keepers) or plan_joker(board, usable, need, ban)
+                    or (plan_merge(board, sure_usable - kept_transfers(board, keepers) - kept_swords(board, keepers, fodder))
                         if (not has_empty or can_summon) else None))
             # ↑ 有空格又叫不起骰子時不合成：合了只會少一顆骰子、DPS 掉、SP 更少
             if (not move or move[2].startswith("巨石觸發")) and not has_empty:
-                move = plan_unstuck(board, keepers, fodder - ban, fodder) or move
+                move = plan_unstuck(board, keepers, sure_usable, fodder) or move
             # 巨石觸發幾乎每輪都有，不能擋住分解
             # 分解冷卻好了就用（不必等盤面滿）；不分解這輪要拖的骰子與魔劍正在砍的目標
             # 卡魂：版面排好後，用分解移除一顆搜魂、在靈魂往下掉時切出遊戲（見 soul.py）

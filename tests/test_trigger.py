@@ -770,6 +770,40 @@ def t_boss_parallel_burst_and_double_boss_reset():
         B.field, B.path_zones, B.c.drag_cell = old_field, old_pz, old_drag
 
 
+def t_anti_keeper_corruption():
+    """驗證避免排好的骰子被誤判／誤合成變成別種骰子：
+    1. 扭曲格被隊友暗殺粉紅準星／箭頭蓋住時回傳 unknown（絕不誤救成 巨石紅1 導致被合掉）；
+    2. 0% 水位純白底 6 星藍巨石（帶青綠框、無紫）絕不誤判成 魔劍6 遭分解；
+    3. 非 7 星滿藍觸發優先打不同點數紅巨石，避免延遲／剛放電時同點誤合成。"""
+    import numpy as np
+    from PIL import Image
+    import vision
+    clf = vision.Classifier(names=["boulder", "warp", "transfer", "joker", "sword"])
+
+    # 1. 扭曲格疊上強烈粉紅暗殺光暈 → 必須判 unknown，絕不誤判成 boulder
+    warp7 = os.path.join(vision.TPL_DIR, "warp_7_0_0.npy")
+    if os.path.exists(warp7):
+        cr_w = np.load(warp7).copy().astype(np.float32)
+        cr_w[6:-6, 6:-6] = cr_w[6:-6, 6:-6] * 0.35 + np.array([235.0, 50.0, 210.0]) * 0.65
+        pred_w = clf.predict(cr_w.astype(np.uint8))
+        check("扭曲被粉紅暗殺特效蓋住時不誤判成紅巨石", pred_w[0] != "boulder")
+
+    # 2. 若本機有 decomp_104215_8.png（實戰 0% 水位 6 星藍巨石），驗證改判成 boulder 6 而非 sword 6
+    d1042 = os.path.join(ROOT, "logs", "decomp_104215_8.png")
+    if os.path.exists(d1042):
+        im80 = np.asarray(Image.open(d1042).convert("RGB").resize((80, 80), Image.BILINEAR))
+        pred_b6 = clf.predict(im80[14:66, 14:66])
+        check("0% 水位 6 星藍巨石（decomp_104215_8）正確判成 boulder 6 而非 魔劍6", pred_b6 == ("boulder", 6))
+
+    # 3. 非 7 星滿藍（如 5 點滿藍）同時有紅5與紅4可打時，優先打不同點的紅4防誤合成
+    b = {i: ("warp", 7, None) for i in range(15)}
+    b[1] = ("boulder", 5, "charged")
+    b[2] = ("boulder", 5, "red")   # 同點紅5（雖點數較高，但非7星同點有誤合成風險）
+    b[3] = ("boulder", 4, "red")   # 不同點紅4（100% 不可能合成）
+    mvs = B.plan_boulders_all(b)
+    check("非 7 星滿藍優先打不同點數紅巨石防誤合成", len(mvs) == 1 and mvs[0][1] == 3)
+
+
 if __name__ == "__main__":
     for f in (t_two_fails_ban, t_success_resets, t_swap_is_success, t_stale_ignored, t_not_seen_waits,
               t_expired_banned_dict_ignored, t_high_pip_blue_first,
@@ -778,6 +812,7 @@ if __name__ == "__main__":
               t_wave111_and_boss_warp_reserve, t_five_digit_wave_support,
               t_sword_merge_decompose_rules, t_similar_layout_and_trigger_safeguards,
               t_coop_flow_fixes, t_seven_star_not_misread_as_one,
-              t_boss_parallel_burst_and_double_boss_reset):
+              t_boss_parallel_burst_and_double_boss_reset,
+              t_anti_keeper_corruption):
         f()
     print("全部通過")

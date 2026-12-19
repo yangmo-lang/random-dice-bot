@@ -458,9 +458,11 @@ def main(argv=None):
                     and now - last_sword > B.SWORD_EVERY
                     and any(d[0] == "sword" for d in board.values())):
                 decomp_pending = {decomp[0]} if decomp else set()
-                # 盤沒滿時先篩出 2 點以上再挑目標，同時排除無反應封鎖格（banned）與待分解／已砍格
+                # 盤沒滿時先篩出 2 點以上再挑目標，同時排除無反應封鎖格（banned）與待分解／已砍格；
+                # 須連續至少 2 幀讀到同一顆錯位骰才用魔劍砍，防止單幀特效誤讀把排好的骰子砍掉
                 sword_pool = {i for i in fodder - fired - decomp_pending - sword_lock - set(banned)
-                              if not has_empty or board[i][1] >= 2}
+                              if (not has_empty or board[i][1] >= 2)
+                              and i in stable and stable[i][0] == board[i] and stable[i][1] >= 2}
                 v = B.pick_sword_victim(board, sword_pool, keepers, fodder)
                 if v is not None:
                     res = B.sword_pick(v)
@@ -507,12 +509,14 @@ def main(argv=None):
             pending_decomp = {decomp[0]} if decomp else set()
             ban = set(banned) | fired | pending_move | pending_decomp | sword_lock
             usable = fodder - ban
+            # 合成／卡住湊對會改變骰子種類：只對連續 ≥2 幀讀到同一顆錯位骰的格子操作，避免單幀誤讀把排好的骰子合掉
+            sure_usable = {i for i in usable if i in stable and stable[i][0] == board[i] and stable[i][1] >= 2}
             move = (B.plan_joker(board, usable, need, ban)
-                    or (B.plan_merge(board, usable - B.kept_swords(board, keepers, fodder))
+                    or (B.plan_merge(board, sure_usable - B.kept_swords(board, keepers, fodder))
                         if (not has_empty or can_summon) else None))
             # ↑ 有空格又叫不起骰子時不合成：合了只會少一顆骰子、DPS 掉、SP 更少
             if (not move or move[2].startswith("巨石觸發")) and not has_empty:
-                move = B.plan_unstuck(board, keepers, fodder - ban, fodder) or move
+                move = B.plan_unstuck(board, keepers, sure_usable, fodder) or move
             # 巨石觸發幾乎每輪都有，不能擋住分解
             # 分解冷卻好了就用（不必等盤面滿）；不分解這輪要拖的骰子與魔劍正在砍的目標
             if B.DECOMPOSE and not critical and now >= decomp_wait and not decomp and B.decompose_ready(img):
