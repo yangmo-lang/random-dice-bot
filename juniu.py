@@ -144,12 +144,14 @@ def _late_worker(q):
             pass
 
 
-def record_late(img, now, wave_state, out_dir=None, async_save=False):
-    """45 回合後（late_mode）且是 boss 前／boss 回合：每秒存一張 jpg 到 logs/late/，總數上限 LATE_MAX
+def record_late(img, now, wave_state, out_dir=None, async_save=False, is_late=None):
+    """45 回合後（late_mode 或 wb.is_late）且是 boss 前／boss 回合：每秒存一張 jpg 到 logs/late/，總數上限 LATE_MAX
     （超過刪最舊）。async_save=True 時交給背景執行緒壓縮寫碟，避免 Boss 爆發期卡主迴圈。回傳檔名或 None。"""
     if not RECORD_LATE or wave_state not in ("pre", "boss"):
         return None
-    if now - _late_state["last"] < LATE_EVERY or not B.late_mode(img):
+    if now - _late_state["last"] < LATE_EVERY:
+        return None
+    if not (B.late_mode(img) if is_late is None else (is_late or B.late_mode(img))):
         return None
     d = out_dir or LATE_DIR
     _late_state["last"] = now
@@ -329,7 +331,7 @@ def main(argv=None):
         if maint and MAINT_PARTIAL and wb.waiting_boss() and last_board is not None and tnow - last_full < MAINT_FULL_EVERY:
             w_acts, hold, boss_wave, keep = wb.update_wave(img, tnow)
             if wb.waiting_boss():
-                record_late(img, tnow, wb.wave_state, async_save=True)
+                record_late(img, tnow, wb.wave_state, async_save=True, is_late=wb.is_late)
                 wb.out_since = None
                 if w_acts:
                     print(stamp(), "；".join(w_acts), flush=True)
@@ -401,11 +403,11 @@ def main(argv=None):
             if trig_acts:
                 acts.extend(trig_acts)
             critical = (boss_wave and (not wb.boss_out or wb.boss_active)) or (hold and (wb.knight_next or wb.is_late))
-            record_late(img, now, wb.wave_state, async_save=True)
+            record_late(img, now, wb.wave_state, async_save=True, is_late=wb.is_late)
         else:
             fired, acts, critical = wb.step(img, board, fresh, banned, now,
                                             allow_trigger=True, single_red=single_red)
-            record_late(img, now, wb.wave_state, async_save=True)
+            record_late(img, now, wb.wave_state, async_save=True, is_late=wb.is_late)
         if not maint:
             has_empty = any(d[0] == "empty" for d in board.values())
             can_summon = B.summon_ready(img)

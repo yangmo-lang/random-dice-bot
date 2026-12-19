@@ -430,11 +430,61 @@ def t_wave111_and_boss_warp_reserve():
         B.path_zones, B.field, B.c.drag_cell = old_pz, old_field, old_drag
 
 
+def t_five_digit_wave_support():
+    """驗證五位數回合（10000–99999）：
+    1. wave_number 能正確讀出往左延伸到 x=173 的 5 位數（如 12345）且不受右側圓點干擾；
+    2. 5 位數回合圓點位移（boss_info 回 white=0、late_mode=False）時，+4 仍能正確進入 pre 留藍；
+    3. 5 位數回合單幀 OCR 誤讀 <= 3 不會誤觸發 reset_match()。"""
+    import os
+    import numpy as np
+    from PIL import Image
+    img = np.zeros((960, 540, 3), np.uint8)
+    T = np.load(os.path.join(B.BOSS_DIR, "wave_digits.npy"))
+    # 把 5 位數 "12345" 畫在 x=173..238（比原本 185 還左邊），並在 x=258 放一顆白色進度圓點
+    digits = [1, 2, 3, 4, 5]
+    x = 173
+    for d in digits:
+        patch = (np.asarray(Image.fromarray((T[d] * 255).astype(np.uint8)).resize((10, 16), Image.BILINEAR)) > 127)
+        img[25:41, x:x + 10][patch] = 255
+        x += 13
+    # 右側相距 20+ px 放一顆 13x14 白色圓點（模擬進度圓點）
+    img[24:38, 260:273] = 255
+    B._WAVE_LAST[:] = [None, None, None]
+    check("wave_number 正確讀取往左延伸的五位數 12345 且忽略右側圓點", B.wave_number(img) == 12345)
+
+    # 2. 五位數回合即使 late_mode=False 且 boss_info white=0，靠 cb=4 / wave_no=10000 仍進 pre 留藍
+    wb = B.WaveBossTracker()
+    old_cb, old_bi, old_wn, old_lm = B.card_bonus, B.boss_info, B.wave_number, B.late_mode
+    old_pz = B.path_zones
+    B.boss_info = lambda im, **k: (0, False, False)
+    B.late_mode = lambda im: False
+    B.path_zones = lambda im: {"top": 100, "bottom": 100, "warp": 100, "left": 100, "band": 100, "exit": 100}
+    try:
+        B.card_bonus = lambda im: 4
+        B.wave_number = lambda im: 10000
+        wb.update_wave(img, 10.0)
+        wb.update_wave(img, 10.2)
+        check("五位數回合（10000）圓點失效時仍正確鎖定 is_late 並進 pre 留藍", wb.is_late and wb.wave_state == "pre")
+
+        # 3. 五位數回合中單幀 OCR 誤讀成 1（且 cb=12）絕不誤重置
+        B.card_bonus = lambda im: 12
+        B.wave_number = lambda im: 1
+        wb.update_wave(img, 11.0)
+        check("五位數回合（cb=12）單幀誤讀 wave=1 不會誤觸發 reset_match", wb.is_late and wb.wave_state == "boss")
+
+        # 就算 cb=None，單幀誤讀 wave=1 也不會重置（須連 2 幀）
+        B.card_bonus = lambda im: None
+        wb.update_wave(img, 12.0)
+        check("五位數回合（cb=None）單幀誤讀 wave=1 不會誤重置", wb.is_late)
+    finally:
+        B.card_bonus, B.boss_info, B.wave_number, B.late_mode, B.path_zones = old_cb, old_bi, old_wn, old_lm, old_pz
+
+
 if __name__ == "__main__":
     for f in (t_two_fails_ban, t_success_resets, t_swap_is_success, t_stale_ignored, t_not_seen_waits,
               t_expired_banned_dict_ignored, t_high_pip_blue_first,
               t_boss_instant_burst, t_layout_logic_fixes, t_blue_only_maintenance,
               t_stable_anti_leak_and_red_protection, t_single_red_anchor_tracking,
-              t_wave111_and_boss_warp_reserve):
+              t_wave111_and_boss_warp_reserve, t_five_digit_wave_support):
         f()
     print("全部通過")

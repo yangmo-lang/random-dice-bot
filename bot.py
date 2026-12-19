@@ -575,8 +575,9 @@ def wave_number(img):
     T = _WAVE_T[0]
     if T is None:
         return None
-    # 只切「回合」右側的數字區（x 185–258, y 20–48），跳過中文字「回合」可省 65% BFS 像素並減少快取失效
-    m = img[20:48, 185:258, :3].min(axis=2) > 200
+    # 切「回合」右側到圓點前的寬範圍（x 140–285, y 20–48），完整涵蓋 1～6 位數回合（5 位數會往左延到 x≈173）；
+    # 之後用字間距分群（數字間距 1–6 px，與右側進度圓點相距 33+ px）自動切開圓點，絕不裁字也不誤認圓點
+    m = img[20:48, 140:285, :3].min(axis=2) > 200
     if _WAVE_LAST[0] is not None and _WAVE_LAST[1] == WAVE_DIGIT_MAX and np.array_equal(m, _WAVE_LAST[0]):
         return _WAVE_LAST[2]
     from PIL import Image
@@ -588,19 +589,24 @@ def wave_number(img):
             for py, px in pts:
                 patch[py - y0, px - x0] = 255
             g = Image.fromarray(patch).resize((8, 14), Image.BILINEAR)
-            ds.append((x0, np.asarray(g, dtype=np.float32) / 255))
-    res = None
-    if 1 <= len(ds) <= 4:
-        n = 0
-        ok = True
-        for _, b in sorted(ds, key=lambda t: t[0]):
+            b = np.asarray(g, dtype=np.float32) / 255
             d = np.abs(T - b).sum(axis=(1, 2))
             k = int(d.argmin())
-            if d[k] > WAVE_DIGIT_MAX:
-                ok = False
+            if d[k] <= WAVE_DIGIT_MAX:
+                ds.append((x0, x1, k))
+    res = None
+    if ds:
+        ds.sort(key=lambda t: t[0])
+        # 只取最左側那群連續數字（回合數），遇到 >=15px 大空隙即停（切掉右側圓點或雜訊）
+        grp = [ds[0]]
+        for item in ds[1:]:
+            if item[0] - grp[-1][1] >= 15:
                 break
-            n = n * 10 + k
-        if ok:
+            grp.append(item)
+        if 1 <= len(grp) <= 6:
+            n = 0
+            for _, _, k in grp:
+                n = n * 10 + k
             res = n
     _WAVE_LAST[0], _WAVE_LAST[1], _WAVE_LAST[2] = m, WAVE_DIGIT_MAX, res
     return res
@@ -928,6 +934,7 @@ class WaveBossTracker:
         self.is_late = False
         self.knight_next = False
         self.boss_count = 0
+        self.rematch_n = 0
         self.last_trig = 0.0
         self.out_since = None
         self.trig_at = {}
@@ -954,11 +961,16 @@ class WaveBossTracker:
             # 但若 cb 認不出（例如超高回合出現未建樣板的 +24 等），仍須讀 wave_number 依單雙數判斷！
             need_wave = not (self.is_late and cb in (6, 12) and self.wave_raw == self.wave_state == "boss")
             wave_no = wave_number(img) if need_wave else None
-            if wave_no is not None and wave_no <= 3 and (self.is_late or self.boss_count > 0):
-                self.reset_match()                  # 快速開新局（暫停 ≤15 秒未重置）：自動清掉上場狀態
-                self.wave_raw, self.wave_n = None, 0
-            if late_mode(img) or cb in (6, 12) or (wave_no is not None and wave_no >= 45):
-                self.is_late = True                 # 進 45 回合後鎖定雙王模式，避免單幀誤判退回前期
+            if wave_no is not None and wave_no <= 3 and cb not in (4, 6, 12) and (self.is_late or self.boss_count > 0):
+                self.rematch_n += 1
+                # +1 只可能出現在前期（<45 回合）可直接確認開新局；否則須連 2 幀確認，防止五位數回合單幀誤讀觸發誤重置
+                if cb == 1 or self.rematch_n >= 2:
+                    self.reset_match()              # 快速開新局（暫停 ≤15 秒未重置）：自動清掉上場狀態
+                    self.wave_raw, self.wave_n = None, 0
+            else:
+                self.rematch_n = 0
+            if late_mode(img) or cb in (4, 6, 12) or (wave_no is not None and wave_no >= 45):
+                self.is_late = True                 # 進 45 回合後鎖定雙王模式，避免單幀誤判或 5 位數圓點位移退回前期
             elif wave_no is not None and wave_no < 45 and cb in (1, 2, 3):
                 self.is_late = False
             if cb is None:
@@ -969,8 +981,8 @@ class WaveBossTracker:
                     wr = self.wave_raw              # 認不出來（被遮住、換畫面）：維持原判斷
             elif cb in (3, 6, 12):
                 wr = "boss"
-            elif white >= KNIGHT_HOLD_DOTS and (k_gray or BOSS_HOLD_ALL):
-                wr = "pre"                          # boss 前一回合（45 回合後每個小怪回合都是）
+            elif self.is_late or (white >= KNIGHT_HOLD_DOTS and (k_gray or BOSS_HOLD_ALL)):
+                wr = "pre"                          # boss 前一回合（45+ 回合每個非 Boss 回合必為 pre，不依賴圓點座標）
             else:
                 wr = "minion"
             # 連 2 張讀到一樣才換狀態（圓點填色、換回合變暗時會跳來跳去）
