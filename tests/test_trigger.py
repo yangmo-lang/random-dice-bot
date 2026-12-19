@@ -545,12 +545,54 @@ def t_sword_merge_decompose_rules():
         B.card_bonus, B.boss_info, B.wave_number, B.late_mode = old_cb, old_bi, old_wn, old_lm
 
 
+def t_similar_layout_and_trigger_safeguards():
+    """驗證同類型邊界防護：
+    1. plan_joker 紅藍平衡：紅 <2 先補紅，紅 ≥2 優先複製藍巨石；
+    2. kept_blue_boulders 保護最後 ≤2 顆藍巨石不被魔劍／分解／合成清光；
+    3. kept_swords 沒有 1 點魔劍時保底留 1 顆 2 點魔劍，不把最後一把魔劍合光。"""
+    B.apply_deck("巨扭")
+
+    # 1. plan_joker 紅藍平衡
+    b = {i: ("empty", 0, None) for i in range(15)}
+    b[1] = ("boulder", 2, "red")    # 紅巨石 1 顆
+    b[2] = ("boulder", 2, "blue")   # 藍巨石 1 顆
+    b[5] = ("joker", 2, None)       # 格 5 原本 WANT=boulder_blue，但場上只有 1 紅 → 先補第 2 顆紅
+    keepers, fodder, need = B.split_board(b)
+    mv1 = B.plan_joker(b, fodder, need)
+    check("場上紅巨石 <2 顆時，小丑優先複製紅巨石補齊觸發目標", mv1 is not None and mv1[1] == 1)
+    b[4] = ("boulder", 2, "red")    # 現在有 2 顆紅巨石
+    b[5] = ("empty", 0, None)
+    b[8] = ("joker", 2, None)       # 格 8 原本 WANT=boulder_red，但已有 2 紅 → 優先複製藍巨石
+    keepers, fodder, need = B.split_board(b)
+    mv2 = B.plan_joker(b, fodder, need)
+    check("場上已有 ≥2 顆紅巨石時，小丑優先複製藍巨石加速充能", mv2 is not None and mv2[1] == 2)
+
+    # 2. kept_blue_boulders 保護最後 ≤2 顆藍巨石（落在扭曲格 0/3）不被魔劍／分解／合成清光
+    b2 = {i: ("boulder", 5, "red") if B.WANT[i].startswith("boulder") else ("warp", 5, None) for i in range(15)}
+    b2[0] = ("boulder", 2, "blue")
+    b2[3] = ("boulder", 2, "blue")
+    keepers2, fodder2, _ = B.split_board(b2)
+    check("場上 ≤2 顆藍巨石時不魔劍清除", B.pick_sword_victim(b2, fodder2, keepers2, fodder2) is None)
+    check("場上 ≤2 顆藍巨石時不分解", B.pick_decompose(b2, fodder2, keepers2, fodder2) is None)
+    check("場上 ≤2 顆藍巨石時不合成", B.plan_merge(b2, fodder2) is None)
+
+    # 3. 場上沒有 1 點魔劍、只有 2 顆 2 點魔劍時，kept_swords 保底留 1 顆，不把魔劍全部合掉
+    b3 = {i: ("boulder", 5, "red") if B.WANT[i].startswith("boulder") else ("warp", 5, None) for i in range(15)}
+    b3[1] = ("sword", 2, None)
+    b3[2] = ("sword", 2, None)
+    b3[4] = ("warp", 4, None)       # 還有其他錯位骰（非 only_swords_left）
+    keepers3, fodder3, _ = B.split_board(b3)
+    ks = B.kept_swords(b3, keepers3, fodder3)
+    check("沒有 1 點魔劍時 kept_swords 保底留 1 顆 2 點魔劍", ks == {1})
+    check("保底後不把最後兩把 2 點魔劍合成消失", B.plan_merge(b3, fodder3 - ks) is None)
+
+
 if __name__ == "__main__":
     for f in (t_two_fails_ban, t_success_resets, t_swap_is_success, t_stale_ignored, t_not_seen_waits,
               t_expired_banned_dict_ignored, t_high_pip_blue_first,
               t_boss_instant_burst, t_layout_logic_fixes, t_blue_only_maintenance,
               t_stable_anti_leak_and_red_protection, t_single_red_anchor_tracking,
               t_wave111_and_boss_warp_reserve, t_five_digit_wave_support,
-              t_sword_merge_decompose_rules):
+              t_sword_merge_decompose_rules, t_similar_layout_and_trigger_safeguards):
         f()
     print("全部通過")

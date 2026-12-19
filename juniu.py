@@ -428,7 +428,9 @@ def main(argv=None):
             keepers, fodder, need = B.split_board(board)
             if sword_victim:
                 sv, sv_dice, sv_until = sword_victim
-                if now >= sv_until or board.get(sv) != sv_dice:
+                cur_sv = board.get(sv, ("unknown", 0, None))
+                # 魔劍紫色倒數光環偶爾會讓點數讀數抖動：只在時間到、該格變空、變成別種骰子或已放對時才解鎖
+                if now >= sv_until or cur_sv[0] == "empty" or (cur_sv[0] != "unknown" and (cur_sv[0] != sv_dice[0] or B.fits(sv, cur_sv))):
                     sword_victim = None
             sword_lock = {sword_victim[0]} if sword_victim else set()
             # 魔劍本身不花 SP，但骰子消失後補位要召喚（費用越來越高）。

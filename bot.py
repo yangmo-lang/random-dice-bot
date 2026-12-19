@@ -1177,17 +1177,21 @@ class WaveBossTracker:
                 self.out_since = self.out_since or now
                 moves = (moves[:1] if now - self.out_since >= MINION_WAIT_WARP
                          and now - self.last_trig >= MINION_TRIGGER_GAP else [])
+            drag_elapsed = 0.0
             for b, r, msg in moves:
-                self.last_trig = now
+                t_d0 = time.monotonic()
                 c.drag_cell(b, r, TRIGGER_DRAG_MS)
+                drag_elapsed += time.monotonic() - t_d0
+                t_done = now + drag_elapsed
+                self.last_trig = t_done
                 acts.append(msg)
                 fired |= {b, r}
-                self.trig_at[b] = now
-                self.tw.record(b, r, now, both_charged=(board[r][0] == "boulder" and board[r][2] == "charged"))
+                self.trig_at[b] = t_done
+                self.tw.record(b, r, t_done, both_charged=(board[r][0] == "boulder" and board[r][2] == "charged"))
                 if single_red and not blue_only:
                     self.anchor_red = r
                     self.anchor_pair = (b, r)
-                    self.anchor_fired_at = now
+                    self.anchor_fired_at = t_done
                     self.anchor_pending = True
         return fired, acts
 
@@ -1268,19 +1272,29 @@ def plan_boulder(board, ban=()):
 
 
 def plan_joker(board, fodder, need, ban=()):
-    """小丑複製成「自己這格」要的骰子（同點數才複製得到）；優先處理 PRIORITY_CELLS 與高點數小丑。"""
+    """小丑複製成「自己這格」要的骰子（同點數才複製得到）；優先處理 PRIORITY_CELLS 與高點數小丑。
+    巨石格自動平衡紅藍：場上紅巨石 <2 顆時先補紅，已有 ≥2 顆紅時優先複製藍巨石（加速充能與輸出）。"""
     jokers = sorted(
         (j for j, dj in board.items() if dj[0] == "joker" and j in need and j not in ban),
         key=lambda j: (0 if j in PRIORITY_CELLS else 1, -board[j][1]),
     )
+    red_n = sum(1 for d in board.values() if kind(d) == "boulder_red")
     for j in jokers:
         dj = board[j]
         want = need[j]
-        cand = [i for i, d in board.items()
-                if i != j and i not in ban and d[1] == dj[1] and kind(d) == want]
-        if not cand and want.startswith("boulder"):
+        if BOULDER_TRIGGER and want.startswith("boulder"):
+            prefer = "boulder_red" if red_n < 2 else "boulder_blue"
             cand = [i for i, d in board.items()
-                    if i != j and i not in ban and d[1] == dj[1] and d[0] == "boulder"]
+                    if i != j and i not in ban and d[1] == dj[1] and kind(d) == prefer]
+            if not cand:
+                cand = [i for i, d in board.items()
+                        if i != j and i not in ban and d[1] == dj[1] and d[0] == "boulder"]
+        else:
+            cand = [i for i, d in board.items()
+                    if i != j and i not in ban and d[1] == dj[1] and kind(d) == want]
+            if not cand and want.startswith("boulder"):
+                cand = [i for i, d in board.items()
+                        if i != j and i not in ban and d[1] == dj[1] and d[0] == "boulder"]
         if cand:
             return (j, cand[0], f"小丑（格 {j}）複製 {label(board[cand[0]])}")
     return None
@@ -1294,6 +1308,14 @@ def kept_red_boulders(board):
     return reds if len(reds) <= 2 else set()
 
 
+def kept_blue_boulders(board):
+    """保護藍巨石：當場上藍巨石 ≤ 2 顆時絕不魔劍清除／分解／合成掉，避免失去充能來源。"""
+    if not BOULDER_TRIGGER:
+        return set()
+    blues = {i for i, d in board.items() if d[0] == "boulder" and d[2] in ("blue", "charged")}
+    return blues if len(blues) <= 2 else set()
+
+
 def _merge_max_pip(board):
     """排版模式最高可合成點數：有魔劍清錯位時最多只合到 2 點（3 點以上交給魔劍減半或分解，
     絕不把 3+ 點越合越高變成 4–6 點無法處理的雜物或高星轉換）；沒魔劍時最多合到 3 點。"""
@@ -1305,7 +1327,7 @@ def _merge_max_pip(board):
 def plan_merge(board, fodder, max_pip=None):
     """只合材料骰；版面骰、最後保留的紅巨石不動；排版期不合成高星雜物以免卡死盤面。"""
     rank = {k: n for n, k in enumerate(FODDER_ORDER)}
-    keep_r = kept_red_boulders(board)
+    keep_r = kept_red_boulders(board) | kept_blue_boulders(board)
     cap = _merge_max_pip(board) if max_pip is None else max_pip
     best = None
     for a, b in itertools.combinations(sorted(fodder - keep_r), 2):
@@ -1373,8 +1395,10 @@ def only_swords_left(board, fodder=None):
 def kept_swords(board, keepers=None, fodder=None):
     if not sword_phase(board, keepers) or only_swords_left(board, fodder):
         return set()
-    # 只留 1 點的魔劍當「按魔劍鈕用」；2 點以上放錯位置的照樣分解或砍
+    # 優先留 1 點的魔劍當「按魔劍鈕用」；若場上沒有 1 點魔劍，保底留 1 顆 2 點魔劍免得把最後一把魔劍合掉／分解掉
     ss = sorted((i for i, d in board.items() if d[0] == "sword" and d[1] == 1))
+    if not ss:
+        ss = sorted((i for i, d in board.items() if d[0] == "sword" and d[1] == 2))
     return set(ss[:KEEP_SWORDS])
 
 
@@ -1386,7 +1410,7 @@ def pick_sword_victim(board, fodder, keepers=None, all_fodder=None):
         all_fodder = f2 if all_fodder is None else all_fodder
     if only_swords_left(board, all_fodder):   # 其他都排好了 → 魔劍自己當主人，點數減半到 1 點後消失
         return min(fodder, key=lambda i: board[i][1], default=None)   # fodder 可能被這輪觸發的格子扣光
-    skip = kept_transfers(board, keepers) | kept_swords(board, keepers, all_fodder) | kept_red_boulders(board)
+    skip = kept_transfers(board, keepers) | kept_swords(board, keepers, all_fodder) | kept_red_boulders(board) | kept_blue_boulders(board)
     cand = [i for i in fodder if i not in skip
             and board[i][0] not in ("empty", "blocked", "joker")]  # 小丑不當魔劍主人
     if not cand:
@@ -1435,7 +1459,7 @@ def pick_decompose(board, fodder, keepers=None, all_fodder=None):
         k2, f2, _ = split_board(board)
         keepers = k2 if keepers is None else keepers
         all_fodder = f2 if all_fodder is None else all_fodder
-    keep_t = kept_transfers(board, keepers) | kept_swords(board, keepers, all_fodder) | kept_red_boulders(board)
+    keep_t = kept_transfers(board, keepers) | kept_swords(board, keepers, all_fodder) | kept_red_boulders(board) | kept_blue_boulders(board)
     cand = [i for i in fodder if board[i][0] not in ("empty", "blocked") and i not in keep_t]
     if not cand:
         return None
@@ -1665,7 +1689,9 @@ def main():
             # 前期（正確 < SWORD_MID_AT）：魔劍優先，把 2 點以上的錯位骰砍到 1 點再拿去合
             if sword_victim:
                 sv, sv_dice, sv_until = sword_victim
-                if now >= sv_until or board.get(sv) != sv_dice:
+                cur_sv = board.get(sv, ("unknown", 0, None))
+                # 魔劍紫色倒數光環偶爾會讓點數讀數抖動：只在使用時間到、該格變空、變成別種骰子或已放對時才解鎖
+                if now >= sv_until or cur_sv[0] == "empty" or (cur_sv[0] != "unknown" and (cur_sv[0] != sv_dice[0] or fits(sv, cur_sv))):
                     sword_victim = None
             sword_lock = {sword_victim[0]} if sword_victim else set()
             early = len(keepers) < SWORD_MID_AT
