@@ -843,13 +843,14 @@ def fits(i, d):
     return kind(d) == want
 
 
-def kept_melodies(board):
-    """永久保留在非扭曲格（不限特定格）的旋律：點數高優先（7 星旋律可直接 7↔7 刷紅不掉星）。"""
+def kept_melodies(board, prefer=()):
+    """永久保留在非扭曲格（不限特定格）的旋律：優先維持已鎖定格（prefer）與高星數（7 星旋律可直接 7↔7 刷紅不掉星）。"""
     if KEEP_MELODY <= 0:
         return set()
+    pref = set(prefer)
     ms = sorted(
         (i for i, d in board.items() if d[0] == "melody" and WANT.get(i) != "warp"),
-        key=lambda i: (-board[i][1], i),
+        key=lambda i: (0 if i in pref else 1, -board[i][1], i),
     )
     return set(ms[:KEEP_MELODY])
 

@@ -240,10 +240,29 @@ def t_defer_slow_in_critical():
     check("關鍵期結束後立即補做探測", "probe" in be.calls)
 
 
+def t_strict_game_in_front():
+    import core as c
+    be = recover.Backend()
+    old_svc = c._service
+    try:
+        def boom(*a, **k):
+            raise OSError("device offline")
+        c._service = boom
+        check("平時查詢 game_in_front(strict=False) 遇 adb offline 回 True 防誤觸", be.game_in_front() is True)
+        check("重開雷電叫遊戲 game_in_front(strict=True) 遇 adb offline 回 False 繼續重連重送",
+              be.game_in_front(strict=True) is False)
+        c._service = lambda *a, **k: b""
+        check("game_in_front(strict=True) 空回應也回 False", be.game_in_front(strict=True) is False)
+        c._service = lambda *a, **k: b"mCurrentFocus=Window{royaldice}"
+        check("game_in_front(strict=True) 確認到 royaldice 回 True", be.game_in_front(strict=True) is True)
+    finally:
+        c._service = old_svc
+
+
 if __name__ == "__main__":
     for f in (t_freeze_adb_alive, t_freeze_adb_dead, t_adb_three_fails, t_ld_not_running, t_limit,
               t_away, t_no_false_freeze, t_freeze_capture_stuck, t_freeze_adb_moving_none, t_launch_retry,
               t_mem_restart_outside_battle, t_mem_below_limit, t_mem_no_base_before_battle,
-              t_defer_slow_in_critical):
+              t_defer_slow_in_critical, t_strict_game_in_front):
         f()
     print("全部通過")

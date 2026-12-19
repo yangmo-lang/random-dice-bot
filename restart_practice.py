@@ -72,13 +72,17 @@ def screen_state(img):
 
 
 def wait_state(want, timeout=60):
-    """等畫面變成 want；結算畫面卡住就點確認。"""
+    """等畫面變成 want；等大廳時若有 RD TV 公告先按右上 X 關掉，結算畫面卡住就點確認。"""
     t = 0
     while t < timeout:
-        st = screen_state(c.screencap())
+        img = c.screencap()
+        st = screen_state(img)
         if st == want:
             return True
-        if st == "other" and t and t % 10 == 0:
+        if want == "lobby" and st == "other" and rdtv_open(img):
+            c.tap(482, 70)
+            print("關掉 RD TV 公告", flush=True)
+        elif st == "other" and t and t % 10 == 0:
             c.tap(270, 866)               # 結算畫面的確認
         c.sleep(2)
         t += 2

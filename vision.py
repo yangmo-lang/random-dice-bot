@@ -107,8 +107,10 @@ def is_charged(crop):
     4. 換位中的暗色空格（平滑無邊緣，edge_dens < 0.18 且 b > 165 < 5%）。
     同時支援低星（1–3 點）滿電藍巨石（三角形較暗 b > 165 僅 1–4%，但 b > 120 >= 4% 且內部邊緣密度 >= 0.18）。"""
     x = crop[8:-8, 8:-8]
-    # 先用零拷貝 uint8 快速篩除白底未充滿骰（絕大多數非滿電巨石直接短路，免建 int16 陣列）
+    # 先用零拷貝 uint8 快速篩除白底未充滿骰與亮青色未充滿水位（套上旋律 5 圓點環時仍為大面積亮青，真滿電 151 模板上限 0.373）
     if int(((x[:10, :, 0] > 120) & (x[:10, :, 1] > 140)).sum()) >= 0.36 * (10 * x.shape[1]):
+        return False
+    if int(((x[:, :, 0] < 100) & (x[:, :, 1] > 135) & (x[:, :, 2] > 150)).sum()) >= 0.48 * (x.shape[0] * x.shape[1]):
         return False
     r = x[:, :, 0].astype(np.int16)
     g = x[:, :, 1].astype(np.int16)
@@ -283,6 +285,7 @@ class Classifier:
             except OSError:
                 pass
         self._non_st_mask = np.array([yn[0] not in ("sword", "transfer") for yn in self.y], dtype=bool)
+        self._non_mel_mask = np.array([yn[0] != "melody" for yn in self.y], dtype=bool)
         self._diff_pip_mask = {
             (name, pip): np.array([yn == name and yp != pip for yn, yp in self.y], dtype=bool)
             for name, pip in set(self.y)
@@ -338,6 +341,18 @@ class Classifier:
                 if not self._non_st_mask.any():
                     return ("unknown", 0, None)
                 j0 = int(np.argmax(np.where(self._non_st_mask, d, -np.inf)))
+                if d[j0] < UNKNOWN_SIM:
+                    return ("unknown", 0, None)
+                name = self.y[j0][0]
+        if name == "melody":
+            # 全部 70 張真實旋律模板皆為銀白五線譜（warm=0、cool≤44）；紅巨石 warm≥649、藍巨石 cool≥664，
+            # 偶爾因去均值餘弦相似度高達 0.84 誤判成旋律，害真旋律被踢出保留並分解 → 改取非旋律最佳候選
+            px = crop[6:-6, 6:-6].astype(np.int16)
+            r_, g_, b_ = px[:, :, 0], px[:, :, 1], px[:, :, 2]
+            if int((r_ > g_ + 25).sum()) >= 150 or int((b_ > r_ + 25).sum()) >= 180:
+                if not self._non_mel_mask.any():
+                    return ("unknown", 0, None)
+                j0 = int(np.argmax(np.where(self._non_mel_mask, d, -np.inf)))
                 if d[j0] < UNKNOWN_SIM:
                     return ("unknown", 0, None)
                 name = self.y[j0][0]

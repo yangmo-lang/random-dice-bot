@@ -931,6 +931,8 @@ def t_melody_deck_and_farm():
         km = B.kept_melodies(b)
         k, f, need = B.split_board(b)
         check("kept_melodies 只留非扭曲格最高星那 1 顆旋律（格 6）", km == {6})
+        check("kept_melodies(prefer={14}) 鎖定維持期既有旋律格 14，不被小格號搶走",
+              B.kept_melodies({**b, 14: ("melody", 7, None)}, prefer={14}) == {14})
         check("格 6 旋律進 keepers 受保護；格 0 與多餘格 5 旋律在 fodder", 6 in k and 0 in f and 5 in f)
 
         # 2. 場上無非扭曲格旋律時，非扭曲格同點小丑優先複製扭曲格上的旋律

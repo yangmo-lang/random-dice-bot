@@ -1,5 +1,6 @@
 """ADB 操作與畫面座標（雷電模擬器 540x960）。"""
 import io
+import os
 import socket
 import struct
 import subprocess
@@ -11,7 +12,8 @@ from PIL import Image
 ADB = r"C:\LDPlayer\LDPlayer9\adb.exe"
 # 背景跑時（pythonw / 啟動器）每次開 adb 不要閃黑色視窗
 NOWIN = subprocess.CREATE_NO_WINDOW if hasattr(subprocess, "CREATE_NO_WINDOW") else 0
-DEVICE = "127.0.0.1:5555"
+LD_INDEX = int(os.environ.get("RDBOT_LD_INDEX", "0"))   # 雷電模擬器編號（0=本 5555、1=非本 5557）
+DEVICE = os.environ.get("RDBOT_DEVICE", f"127.0.0.1:{5555 + LD_INDEX * 2}")
 
 # 棋盤 5 欄 x 3 列，格子中心座標
 COLS_X = [146, 209, 271, 334, 396]
@@ -63,6 +65,11 @@ def cells():
 
 
 def reconnect():
+    """重連 ADB：先 disconnect 再 connect，清掉雷電開機／重設 adbd 後殘留的 offline 殭屍連線。"""
+    try:
+        subprocess.run([ADB, "disconnect", DEVICE], capture_output=True, timeout=6, creationflags=NOWIN)
+    except Exception:
+        pass
     try:
         subprocess.run([ADB, "connect", DEVICE], capture_output=True, timeout=10, creationflags=NOWIN)
     except Exception:     # adb.exe 開不起來也別讓 bot 當掉，下一輪再試
@@ -163,7 +170,6 @@ def screencap_raw():
 
 
 LDCONSOLE = r"C:\LDPlayer\LDPlayer9\ldconsole.exe"
-LD_INDEX = 0              # 雷電第幾個模擬器（127.0.0.1:5555 = 0 號）
 SCALE_METHOD = Image.BILINEAR   # 視窗縮小時放大回 540x960 的方法（vision.py 模板退化版也用同一個）
 CAPTURE = "window"        # "window" = 直接擷取雷電視窗（不經過 Android）；"adb" = 舊的 Android screencap
 
@@ -386,12 +392,13 @@ class _Monkey:
             hold.sendall(b"%04x" % len(b) + b)
             if _recv_exact(hold, 4) != b"OKAY":
                 raise OSError("monkey 開不起來")
-        adb("forward", f"tcp:{self.PORT_PC}", f"tcp:{self.PORT_DEV}")
+        port_pc = self.PORT_PC + LD_INDEX
+        adb("forward", f"tcp:{port_pc}", f"tcp:{self.PORT_DEV}")
         for _ in range(20):                    # 等 monkey 開好 port
             time.sleep(0.15)
             sock = f = None
             try:
-                sock = socket.create_connection(("127.0.0.1", self.PORT_PC), timeout=3)
+                sock = socket.create_connection(("127.0.0.1", port_pc), timeout=3)
                 f = sock.makefile("rw")
                 self.sock, self.f = sock, f
                 if self._send("wake"):

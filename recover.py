@@ -97,13 +97,15 @@ class Backend:
         except (OSError, ValueError):
             return False
 
-    def game_in_front(self):
-        """查不到就當作是，免得誤判亂開。"""
+    def game_in_front(self, strict=False):
+        """平時（strict=False）查不到就當作是，免得誤判亂開；重開雷電叫遊戲（strict=True）須真的確認 royaldice 在前景。"""
         try:
             out = c._service("shell:dumpsys window | grep mCurrentFocus").decode("utf-8", "replace")
         except (OSError, ValueError):
-            return True
-        return "royaldice" in out or not out.strip()
+            return not strict
+        if not out.strip():
+            return not strict
+        return "royaldice" in out
 
     def reset_capture(self):
         c.reset_capture()
@@ -353,14 +355,22 @@ class Watchdog:
             # 2026-12-18 實測：開機完成 10 秒後送 LAUNCH 會被吃掉（停在桌面）→ 確認遊戲進前景，沒有就每 15 秒重送，最多 2 分鐘
             t1 = self.now()
             while True:
-                self.b.shell(LAUNCH)
+                try:
+                    self.b.shell(LAUNCH)
+                except (OSError, subprocess.SubprocessError):
+                    self.b.adb_connect()
                 self.sleep(LAUNCH_RETRY)
-                if self.b.game_in_front():
+                try:
+                    in_front = self.b.game_in_front(strict=True)
+                except TypeError:
+                    in_front = self.b.game_in_front()
+                if in_front:
                     self.log("遊戲已在前景")
                     break
                 if self.now() - t1 > LAUNCH_TIMEOUT:
                     self.log("叫不起遊戲（之後由前景檢查繼續處理）")
                     break
+                self.b.adb_connect()
         except (OSError, subprocess.SubprocessError) as e:
             self.log(f"重開雷電過程出錯：{e}")
         t = self.now()

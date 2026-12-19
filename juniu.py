@@ -234,6 +234,7 @@ def main(argv=None):
     last_full = 0.0        # 上次讀全盤的時間（維持期用）
     last_board = None      # 上一輪的盤面（維持期只讀巨石格時，其他格沿用）
     last_up = 0.0          # 上次升級檢查時間（維持期用）
+    maint_melody = set()   # 維持期已鎖定的旋律格，避免他格誤讀搶走保留名額
     boulder_cells = [i for i in range(15) if B.WANT[i].startswith("boulder")]
     import restart_practice
     global _WD
@@ -315,6 +316,7 @@ def main(argv=None):
             seen.clear()
             stable.clear()                 # 連續讀數也作廢（換場後同一格可能剛好同樣讀數）
             maint, ok_since, last_board = False, None, None   # 換場／重開後重新排版
+            maint_melody.clear()
             last_ok.clear()
             last_fired.clear()
             wrong_n.clear()
@@ -324,6 +326,7 @@ def main(argv=None):
             seen.clear()
             stable.clear()
             maint, ok_since, last_board = False, None, None
+            maint_melody.clear()
             last_ok.clear()
             last_fired.clear()
             wrong_n.clear()
@@ -361,7 +364,7 @@ def main(argv=None):
         lr.expire_banned(now)
 
         # ---- 維持期進出 ----
-        km = B.kept_melodies(board)
+        km = B.kept_melodies(board, prefer=maint_melody if maint else ())
         if maint:
             for i in fresh:
                 if raw[i][0] == "blocked":
@@ -382,6 +385,7 @@ def main(argv=None):
                                  for i in bad)
                 print(stamp(), f"版面跑掉：{desc}，回到排版", flush=True)
                 maint, ok_since = False, None
+                maint_melody.clear()
                 last_ok.clear()
                 wrong_n.clear()
                 wrong_since.clear()
@@ -407,6 +411,7 @@ def main(argv=None):
             ok_since = (ok_since or now) if full else None
             if ok_since and now - ok_since >= MAINT_CONFIRM:
                 maint, ok_since = True, None
+                maint_melody = set(km)
                 wrong_n.clear()
                 wrong_since.clear()
                 lr.reset_transient()     # 排版期留下的待確認動作作廢（回排版時才不會拿舊讀數誤判「沒反應」）
