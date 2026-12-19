@@ -208,20 +208,20 @@ def popup_ok(img):
 def sword_pick(v):
     """按魔劍鈕 → 確認選單有開 → 點第 v 格當主人。點完確認「請選擇魔劍的主人」選單關了；沒關
     就再按魔劍鈕取消（最多補按 2 次），免得選單蓋住 SP 圖示讓 bot 以為離開對戰而卡住。
-    回傳 True = 選單正常關閉。"""
+    回傳 "ok"（成功）／"not_open"（選單沒開，通常在冷卻中）／"cancelled"（選單開了但點目標沒關，已取消）。"""
     k = DICE.index("sword")
     c.tap(c.UPGRADE_X[k], c.UPGRADE_Y)
     c.sleep(0.5)
     if not sword_menu_open(c.screencap()):
-        return False           # 選單根本沒開（魔劍剛消失或點擊被吃掉），不要盲點盤面
+        return "not_open"      # 選單根本沒開（冷卻中、魔劍剛消失或點擊被吃掉），不要盲點盤面
     c.tap(c.COLS_X[v % 5], c.ROWS_Y[v // 5])
     c.sleep(0.35)
     for _ in range(2):
         if not sword_menu_open(c.screencap()):
-            return True
+            return "ok"
         c.tap(c.UPGRADE_X[k], c.UPGRADE_Y)
         c.sleep(0.3)
-    return False
+    return "cancelled"
 
 
 def sword_menu_open(img):
@@ -989,7 +989,7 @@ class WaveBossTracker:
             self.wave_n = self.wave_n + 1 if wr == self.wave_raw else 1
             self.wave_raw = wr
             late = self.is_late
-            keep = BOSS_KEEP_LATE if late else BOSS_KEEP_CHARGED
+            keep = BOSS_KEEP_LATE if (late or self.knight_next) else BOSS_KEEP_CHARGED
             # 連 2 張才換狀態；但「boss 前一回合 → boss 回合」看的是右上卡牌（每張都一樣、很穩），1 張就換：
             # 騎士在回合一開始就出生、約 1 秒轉盤面，多等一張（0.5–0.8 秒）就來不及（2026-12-18 mon4 第 15 回合）
             if (self.wave_n >= 2 or (wr == "boss" and self.wave_state == "pre")) and wr != self.wave_state:
@@ -1017,6 +1017,8 @@ class WaveBossTracker:
             if self.wave_state == "pre":
                 self.knight_next = (self.knight_next or bool(k_gray)   # boss 前一回合只要有一張認出騎士圖示就記住
                                     or (wave_no is not None and wave_no + 1 in KNIGHT_WAVES))
+                if self.knight_next:
+                    keep = BOSS_KEEP_LATE                              # 騎士前一回合（如第 14 回合）提高留藍至 4 顆避免被轉盤
             if boss_wave_flag_lit(self.wave_state, k_lit):
                 self.knight_next = True                                # boss 回合圖示亮起是亮的騎士
             boss_wave = self.wave_state == "boss"
@@ -1292,14 +1294,23 @@ def kept_red_boulders(board):
     return reds if len(reds) <= 2 else set()
 
 
-def plan_merge(board, fodder):
-    """只合材料骰；版面骰與最後保留的紅巨石不動。"""
+def _merge_max_pip(board):
+    """排版模式最高可合成點數：有魔劍清錯位時最多只合到 2 點（3 點以上交給魔劍減半或分解，
+    絕不把 3+ 點越合越高變成 4–6 點無法處理的雜物或高星轉換）；沒魔劍時最多合到 3 點。"""
+    if SWORD_CLEAR and "sword" in DICE and any(d[0] == "sword" for d in board.values()):
+        return 2
+    return 3
+
+
+def plan_merge(board, fodder, max_pip=None):
+    """只合材料骰；版面骰、最後保留的紅巨石不動；排版期不合成高星雜物以免卡死盤面。"""
     rank = {k: n for n, k in enumerate(FODDER_ORDER)}
     keep_r = kept_red_boulders(board)
+    cap = _merge_max_pip(board) if max_pip is None else max_pip
     best = None
     for a, b in itertools.combinations(sorted(fodder - keep_r), 2):
         da, db = board[a], board[b]
-        if da[0] == "joker" or kind(da) != kind(db) or da[1] != db[1] or da[1] >= 7:
+        if da[0] == "joker" or kind(da) != kind(db) or da[1] != db[1] or da[1] >= 7 or da[1] > cap:
             continue
         score = (0 if (a in PRIORITY_CELLS or b in PRIORITY_CELLS) else 1, da[1], rank.get(kind(da), 99))
         if best is None or score < best[0]:
@@ -1316,12 +1327,13 @@ def plan_merge(board, fodder):
 
 
 def plan_unstuck(board, keepers, fodder, all_fodder=None):
-    """盤面滿又沒得合：放錯位置的小丑複製同點材料，湊一對下一輪合掉。
-    不複製 7 點（無法合成）、不複製保留的魔劍／轉換（複製完仍不能合），有其他選擇時避開轉換。"""
+    """盤面滿又沒得合：放錯位置的小丑複製同點低星材料（≤ _merge_max_pip），湊一對下一輪合掉。
+    不複製高星（避免把 3+ 點合成 4–6 星雜物）、不複製 7 點、不複製保留的魔劍／轉換，有其他選擇時避開轉換。"""
     skip = kept_transfers(board, keepers) | kept_swords(board, keepers, all_fodder)
+    cap = _merge_max_pip(board)
     for j in sorted(fodder):
         dj = board[j]
-        if dj[0] != "joker" or dj[1] >= 7:
+        if dj[0] != "joker" or dj[1] >= 7 or dj[1] > cap:
             continue
         cand = [i for i in fodder if i != j and i not in skip
                 and board[i][1] == dj[1] and board[i][0] != "joker"]
@@ -1367,7 +1379,7 @@ def kept_swords(board, keepers=None, fodder=None):
 
 
 def pick_sword_victim(board, fodder, keepers=None, all_fodder=None):
-    """魔劍主人：放錯位置的骰子，點數低的優先（不選留著的轉換、魔劍、小丑）。"""
+    """魔劍主人：永遠先砍高星錯位與 ≥2 點轉換（不放著 6 星錯位跑去砍 1 星），無 ≥2 點錯位時中後期才清 1 點孤骰。"""
     if keepers is None or all_fodder is None:
         k2, f2, _ = split_board(board)
         keepers = k2 if keepers is None else keepers
@@ -1377,15 +1389,30 @@ def pick_sword_victim(board, fodder, keepers=None, all_fodder=None):
     skip = kept_transfers(board, keepers) | kept_swords(board, keepers, all_fodder) | kept_red_boulders(board)
     cand = [i for i in fodder if i not in skip
             and board[i][0] not in ("empty", "blocked", "joker")]  # 小丑不當魔劍主人
+    if not cand:
+        return None
+    # 1. 優先格（格 10）上的 ≥2 點錯位先砍
     pri = [i for i in cand if i in PRIORITY_CELLS and board[i][1] >= 2]
     if pri:
-        return pri[0]          # 優先格放錯、2 點以上：先砍
+        return max(pri, key=lambda i: board[i][1])
+    # 2. 有任何 ≥2 點錯位（特別是會亂換位的 ≥2 點轉換，其次點數最高的雜物如 扭曲6／魔劍5）→ 優先砍高星減半
+    hi = [i for i in cand if board[i][1] >= 2]
+    if hi:
+        return max(hi, key=lambda i: (1 if board[i][0] == "transfer" else 0, board[i][1]))
+    # 3. 全是 1 點錯位：前期留著合成省 SP；中後期優先清「優先格」或「沒得合成的孤立 1 點骰」
     if len(keepers) < SWORD_MID_AT:
-        # 前期：只打 2 點以上的錯位骰（點數高的先），1 點的留著合成
-        cand = [i for i in cand if board[i][1] >= 2]
-        return max(cand, key=lambda i: board[i][1], default=None)
-    # 中後期：1 點直接消失最划算，其次點數低的（減半次數少）
-    return min(cand, key=lambda i: board[i][1], default=None)
+        return None
+    pri1 = [i for i in cand if i in PRIORITY_CELLS]
+    if pri1:
+        return pri1[0]
+    counts = {}
+    for i in all_fodder:
+        if board[i][1] == 1 and board[i][0] not in ("empty", "blocked", "joker"):
+            k = kind(board[i])
+            counts[k] = counts.get(k, 0) + 1
+    rank = {k: n for n, k in enumerate(FODDER_ORDER)}
+    # 孤立 1 點（沒同伴可合成）優先，其次照 FODDER_ORDER（魔劍／轉換先清）
+    return min(cand, key=lambda i: (0 if counts.get(kind(board[i]), 0) <= 1 else 1, rank.get(kind(board[i]), 99), i))
 
 
 def plan_transfer_layout(board, fodder, keepers=None):
@@ -1402,23 +1429,44 @@ def plan_transfer_layout(board, fodder, keepers=None):
 
 
 def pick_decompose(board, fodder, keepers=None, all_fodder=None):
-    """分解目標：轉換優先（會自己亂換位），其次放錯位置的骰子裡點數最高的。"""
+    """分解目標（60 秒冷卻珍貴）：優先清 ≥2 點轉換與高星錯位（3–7 星）；
+    1 點轉換不會跟任何骰子換位，非收尾期（<12 格排好）絕不拿 60 秒分解去浪費在 1 點骰上。"""
     if keepers is None or all_fodder is None:
         k2, f2, _ = split_board(board)
         keepers = k2 if keepers is None else keepers
         all_fodder = f2 if all_fodder is None else all_fodder
     keep_t = kept_transfers(board, keepers) | kept_swords(board, keepers, all_fodder) | kept_red_boulders(board)
     cand = [i for i in fodder if board[i][0] not in ("empty", "blocked") and i not in keep_t]
-    pri = [i for i in cand if i in PRIORITY_CELLS]
+    if not cand:
+        return None
+    has_empty = any(d[0] == "empty" for d in board.values())
+    # 優先格（格 10）放錯且 ≥2 點：先分解它（1 點優先格交給魔劍或合成即可，不浪費 60 秒冷卻）
+    pri = [i for i in cand if i in PRIORITY_CELLS and board[i][1] >= 2]
     if pri:
-        return pri[0]          # 優先格放錯：先分解它（不管前期規則）
+        return max(pri, key=lambda i: board[i][1])
     if SWORD_CLEAR and "sword" in DICE and len(keepers) < SWORD_MID_AT:
-        # 前期（有魔劍的牌組）：2 點以上交給魔劍砍成 1 點，分解只拿轉換（會亂換位）
-        cand = [i for i in cand if board[i][0] == "transfer"]
-    elif any(d[0] == "empty" for d in board.values()):
-        # 盤面還沒滿：只分解轉換和 2 點以上的（1 點的留給合成、魔劍）
-        cand = [i for i in cand if board[i][0] == "transfer" or board[i][1] >= 2]
-    return max(cand, key=lambda i: (board[i][0] == "transfer", board[i][1]), default=None)
+        # 前期（有魔劍的牌組）：只分解會亂換位的 ≥2 點轉換，或魔劍得砍很久的 ≥4 點高星雜物（絕不分解 1 點）
+        cand = [i for i in cand if (board[i][0] == "transfer" and board[i][1] >= 2) or board[i][1] >= 4]
+    else:
+        # 中後期：優先保留 60 秒分解給 ≥2 點錯位；只有收尾（≥12 格排好）且盤面滿、沒有 ≥2 點錯位時才分解 1 點
+        hi = [i for i in cand if board[i][1] >= 2]
+        if hi:
+            cand = hi
+        elif has_empty or len(keepers) < 12:
+            return None
+        else:
+            # 收尾卡最後 1–3 格全是 1 點：優先格或非小丑先分解
+            pri1 = [i for i in cand if i in PRIORITY_CELLS]
+            if pri1:
+                return pri1[0]
+    if not cand:
+        return None
+    # 分數：點數 + (會亂換位的 ≥2 點轉換加 2 分)；同分優先保留小丑
+    return max(cand, key=lambda i: (
+        board[i][1] + (2 if board[i][0] == "transfer" and board[i][1] >= 2 else 0),
+        board[i][0] != "joker",
+        board[i][1],
+    ))
 
 
 def plan_transfer(board):
@@ -1465,6 +1513,7 @@ def main():
     clf = Classifier(names=DICE)
     start = time.time()
     last_transfer = last_sword = 0.0
+    sword_victim = None    # (格, 當時骰子, 保護到的時間)：魔劍選中後 10 秒內不拿去合成或分解
     up_i = 0
     last_move = None   # (a, b, 拖之前的 a, 拖之前的 b, 時間)
     banned = {}        # 格 → 封鎖到的時間（被沉默等原因，拖了沒反應）
@@ -1555,7 +1604,7 @@ def main():
                 decomp_wait = 0.0
             seen.clear()
             stable.clear()                 # 連續讀數也作廢（換場後同一格可能剛好同樣讀數）
-            last_move = decomp = None
+            last_move = decomp = sword_victim = None
         mode_before = list(c.ROWS_Y)
         c.set_layout(img)
         if c.ROWS_Y != mode_before:
@@ -1596,7 +1645,7 @@ def main():
                 break
         move = None
         if args.basic:
-            move = plan_merge(board, {i for i, d in board.items() if d[0] not in ("empty", "blocked")})
+            move = plan_merge(board, {i for i, d in board.items() if d[0] not in ("empty", "blocked")}, max_pip=6)
         else:
             if (USE_SWORD_MASTER and now - last_sword > SWORD_EVERY
                     and any(d[0] == "sword" for d in board.values())):
@@ -1614,21 +1663,42 @@ def main():
             # 實測前期一直清 1 點骰，SP 被補位吃光、盤面清空 → 盤沒滿時只砍 2 點以上（減半不會消失）
             # 使用者指定：分解優先，分解冷卻中才用魔劍
             # 前期（正確 < SWORD_MID_AT）：魔劍優先，把 2 點以上的錯位骰砍到 1 點再拿去合
+            if sword_victim:
+                sv, sv_dice, sv_until = sword_victim
+                if now >= sv_until or board.get(sv) != sv_dice:
+                    sword_victim = None
+            sword_lock = {sword_victim[0]} if sword_victim else set()
             early = len(keepers) < SWORD_MID_AT
-            decomp_ready = DECOMPOSE and now >= decomp_wait and not decomp
+            decomp_ready = DECOMPOSE and now >= decomp_wait and not decomp and decompose_ready(img)
+            sure_decomp = ({i for i in fodder - set(banned) - fired - sword_lock
+                            if i in stable and stable[i][0] == board[i] and stable[i][1] >= DECOMPOSE_CONFIRM}
+                           if decomp_ready else set())
+            has_decomp_target = (pick_decompose(board, sure_decomp, keepers, fodder) is not None) if sure_decomp else False
             # 這輪剛拖過巨石就不用魔劍：拖曳後馬上按魔劍鈕，選主人的點擊常被吃掉（選單卡住）
-            if (sword_phase(board, keepers) and (early or not decomp_ready) and not fired and not critical
+            if (sword_phase(board, keepers) and (early or not has_decomp_target) and not fired and not critical
                     and now - last_sword > SWORD_EVERY
                     and any(d[0] == "sword" for d in board.values())):
                 decomp_pending = {decomp[0]} if decomp else set()
-                # 盤沒滿時先篩出 2 點以上再挑目標，同時排除無反應封鎖格（banned）
-                sword_pool = {i for i in fodder - fired - decomp_pending - set(banned)
+                # 盤沒滿時先篩出 2 點以上再挑目標，同時排除無反應封鎖格（banned）與待分解／已砍格
+                sword_pool = {i for i in fodder - fired - decomp_pending - sword_lock - set(banned)
                               if not has_empty or board[i][1] >= 2}
                 v = pick_sword_victim(board, sword_pool, keepers, fodder)
                 if v is not None:
-                    ok = sword_pick(v)
-                    last_sword = now if ok else (now - SWORD_EVERY + 2.0)   # 沒點開／已取消：2 秒後即可重試
-                    acts.append(f"魔劍清除 {label(board[v])}（格 {v}）" + ("" if ok else "：選單沒關，已取消"))
+                    res = sword_pick(v)
+                    t_sw = time.time()
+                    if res == "ok":
+                        last_sword = t_sw
+                        sword_victim = (v, board[v], t_sw + 10.5)
+                        sword_lock = {v}
+                        fired.add(v)
+                        acts.append(f"魔劍清除 {label(board[v])}（格 {v}）")
+                    elif res == "not_open":
+                        last_sword = t_sw - SWORD_EVERY + 5.0   # 冷卻中／選單沒開：5 秒後再試，別狂點卡操作
+                        acts.append("魔劍選單未開（冷卻中）")
+                    else:
+                        last_sword = t_sw - SWORD_EVERY + 3.0
+                        banned[v] = t_sw + 5.0                  # 該格點不掉（剛換位？）：暫時避開 5 秒
+                        acts.append(f"魔劍清除 {label(board[v])}（格 {v}）：選單沒關，已取消")
                     img = c.screencap()
                     board, fresh = merge_board_reads(clf.read_board(img), seen, stable, time.time())
                     has_empty = any(d[0] == "empty" for d in board.values())
@@ -1658,7 +1728,7 @@ def main():
                     acts.append("分解冷卻中")
                 decomp = None
             pending_decomp = {decomp[0]} if decomp else set()
-            ban = set(banned) | fired | pending_move | pending_decomp
+            ban = set(banned) | fired | pending_move | pending_decomp | sword_lock
             usable = fodder - ban
             move = (move or plan_transfer_layout(board, usable, keepers) or plan_joker(board, usable, need, ban)
                     or (plan_merge(board, usable - kept_transfers(board, keepers) - kept_swords(board, keepers, fodder))
@@ -1667,8 +1737,7 @@ def main():
             if (not move or move[2].startswith("巨石觸發")) and not has_empty:
                 move = plan_unstuck(board, keepers, fodder - ban, fodder) or move
             # 巨石觸發幾乎每輪都有，不能擋住分解
-            # 分解冷卻好了就用（不必等盤面滿）；不分解這輪要拖的骰子
-            # 盤沒滿也分解 2 點以上的錯位骰（pick_decompose 會篩），60 秒才一次，SP 負擔小
+            # 分解冷卻好了就用（不必等盤面滿）；不分解這輪要拖的骰子與魔劍正在砍的目標
             # 卡魂：版面排好後，用分解移除一顆搜魂、在靈魂往下掉時切出遊戲（見 soul.py）
             if SOUL_DUPE:
                 soul.observe(img, board)   # 記下讀得到的魂數（挑最高魂用）
@@ -1683,7 +1752,7 @@ def main():
                     decomp_wait = time.time() + (15.0 if r == "cooldown" else DECOMPOSE_COOLDOWN)
                     move = None        # 盤面已經變了，這輪不再拖
             if DECOMPOSE and not critical and now >= decomp_wait and not decomp and decompose_ready(img):
-                # 分解會把骰子丟掉：只挑「連續 DECOMPOSE_CONFIRM 張都看到同一顆」且未被封鎖／拖曳的格子
+                # 分解會把骰子丟掉：只挑「連續 DECOMPOSE_CONFIRM 張都看到同一顆」且未被封鎖／拖曳／魔劍選中的格子
                 sure = {i for i in fodder - ban
                         if i in stable and stable[i][0] == board[i] and stable[i][1] >= DECOMPOSE_CONFIRM}
                 i = pick_decompose(board, sure, keepers, fodder)
@@ -1698,8 +1767,10 @@ def main():
                         except (OSError, ValueError):
                             pass
                     c.swipe(c.COLS_X[i % 5], c.ROWS_Y[i // 5], *c.DECOMPOSE, 300)
-                    decomp = (i, board[i], now)
-                    decomp_wait = now + DECOMPOSE_COOLDOWN
+                    t_dec = time.time()
+                    decomp = (i, board[i], t_dec)
+                    decomp_wait = t_dec + DECOMPOSE_COOLDOWN
+                    fired.add(i)
                     acts.append(f"分解 {label(board[i])}（格 {i}）")
             if not has_empty and UPGRADE_ORDER:
                 # 滿級（MAX）或升不起的鈕，下面 SP 圖示會變灰 → 跳過，全灰就不點
@@ -1712,12 +1783,10 @@ def main():
                         break
         if move:
             a, b, msg = move
-            last_move = (a, b, board[a], board[b], now)
             c.drag_cell(a, b)
+            last_move = (a, b, board[a], board[b], time.time())
             acts.append(msg)
             fired |= {a, b}
-        if decomp and decomp[2] == now:
-            fired.add(decomp[0])
         for i in fired:            # 動過的格子：舊讀數作廢，下次要重新看到才算
             seen.pop(i, None)
             stable.pop(i, None)

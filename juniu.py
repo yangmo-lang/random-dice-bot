@@ -207,6 +207,7 @@ def main(argv=None):
     clf = Classifier(names=B.DICE)
     start = time.time()
     last_sword = 0.0
+    sword_victim = None    # (格, 當時骰子, 保護到的時間)：魔劍選中後 10 秒內不拿去合成或分解
     up_i = 0
     last_move = None   # (a, b, 拖之前的 a, 拖之前的 b, 時間)
     banned = {}        # 格 → 封鎖到的時間（被沉默等原因，拖了沒反應）
@@ -310,7 +311,7 @@ def main(argv=None):
                 decomp_wait = 0.0
             seen.clear()
             stable.clear()                 # 連續讀數也作廢（換場後同一格可能剛好同樣讀數）
-            last_move = decomp = None
+            last_move = decomp = sword_victim = None
             maint, ok_since, last_board = False, None, None   # 換場／重開後重新排版
             last_ok.clear()
             last_fired.clear()
@@ -390,7 +391,7 @@ def main(argv=None):
             if ok_since and now - ok_since >= MAINT_CONFIRM:
                 maint, ok_since = True, None
                 wrong_n.clear()
-                last_move = decomp = None     # 排版期留下的待確認動作作廢（回排版時才不會拿舊讀數誤判「沒反應」）
+                last_move = decomp = sword_victim = None     # 排版期留下的待確認動作作廢（回排版時才不會拿舊讀數誤判「沒反應」）
                 last_full = now
                 print(stamp(), "版面排好，進入維持期", flush=True)
 
@@ -425,25 +426,45 @@ def main(argv=None):
                 acts.append("召喚")
 
             keepers, fodder, need = B.split_board(board)
+            if sword_victim:
+                sv, sv_dice, sv_until = sword_victim
+                if now >= sv_until or board.get(sv) != sv_dice:
+                    sword_victim = None
+            sword_lock = {sword_victim[0]} if sword_victim else set()
             # 魔劍本身不花 SP，但骰子消失後補位要召喚（費用越來越高）。
             # 實測前期一直清 1 點骰，SP 被補位吃光、盤面清空 → 盤沒滿時只砍 2 點以上（減半不會消失）
-            # 使用者指定：分解優先，分解冷卻中才用魔劍
-            # 前期（正確 < SWORD_MID_AT）：魔劍優先，把 2 點以上的錯位骰砍到 1 點再拿去合
+            # 分解冷卻好且真的有目標可分解時讓分解先；否則魔劍不應被空的分解就緒擋住
             early = len(keepers) < B.SWORD_MID_AT
-            decomp_ready = B.DECOMPOSE and now >= decomp_wait and not decomp
+            decomp_ready = B.DECOMPOSE and now >= decomp_wait and not decomp and B.decompose_ready(img)
+            sure_decomp = ({i for i in fodder - set(banned) - fired - sword_lock
+                            if i in stable and stable[i][0] == board[i] and stable[i][1] >= B.DECOMPOSE_CONFIRM}
+                           if decomp_ready else set())
+            has_decomp_target = (B.pick_decompose(board, sure_decomp, keepers, fodder) is not None) if sure_decomp else False
             # 這輪剛拖過巨石就不用魔劍：拖曳後馬上按魔劍鈕，選主人的點擊常被吃掉（選單卡住）
-            if (B.sword_phase(board, keepers) and (early or not decomp_ready) and not fired and not critical
+            if (B.sword_phase(board, keepers) and (early or not has_decomp_target) and not fired and not critical
                     and now - last_sword > B.SWORD_EVERY
                     and any(d[0] == "sword" for d in board.values())):
                 decomp_pending = {decomp[0]} if decomp else set()
-                # 盤沒滿時先篩出 2 點以上再挑目標，同時排除無反應封鎖格（banned）
-                sword_pool = {i for i in fodder - fired - decomp_pending - set(banned)
+                # 盤沒滿時先篩出 2 點以上再挑目標，同時排除無反應封鎖格（banned）與待分解／已砍格
+                sword_pool = {i for i in fodder - fired - decomp_pending - sword_lock - set(banned)
                               if not has_empty or board[i][1] >= 2}
                 v = B.pick_sword_victim(board, sword_pool, keepers, fodder)
                 if v is not None:
-                    ok = B.sword_pick(v)
-                    last_sword = now if ok else (now - B.SWORD_EVERY + 2.0)   # 沒點開／已取消：2 秒後即可重試
-                    acts.append(f"魔劍清除 {B.label(board[v])}（{cell_zh(v)}）" + ("" if ok else "：選單沒關，已取消"))
+                    res = B.sword_pick(v)
+                    t_sw = time.time()
+                    if res == "ok":
+                        last_sword = t_sw
+                        sword_victim = (v, board[v], t_sw + 10.5)
+                        sword_lock = {v}
+                        fired.add(v)
+                        acts.append(f"魔劍清除 {B.label(board[v])}（{cell_zh(v)}）")
+                    elif res == "not_open":
+                        last_sword = t_sw - B.SWORD_EVERY + 5.0   # 冷卻中／選單沒開：5 秒後再試，別狂點卡操作
+                        acts.append("魔劍選單未開（冷卻中）")
+                    else:
+                        last_sword = t_sw - B.SWORD_EVERY + 3.0
+                        banned[v] = t_sw + 5.0                    # 該格點不掉（剛換位？）：暫時避開 5 秒
+                        acts.append(f"魔劍清除 {B.label(board[v])}（{cell_zh(v)}）：選單沒關，已取消")
                     img = c.screencap()
                     board, fresh = B.merge_board_reads(clf.read_board(img), seen, stable, time.time())
                     last_board = dict(board)
@@ -470,7 +491,7 @@ def main(argv=None):
                     acts.append("分解冷卻中")
                 decomp = None
             pending_decomp = {decomp[0]} if decomp else set()
-            ban = set(banned) | fired | pending_move | pending_decomp
+            ban = set(banned) | fired | pending_move | pending_decomp | sword_lock
             usable = fodder - ban
             move = (B.plan_joker(board, usable, need, ban)
                     or (B.plan_merge(board, usable - B.kept_swords(board, keepers, fodder))
@@ -479,10 +500,9 @@ def main(argv=None):
             if (not move or move[2].startswith("巨石觸發")) and not has_empty:
                 move = B.plan_unstuck(board, keepers, fodder - ban, fodder) or move
             # 巨石觸發幾乎每輪都有，不能擋住分解
-            # 分解冷卻好了就用（不必等盤面滿）；不分解這輪要拖的骰子
-            # 盤沒滿也分解 2 點以上的錯位骰（pick_decompose 會篩），60 秒才一次，SP 負擔小
+            # 分解冷卻好了就用（不必等盤面滿）；不分解這輪要拖的骰子與魔劍正在砍的目標
             if B.DECOMPOSE and not critical and now >= decomp_wait and not decomp and B.decompose_ready(img):
-                # 分解會把骰子丟掉：只挑「連續 DECOMPOSE_CONFIRM 張都看到同一顆」且未被封鎖／拖曳的格子
+                # 分解會把骰子丟掉：只挑「連續 DECOMPOSE_CONFIRM 張都看到同一顆」且未被封鎖／拖曳／魔劍選中的格子
                 sure = {i for i in fodder - ban
                         if i in stable and stable[i][0] == board[i] and stable[i][1] >= B.DECOMPOSE_CONFIRM}
                 i = B.pick_decompose(board, sure, keepers, fodder)
@@ -496,8 +516,10 @@ def main(argv=None):
                         except (OSError, ValueError):
                             pass
                     c.swipe(c.COLS_X[i % 5], c.ROWS_Y[i // 5], *c.DECOMPOSE, 300)
-                    decomp = (i, board[i], now)
-                    decomp_wait = now + B.DECOMPOSE_COOLDOWN
+                    t_dec = time.time()
+                    decomp = (i, board[i], t_dec)
+                    decomp_wait = t_dec + B.DECOMPOSE_COOLDOWN
+                    fired.add(i)
                     acts.append(f"分解 {B.label(board[i])}（{cell_zh(i)}）")
             if not has_empty and B.UPGRADE_ORDER:
                 # 滿級（MAX）或升不起的鈕，下面 SP 圖示會變灰 → 跳過，全灰就不點
@@ -510,12 +532,10 @@ def main(argv=None):
                         break
             if move:
                 a, b, msg = move
-                last_move = (a, b, board[a], board[b], now)
                 c.drag_cell(a, b)
+                last_move = (a, b, board[a], board[b], time.time())
                 acts.append(zh_cells(msg))
                 fired |= {a, b}
-            if decomp and decomp[2] == now:
-                fired.add(decomp[0])
         else:
             # 維持期：不召喚、不合成、不小丑、不分解、不用魔劍；升級 10 秒檢查一次
             if B.UPGRADE_ORDER and now - last_up >= MAINT_UPGRADE_EVERY:

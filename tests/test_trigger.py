@@ -480,11 +480,77 @@ def t_five_digit_wave_support():
         B.card_bonus, B.boss_info, B.wave_number, B.late_mode, B.path_zones = old_cb, old_bi, old_wn, old_lm, old_pz
 
 
+def t_sword_merge_decompose_rules():
+    """驗證魔劍／合成／分解三大邏輯修正：
+    1. 有魔劍在場時 plan_merge 與 plan_unstuck 絕不合成/湊對 >=3 點材料（防合成 4–6 星雜物或高星轉換）；
+    2. 魔劍 pick_sword_victim 中後期永遠優先砍高星雜物（如 扭曲6）與 ≥2 點轉換，絕不放著 扭曲6 跑去砍 扭曲1；
+    3. 分解 pick_decompose 絕不把 60 秒冷卻浪費在無法換位的 轉換1，優先清高星雜物與 ≥2 點轉換；
+    4. 騎士前一回合（第 14 回合）自動拉高留藍數至 BOSS_KEEP_LATE (4)。"""
+    import numpy as np
+    B.apply_deck("巨扭")
+
+    # 1. 有魔劍在場：不合 3 點材料、小丑不複製 3 點材料湊對，但允許合 1–2 點材料
+    b = {i: ("boulder", 5, "red") if B.WANT[i].startswith("boulder") else ("warp", 5, None) for i in range(15)}
+    b[1] = ("sword", 1, None)       # 保留的 1 點魔劍
+    b[2] = ("transfer", 3, None)
+    b[4] = ("transfer", 3, None)
+    b[5] = ("joker", 3, None)
+    keepers, fodder, _ = B.split_board(b)
+    check("有魔劍時 plan_merge 不合 3 點以上材料", B.plan_merge(b, fodder) is None)
+    check("有魔劍時 plan_unstuck 小丑不複製 3 點材料湊對", B.plan_unstuck(b, keepers, fodder, fodder) is None)
+    b[6] = ("warp", 2, None)
+    b[7] = ("warp", 2, None)
+    keepers, fodder, _ = B.split_board(b)
+    mv = B.plan_merge(b, fodder)
+    check("有魔劍時 plan_merge 仍正常合成 2 點以下材料", mv is not None and {mv[0], mv[1]} == {6, 7})
+
+    # 2. 中後期（len(keepers) >= 8）場上同時有 扭曲6、轉換2、扭曲1 → 魔劍優先砍 轉換2 / 扭曲6，絕不砍 扭曲1
+    b2 = {i: ("boulder", 5, "red") if B.WANT[i].startswith("boulder") else ("warp", 5, None) for i in range(15)}
+    b2[1] = ("sword", 1, None)      # 保留魔劍
+    b2[2] = ("warp", 6, None)       # 6 星錯位扭曲
+    b2[4] = ("warp", 1, None)       # 1 星錯位扭曲
+    keepers2, fodder2, _ = B.split_board(b2)
+    check("魔劍中後期優先砍高星扭曲6，不跑去砍扭曲1", B.pick_sword_victim(b2, fodder2, keepers2, fodder2) == 2)
+    b2[5] = ("transfer", 3, None)   # 3 星會亂換位的轉換
+    keepers2, fodder2, _ = B.split_board(b2)
+    check("魔劍優先砍會亂換位的高星轉換3", B.pick_sword_victim(b2, fodder2, keepers2, fodder2) == 5)
+
+    # 3. 分解：絕不浪費在 轉換1（1 點不會換位）；有 轉換1 與 扭曲3 時分解 扭曲3；只有 轉換1（<12 keepers）時不分解
+    b3 = {i: ("boulder", 5, "red") if B.WANT[i].startswith("boulder") else ("warp", 5, None) for i in range(15)}
+    for i in (1, 2, 4, 5, 6):
+        b3[i] = ("sword", 1, None)
+    b3[2] = ("transfer", 1, None)   # 1 點轉換（無法換位）
+    keepers3, fodder3, _ = B.split_board(b3)
+    check("非收尾期不拿 60 秒分解去清 1 點轉換", B.pick_decompose(b3, fodder3, keepers3, fodder3) is None)
+    b3[4] = ("warp", 3, None)       # 3 點錯位扭曲
+    keepers3, fodder3, _ = B.split_board(b3)
+    check("同時有 轉換1 與 扭曲3 時，分解挑 扭曲3 而非 轉換1", B.pick_decompose(b3, fodder3, keepers3, fodder3) == 4)
+    b3[5] = ("transfer", 2, None)   # 2 點會亂換位的轉換（2+2=4 > 扭曲3 的 3）
+    keepers3, fodder3, _ = B.split_board(b3)
+    check("同時有 轉換2 與 扭曲3 時，分解優先清會亂換位的 轉換2", B.pick_decompose(b3, fodder3, keepers3, fodder3) == 5)
+
+    # 4. 騎士前一回合（回合 14）留藍拉高至 BOSS_KEEP_LATE (4)
+    wb = B.WaveBossTracker()
+    img = np.zeros((960, 540, 3), np.uint8)
+    old_cb, old_bi, old_wn, old_lm = B.card_bonus, B.boss_info, B.wave_number, B.late_mode
+    B.card_bonus = lambda im: 2
+    B.boss_info = lambda im, **k: (3, True, False)
+    B.wave_number = lambda im: 14
+    B.late_mode = lambda im: False
+    try:
+        wb.update_wave(img, 10.0)
+        _, hold, _, keep = wb.update_wave(img, 10.2)
+        check("第 14 回合（騎士前）留藍自動提高至 BOSS_KEEP_LATE (4)", hold and wb.knight_next and keep == B.BOSS_KEEP_LATE)
+    finally:
+        B.card_bonus, B.boss_info, B.wave_number, B.late_mode = old_cb, old_bi, old_wn, old_lm
+
+
 if __name__ == "__main__":
     for f in (t_two_fails_ban, t_success_resets, t_swap_is_success, t_stale_ignored, t_not_seen_waits,
               t_expired_banned_dict_ignored, t_high_pip_blue_first,
               t_boss_instant_burst, t_layout_logic_fixes, t_blue_only_maintenance,
               t_stable_anti_leak_and_red_protection, t_single_red_anchor_tracking,
-              t_wave111_and_boss_warp_reserve, t_five_digit_wave_support):
+              t_wave111_and_boss_warp_reserve, t_five_digit_wave_support,
+              t_sword_merge_decompose_rules):
         f()
     print("全部通過")
