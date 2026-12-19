@@ -320,11 +320,18 @@ class App:
         self.adb_text.config(text="ADB 檢查中…", fg=DIM)
 
         def work():
-            try:
-                subprocess.run([ADB, "connect", DEVICE], capture_output=True, timeout=8, creationflags=NOWIN)
+            cands = (DEVICE, "emulator-5554")
+            def has_live():
                 out = subprocess.run([ADB, "devices"], capture_output=True, text=True, timeout=8,
                                      creationflags=NOWIN).stdout
-                ok = any(l.startswith(DEVICE) and l.endswith("device") for l in out.splitlines())
+                return any(len(p) >= 2 and p[0] in cands and p[1] == "device"
+                           for p in (l.split() for l in out.splitlines()))
+            try:
+                ok = has_live()
+                if not ok:
+                    subprocess.run([ADB, "disconnect", DEVICE], capture_output=True, timeout=6, creationflags=NOWIN)
+                    subprocess.run([ADB, "connect", DEVICE], capture_output=True, timeout=8, creationflags=NOWIN)
+                    ok = has_live()
             except (OSError, subprocess.TimeoutExpired):
                 ok = False
             self.q.put(("adb", ok))

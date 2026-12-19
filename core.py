@@ -485,6 +485,11 @@ class _Monkey:
                     self.close()
                     return True   # 拖曳已起手並嘗試放開，不退回 input swipe 重複再拖一次
                 self.close()
+                if attempt == 0 and sent == 0:
+                    try:
+                        reconnect()   # 首輪未送觸控就連不上（例如 127.0.0.1:5555 offline 而 emulator-5554 在線）→ 立即切換重試
+                    except Exception:
+                        pass
         self.dead_until = time.time() + 30    # 一直失敗：30 秒內先用 input
         return False
 
