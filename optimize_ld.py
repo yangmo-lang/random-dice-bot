@@ -146,7 +146,7 @@ def patch_ld_config(updates, restart=False):
             if not _ld_running():
                 break
             time.sleep(1)
-        time.sleep(2)
+        time.sleep(5)   # 雷電 9 關閉後至少等 5 秒再開，避免 SurfaceFlinger / hw vsync 開機死鎖
     with open(CONFIG_PATH, encoding="utf-8", errors="surrogateescape") as f:
         data = json.load(f)
     changed = []

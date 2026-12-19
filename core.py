@@ -376,12 +376,12 @@ class _Monkey:
     def _start(self):
         self.close()
         hold = socket.create_connection(("127.0.0.1", 5037), timeout=10)
+        self.hold = hold
         for m in (f"host:transport:{DEVICE}", f"shell:monkey --port {self.PORT_DEV} >/dev/null 2>&1"):
             b = m.encode()
             hold.sendall(b"%04x" % len(b) + b)
             if _recv_exact(hold, 4) != b"OKAY":
                 raise OSError("monkey 開不起來")
-        self.hold = hold
         adb("forward", f"tcp:{self.PORT_PC}", f"tcp:{self.PORT_DEV}")
         for _ in range(20):                    # 等 monkey 開好 port
             time.sleep(0.15)

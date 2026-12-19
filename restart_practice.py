@@ -90,6 +90,7 @@ _CLF = None
 
 def empty_count():
     global _CLF
+    c.force_layout("practice")
     if _CLF is None:
         from vision import Classifier
         _CLF = Classifier()

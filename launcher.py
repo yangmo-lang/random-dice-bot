@@ -372,8 +372,14 @@ class App:
         if p and p.poll() is None:
             # trial.py 會再開子程式，要連子程序一起停；平常放背景避免卡住視窗
             def kill():
-                subprocess.run(["taskkill", "/T", "/F", "/PID", str(p.pid)], capture_output=True,
-                               timeout=5, creationflags=NOWIN)
+                try:
+                    subprocess.run(["taskkill", "/T", "/F", "/PID", str(p.pid)], capture_output=True,
+                                   timeout=5, creationflags=NOWIN)
+                except (OSError, subprocess.SubprocessError):
+                    try:
+                        p.kill()
+                    except OSError:
+                        pass
             if sync:
                 kill()
             else:
@@ -445,12 +451,12 @@ if __name__ == "__main__":
     app = App(root)
     # 命令列直接開跑：launcher.py --mode 練習測試 --secs 300
     argv = sys.argv[1:]
-    if "--mode" in argv:
+    if "--mode" in argv and argv.index("--mode") + 1 < len(argv):
         key = argv[argv.index("--mode") + 1]
         hit = [i for i, m in enumerate(MODES) if key in m[0]]
         if hit:
             app.pick_mode(hit[0])
-            if "--secs" in argv:
+            if "--secs" in argv and argv.index("--secs") + 1 < len(argv):
                 app.secs.set(argv[argv.index("--secs") + 1])
             root.after(800, app.start)
     root.mainloop()
