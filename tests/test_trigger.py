@@ -550,7 +550,7 @@ def t_sword_merge_decompose_rules():
     keepers3, fodder3, _ = B.split_board(b3)
     check("同時有 轉換2 與 扭曲3 時，分解優先清會亂換位的 轉換2", B.pick_decompose(b3, fodder3, keepers3, fodder3) == 5)
 
-    # 4. 騎士前一回合（回合 14）留藍拉高至 BOSS_KEEP_LATE (4)
+    # 4. 騎士前一回合（回合 14）留藍拉高至 BOSS_KEEP_KNIGHT (4)
     wb = B.WaveBossTracker()
     img = np.zeros((960, 540, 3), np.uint8)
     old_cb, old_bi, old_wn, old_lm = B.card_bonus, B.boss_info, B.wave_number, B.late_mode
@@ -561,7 +561,7 @@ def t_sword_merge_decompose_rules():
     try:
         wb.update_wave(img, 10.0)
         _, hold, _, keep = wb.update_wave(img, 10.2)
-        check("第 14 回合（騎士前）留藍自動提高至 BOSS_KEEP_LATE (4)", hold and wb.knight_next and keep == B.BOSS_KEEP_LATE)
+        check("第 14 回合（騎士前）留藍自動提高至 BOSS_KEEP_KNIGHT (4)", hold and wb.knight_next and keep == B.BOSS_KEEP_KNIGHT == 4)
     finally:
         B.card_bonus, B.boss_info, B.wave_number, B.late_mode = old_cb, old_bi, old_wn, old_lm
 
@@ -1098,7 +1098,7 @@ def t_melody_deck_and_farm():
             check("15 格全明朗僅剩魔劍時 only_swords_left 為 True 並自砍收尾",
                   B.only_swords_left(bs_unk, fs_f, ks_f) and B.pick_sword_victim(bs_unk, fs_f, ks_f, fs_f) == 14)
 
-            # 16. 第 44 回合（第 1 波雙王 45 回合前）自動留 4 顆滿藍；高速王已到出口時即使 boss_out=False 也立刻保命開火
+            # 16. 第 44 回合（第 1 波雙王 45 回合前）自動留 BOSS_KEEP_LATE (6)，動態封頂 7 藍留 5／8 藍留 6；高速王出口備援
             wb_44 = B.WaveBossTracker()
             B.card_bonus = lambda im: 1
             B.boss_info = lambda im, **k: (3, False, False)
@@ -1106,7 +1106,21 @@ def t_melody_deck_and_farm():
             B.late_mode = lambda im: False
             wb_44.update_wave(img_z, 500.0)
             _, hold44, _, keep44 = wb_44.update_wave(img_z, 500.2)
-            check("第 44 回合（雙王 45 前）自動留 BOSS_KEEP_LATE (4) 顆滿藍", hold44 and keep44 == 4)
+            check("第 44 回合（雙王 45 前）自動留 BOSS_KEEP_LATE (6) 顆滿藍", hold44 and keep44 == B.BOSS_KEEP_LATE == 6)
+            # 驗證 7 藍（巨扭（旋律））動態留 5 放 2、8 藍（巨扭）動態留 6 放 2
+            drags_em.clear()
+            B.field = lambda im, **k: (True, True, False)
+            b7 = {i: ("warp", 7, None) if B.WANT[i] == "warp" else ("boulder", 7, "red") for i in range(15)}
+            b7[5] = ("melody", 7, None)
+            for idx in (1, 2, 4, 6, 8, 9, 11):   # 7 顆滿藍＋4 顆紅
+                b7[idx] = ("boulder", 7, "charged")
+            wb_44.trigger_boulders(img_z, b7, FRESH, {}, 501.0, hold=True, boss_wave=False, keep=keep44, single_red=False)
+            check("45+ 7 藍滿版（巨扭（旋律））pre 波動態留 5 顆滿藍、放 2 顆清怪", len(drags_em) == 2)
+            drags_em.clear()
+            b8 = dict(b7)
+            b8[5] = ("boulder", 7, "charged")    # 8 顆滿藍＋4 顆紅
+            wb_44.trigger_boulders(img_z, b8, FRESH, {}, 502.5, hold=True, boss_wave=False, keep=keep44, single_red=False)
+            check("45+ 8 藍滿版（巨扭）pre 波動態留 6 顆滿藍、放 2 顆清怪", len(drags_em) == 2)
             img_noban = np.full((960, 540, 3), 120, np.uint8)
             wb_44.wave_state, wb_44.boss_out, wb_44.boss_since = "boss", False, 510.0
             B.path_zones = lambda im: {"top": 0, "bottom": 0, "warp": 0, "own_left": 0, "left": 0, "band": 100, "exit": 900}

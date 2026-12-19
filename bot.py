@@ -86,8 +86,9 @@ BOSS_SPAWN_PX = 400      # 左下出生區跟背景差這麼多像素 = boss 剛
 BOSS_WARP_PX = 950       # 扭曲範圍門檻（3 顆 7 星扭曲光圈底噪 ≤667）
 BOSS_GONE_PX = 1500     # boss 出生後左邊路線差異低於這個（加上橫路、出口也沒怪）= boss 沒了
 BOSS_FALLBACK = 15.0     # boss 回合開始幾秒還沒偵測到出場，就當作出來了（練習模式沒有背景圖）
-BOSS_KEEP_CHARGED = 2   # boss 前一回合留幾顆充滿的藍巨石（依場上藍總數動態封頂，至少留藍清小怪）
-BOSS_KEEP_LATE = 4      # 45 回合後雙 boss：最多留 4 顆（至少留 1–2 顆清小怪，快漏怪時解除保留）
+BOSS_KEEP_CHARGED = 2   # 前期一般單王前一回合留幾顆充滿的藍巨石（依場上藍總數動態封頂，至少留藍清小怪）
+BOSS_KEEP_KNIGHT = 4    # 第 14 回合（騎士前）留 4 顆充滿藍巨石避免被轉盤
+BOSS_KEEP_LATE = 6      # 45 回合後雙 boss（含第 44 回合）：最多留 6 顆（依 total_blues-2 動態封頂：7 藍留 5、8 藍留 6，讓第 1、2 隻王各有 3 發齊射；快漏怪時解除保留）
 BOSS_WARP_RESERVE = 0   # 零延遲出生秒殺：4500+ 回合王前搖僅 1.0 秒、走進圈前就會放技能，不等進圈直接在傳送門露頭當幀並行連發秒掉
 BOSS_WARP_WAIT = 0.0    # 不等進圈（保留常數供調參）
 BOSS_LATE_BURST_CAP = 3 # 45+ 雙王單輪並行連發上限（3 發 ~0.33 秒直接秒第 1 隻並留彈給第 2 隻；若未死 50ms 後立刻再補 3 發）
@@ -1142,7 +1143,8 @@ class WaveBossTracker:
             self.wave_n = self.wave_n + 1 if wr == self.wave_raw else 1
             self.wave_raw = wr
             late = self.is_late
-            keep = BOSS_KEEP_LATE if (late or self.knight_next or wave_no == 44) else BOSS_KEEP_CHARGED
+            keep = (BOSS_KEEP_LATE if (late or wave_no == 44)
+                    else (BOSS_KEEP_KNIGHT if self.knight_next else BOSS_KEEP_CHARGED))
             # 連 2 張才換狀態；但「boss 前一回合 → boss 回合」看的是右上卡牌（每張都一樣、很穩），1 張就換：
             # 騎士在回合一開始就出生、約 1 秒轉盤面，多等一張（0.5–0.8 秒）就來不及（2026-12-18 mon4 第 15 回合）
             if (self.wave_n >= 2 or (wr == "boss" and self.wave_state == "pre")) and wr != self.wave_state:
@@ -1151,7 +1153,8 @@ class WaveBossTracker:
                     self.knight_next = bool(k_gray) or (
                         wave_no + 1 in KNIGHT_WAVES if wave_no is not None
                         else self.boss_count + 1 in KNIGHT_BOSS_NO and not late)
-                    keep = BOSS_KEEP_LATE if (late or self.knight_next or wave_no == 44) else BOSS_KEEP_CHARGED
+                    keep = (BOSS_KEEP_LATE if (late or wave_no == 44)
+                            else (BOSS_KEEP_KNIGHT if self.knight_next else BOSS_KEEP_CHARGED))
                     self.boss_shots = 0
                     self.boss_fired_at = 0.0
                     acts.append(f"boss 快到了：留 {keep} 顆充滿的藍巨石")
@@ -1171,8 +1174,8 @@ class WaveBossTracker:
             if self.wave_state == "pre":
                 self.knight_next = (self.knight_next or bool(k_gray)   # boss 前一回合只要有一張認出騎士圖示就記住
                                     or (wave_no is not None and wave_no + 1 in KNIGHT_WAVES))
-                if self.knight_next:
-                    keep = BOSS_KEEP_LATE                              # 騎士前一回合（如第 14 回合）提高留藍至 4 顆避免被轉盤
+                if self.knight_next and not late and wave_no != 44:
+                    keep = max(keep, BOSS_KEEP_KNIGHT)                 # 騎士前一回合（如第 14 回合）提高留藍至 4 顆避免被轉盤
             if boss_wave_flag_lit(self.wave_state, k_lit):
                 self.knight_next = True                                # boss 回合圖示亮起是亮的騎士
             boss_wave = self.wave_state == "boss"
@@ -1737,6 +1740,247 @@ def show(board):
         " ".join(label(board[r * 5 + col]).ljust(4, "　") for col in range(5)) for r in range(3))
 
 
+def sync_coop_layout(img, wb):
+    """非鎖定合作模式下依畫面更新盤面座標，有切換時回傳 True。"""
+    mode_before = list(c.ROWS_Y)
+    if not (c.ROWS_Y == c.ROWS_Y_COOP and (card_bonus(img) is not None or wb.is_late)):
+        c.set_layout(img)
+    return c.ROWS_Y != mode_before
+
+
+def melody_farm_step(board, stable, fresh, km, ban, now, avoid_red=None):
+    """共用旋律刷藍規劃：來源旋律與目標紅／藍巨石皆須通過 is_stable(2 幀, 0.4 秒)。"""
+    mel_src = {i for i in km - ban if is_stable(stable, board, fresh, i, now, 2, 0.4)}
+    mel_ban = ban | {i for i in board if not is_stable(stable, board, fresh, i, now, 2, 0.4)}
+    return plan_melody_farm(board, mel_src, ban_dst=mel_ban, avoid_red=avoid_red)
+
+
+def loop_sleep(wb, critical, acts, idle):
+    """共用主迴圈休眠節奏：王波全程 20 FPS、關鍵期 0.15s、單紅換位確認 0.06s、閒置漸進降頻。"""
+    cap = IDLE_MAX_BOULDER if BOULDER_TRIGGER else IDLE_MAX
+    if wb.waiting_boss() or wb.wave_state == "boss":
+        time.sleep(0.05)       # 王回合全程 20 FPS 緊盯（含等露頭與雙王第 1、2 隻間隔），絕不拉長休眠錯過王
+    elif critical:
+        time.sleep(0.15)       # boss 前一回合或關鍵期：看得很勤
+    elif wb.anchor_pending:
+        time.sleep(0.06)       # 單紅剛開火，短等 1 幀確認 50% 換位落點
+    elif not any(a.startswith("巨石觸發") for a in acts):   # 剛觸發過就馬上再看一次
+        time.sleep(min(cap, TICK + 0.25 * idle))
+
+
+class LayoutRunner:
+    """排版期共用狀態與執行引擎（bot.py 與 juniu.py 共用同一份實作，消除雙份維護漂移）。"""
+
+    def __init__(self, fmt_cell=lambda i: f"格 {i}", fmt_msg=lambda m: m):
+        self.fmt_cell = fmt_cell
+        self.fmt_msg = fmt_msg
+        self.last_transfer = 0.0
+        self.last_sword = 0.0
+        self.melody_wait = 0.0
+        self.sword_victim = None
+        self.up_i = 0
+        self.last_move = None
+        self.banned = {}
+        self.decomp = None
+        self.decomp_wait = 0.0
+        self.last_sp = 0.0
+
+    def reset_transient(self):
+        self.last_move = self.decomp = self.sword_victim = None
+
+    def reset_match(self):
+        self.banned.clear()
+        self.decomp_wait = 0.0
+        self.melody_wait = 0.0
+        self.reset_transient()
+
+    def expire_banned(self, now):
+        for i in [i for i, t in self.banned.items() if now > t]:
+            del self.banned[i]
+
+    def try_upgrade(self, img, acts):
+        """輪流檢查 UPGRADE_ORDER，點第一顆可升的升級鈕（滿級 MAX 或升不起會變灰跳過）。"""
+        if not UPGRADE_ORDER:
+            return False
+        for _ in range(len(UPGRADE_ORDER)):
+            k = UPGRADE_ORDER[self.up_i % len(UPGRADE_ORDER)]
+            self.up_i += 1
+            if upgrade_ok(img, k):
+                c.tap(c.UPGRADE_X[k], c.UPGRADE_Y)
+                acts.append("升級")
+                return True
+        return False
+
+    def step(self, img, clf, board, fresh, seen, stable, fired, acts, now, boss_crit,
+             practice_sp=False, basic=False, allow_transfer=True, allow_sword_master=True):
+        """執行一輪排版期決策與操作（召喚→魔劍→小丑／合成／卡盤／旋律→分解→升級→拖曳）。
+        回傳更新後的 (img, board, fresh, now)。"""
+        has_empty = any(d[0] == "empty" for d in board.values())
+        can_summon = summon_ready(img)
+        if (practice_sp and has_empty and not can_summon and now_sp_ok(img)
+                and time.time() - self.last_sp > 3):
+            c.tap(*PRACTICE_SP_BTN)            # 只在練習模式畫面才按（正式對局沒有這顆）
+            self.last_sp = time.time()
+            acts.append("練習補 SP")
+            c.sleep(0.3)
+            img = c.screencap()
+            can_summon = summon_ready(img)
+        if has_empty and can_summon:
+            for _ in range(SUMMON_TAPS):
+                c.tap(*c.SUMMON)
+            acts.append("召喚")
+
+        keepers, fodder, need = split_board(board)
+        unstick_monocolor(board, keepers, fodder)
+        ensure_melody_slot(board, keepers, fodder)
+        km = kept_melodies(board)
+        move = None
+        if basic:
+            move = plan_merge(board, {i for i, d in board.items() if d[0] not in ("empty", "blocked")}, max_pip=6)
+        else:
+            if (allow_sword_master and USE_SWORD_MASTER and now - self.last_sword > SWORD_EVERY
+                    and any(d[0] == "sword" for d in board.values())):
+                m = pick_master(board)
+                if m is not None:
+                    c.tap(c.UPGRADE_X[DICE.index("sword")], c.UPGRADE_Y)
+                    c.sleep(0.5)
+                    c.tap(c.COLS_X[m % 5], c.ROWS_Y[m // 5])
+                    self.last_sword = now
+                    acts.append(f"魔劍主人 {label(board[m])}")
+                    c.sleep(0.3)
+                    board, fresh = merge_board_reads(clf.read_board(c.screencap()), seen, stable, time.time())
+                    keepers, fodder, need = split_board(board)
+                    unstick_monocolor(board, keepers, fodder)
+                    ensure_melody_slot(board, keepers, fodder)
+                    km = kept_melodies(board)
+            if self.sword_victim:
+                sv, sv_dice, sv_until = self.sword_victim
+                cur_sv = board.get(sv, ("unknown", 0, None))
+                # 魔劍紫色倒數光環偶爾會讓點數讀數抖動：只在時間到、該格變空、變成別種骰子或已放對時才解鎖
+                if (now >= sv_until or cur_sv[0] == "empty"
+                        or (cur_sv[0] != "unknown" and (cur_sv[0] != sv_dice[0] or fits(sv, cur_sv) or sv in km))):
+                    self.sword_victim = None
+            sword_lock = {self.sword_victim[0]} if self.sword_victim else set()
+            early = len(keepers) < SWORD_MID_AT
+            decomp_ready = DECOMPOSE and now >= self.decomp_wait and not self.decomp and decompose_ready(img)
+            sure_decomp = ({i for i in fodder - set(self.banned) - fired - sword_lock
+                            if is_stable(stable, board, fresh, i, now, DECOMPOSE_CONFIRM, 0.8)}
+                           if decomp_ready else set())
+            has_decomp_target = (pick_decompose(board, sure_decomp, keepers, fodder) is not None) if sure_decomp else False
+            # 這輪剛拖過巨石就不用魔劍：拖曳後馬上按魔劍鈕，選主人的點擊常被吃掉（選單卡住）
+            if (sword_phase(board, keepers) and (early or not has_decomp_target) and not fired and not boss_crit
+                    and now - self.last_sword > SWORD_EVERY
+                    and any(d[0] == "sword" for d in board.values())):
+                decomp_pending = {self.decomp[0]} if self.decomp else set()
+                sword_pool = {i for i in fodder - fired - decomp_pending - sword_lock - set(self.banned)
+                              if (not has_empty or board[i][1] >= 2)
+                              and is_stable(stable, board, fresh, i, now, 2, 0.4)}
+                v = pick_sword_victim(board, sword_pool, keepers, fodder)
+                if v is not None:
+                    res = sword_pick(v)
+                    t_sw = time.time()
+                    if res == "ok":
+                        self.last_sword = t_sw
+                        self.sword_victim = (v, board[v], t_sw + 10.5)
+                        sword_lock = {v}
+                        fired.add(v)
+                        acts.append(f"魔劍清除 {label(board[v])}（{self.fmt_cell(v)}）")
+                    elif res == "not_open":
+                        self.last_sword = t_sw - SWORD_EVERY + 5.0   # 冷卻中／選單沒開：5 秒後再試，別狂點卡操作
+                        acts.append("魔劍選單未開（冷卻中）")
+                    else:
+                        self.last_sword = t_sw - SWORD_EVERY + 3.0
+                        self.banned[v] = t_sw + 5.0                  # 該格點不掉（剛換位？）：暫時避開 5 秒
+                        acts.append(f"魔劍清除 {label(board[v])}（{self.fmt_cell(v)}）：選單沒關，已取消")
+                    img = c.screencap()
+                    now = time.time()
+                    board, fresh = merge_board_reads(clf.read_board(img), seen, stable, now)
+                    has_empty = any(d[0] == "empty" for d in board.values())
+                    keepers, fodder, need = split_board(board)
+                    unstick_monocolor(board, keepers, fodder)
+                    ensure_melody_slot(board, keepers, fodder)
+                    km = kept_melodies(board)
+            if allow_transfer and not move and TRANSFER_EVERY and now - self.last_transfer > TRANSFER_EVERY:
+                move = plan_transfer(board)
+                if move:
+                    self.last_transfer = now
+            # 上一次拖曳後兩格都沒變 → 失敗（例如被王沉默）：目標格封鎖 15 秒、來源格 3 秒；
+            # 若剛拖完未滿 0.8 秒但格子已變化就立刻清掉，未變化則先鎖住這兩格避免重複拖曳覆蓋計時
+            pending_move = set()
+            if self.last_move:
+                la, lb, da, db, lt = self.last_move
+                if (la in fresh and board[la] != da) or (lb in fresh and board[lb] != db):
+                    self.last_move = None
+                elif now - lt > 0.8:
+                    # 僅在當幀真的確認至少一格仍未變化才封鎖；若全程被特效遮成 unknown 則直接清掉不誤封
+                    if (la in fresh and board[la] == da) or (lb in fresh and board[lb] == db):
+                        if da[0] == "joker" and db[0] == "boulder":
+                            self.banned[la] = now + 15   # 小丑複製巨石沒反應：只封小丑 15 秒，絕不誤封巨石影響打王觸發
+                            acts.append(f"{self.fmt_cell(la)}小丑複製沒反應，暫停 15 秒")
+                        else:
+                            self.banned[lb] = now + 15
+                            self.banned[la] = now + 3
+                            acts.append(f"{self.fmt_cell(lb)}沒反應，暫停 15 秒")
+                    self.last_move = None
+                else:
+                    pending_move = {la, lb}
+            if self.decomp:
+                di, before, dt = self.decomp
+                if di in fresh and board[di] != before:
+                    self.decomp = None
+                elif now - dt > 1.0:        # 超過 1 秒骰子還在：分解冷卻中
+                    self.decomp_wait = now + DECOMPOSE_RETRY
+                    acts.append("分解冷卻中")
+                    self.decomp = None
+            pending_decomp = {self.decomp[0]} if self.decomp else set()
+            ban = set(self.banned) | fired | pending_move | pending_decomp | sword_lock
+            usable = fodder - ban
+            sure_usable = {i for i in usable if is_stable(stable, board, fresh, i, now, 2, 0.4)}
+            joker_ban = ban | {i for i in board if not is_stable(stable, board, fresh, i, now, 2, 0.4)}
+            merge_skip = kept_swords(board, keepers, fodder) | (kept_transfers(board, keepers) if allow_transfer else set())
+            move = (move
+                    or (plan_transfer_layout(board, sure_usable, keepers) if allow_transfer else None)
+                    or plan_joker(board, sure_usable, need, joker_ban)
+                    or (plan_merge(board, sure_usable - merge_skip) if (not has_empty or can_summon) else None))
+            if (not move or move[2].startswith("巨石觸發")) and not has_empty:
+                move = plan_unstuck(board, keepers, sure_usable, fodder) or move
+            if not move and KEEP_MELODY > 0 and not boss_crit and not fired and now >= self.melody_wait:
+                move = melody_farm_step(board, stable, fresh, km, ban, now)
+            if DECOMPOSE and not boss_crit and now >= self.decomp_wait and not self.decomp and decompose_ready(img):
+                sure = {i for i in fodder - ban
+                        if is_stable(stable, board, fresh, i, now, DECOMPOSE_CONFIRM, 0.8)}
+                i = pick_decompose(board, sure, keepers, fodder)
+                if i is not None and not (move and i in move[:2]):
+                    if SAVE_DECOMP:
+                        try:
+                            from PIL import Image
+                            cx, cy = c.COLS_X[i % 5], c.ROWS_Y[i // 5]
+                            Image.fromarray(img[cy - 40:cy + 40, cx - 40:cx + 40, :3]).resize((160, 160)).save(
+                                os.path.join(os.path.dirname(os.path.abspath(__file__)), "logs",
+                                             time.strftime("decomp_%H%M%S_") + f"{i}.png"))
+                        except (OSError, ValueError):
+                            pass
+                    c.swipe(c.COLS_X[i % 5], c.ROWS_Y[i // 5], *c.DECOMPOSE, 300)
+                    t_dec = time.time()
+                    self.decomp = (i, board[i], t_dec)
+                    self.decomp_wait = t_dec + DECOMPOSE_COOLDOWN
+                    fired.add(i)
+                    acts.append(f"分解 {label(board[i])}（{self.fmt_cell(i)}）")
+            will_open = (self.decomp is not None) or (move is not None and move[2].startswith("合成"))
+            if not has_empty and not will_open:
+                self.try_upgrade(img, acts)
+        if move:
+            a, b, msg = move
+            c.drag_cell(a, b)
+            if msg.startswith("旋律"):
+                self.melody_wait = time.time() + MELODY_COOLDOWN   # 旋律同點互換可能仍為同色紅巨石，不進 last_move 防誤封紅格
+            else:
+                self.last_move = (a, b, board[a], board[b], time.time())
+            acts.append(self.fmt_msg(msg))
+            fired |= {a, b}
+        return img, board, fresh, now
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--dry", action="store_true")
@@ -1756,15 +2000,7 @@ def main():
 
     clf = Classifier(names=DICE)
     start = time.time()
-    last_transfer = last_sword = 0.0
-    melody_wait = 0.0      # 旋律交換冷卻到期時間
-    sword_victim = None    # (格, 當時骰子, 保護到的時間)：魔劍選中後 10 秒內不拿去合成或分解
-    up_i = 0
-    last_move = None   # (a, b, 拖之前的 a, 拖之前的 b, 時間)
-    banned = {}        # 格 → 封鎖到的時間（被沉默等原因，拖了沒反應）
-    decomp = None          # (格, 當時的骰子, 時間)：上次分解，下一輪檢查有沒有成功
-    decomp_wait = 0.0      # 冷卻到這個時間前不分解
-    last_sp = 0.0
+    lr = LayoutRunner()
     seen = {}              # 格 → (最後一次認得出來的骰子, 時間)
     stable = {}            # 格 → (骰子, 連續幾張都讀到它)
     idle = 0               # 連續沒事做的輪數（拿來拉長截圖間隔）
@@ -1815,7 +2051,6 @@ def main():
                 lower_priority()     # 雷電剛被重開：重新確認宿主防干擾設定
         off = 0 if battle_now else off + 1
         if off and not paused and not args.dry and sword_close_n < 2 and "sword" in DICE and sword_menu_open(img):
-            # 魔劍選單卡住時蓋住 SP 圖示 → 立刻關掉（最多連續試 2 次，免得誤判卡無限迴圈）
             c.tap(c.UPGRADE_X[DICE.index("sword")], c.UPGRADE_Y)
             sword_close_n += 1
             print(time.strftime("%H:%M:%S"), "魔劍選主人選單卡著，立刻按魔劍鈕關掉", flush=True)
@@ -1847,16 +2082,12 @@ def main():
             paused = False
             if time.time() - paused_at > 15:
                 wb.reset_match()           # 停很久 = 換了一場
-                banned.clear()
-                decomp_wait = 0.0
-                melody_wait = 0.0
+                lr.reset_match()
+            else:
+                lr.reset_transient()
             seen.clear()
             stable.clear()                 # 連續讀數也作廢（換場後同一格可能剛好同樣讀數）
-            last_move = decomp = sword_victim = None
-        mode_before = list(c.ROWS_Y)
-        if not (c.ROWS_Y == c.ROWS_Y_COOP and (card_bonus(img) is not None or wb.is_late)):
-            c.set_layout(img)
-        if c.ROWS_Y != mode_before:
+        if sync_coop_layout(img, wb):
             print(f"盤面座標切換 → {c.ROWS_Y}", flush=True)
             seen.clear()
             stable.clear()
@@ -1866,199 +2097,20 @@ def main():
             print(show(board))
             return
         now = time.time()
-        for i in [i for i, t in banned.items() if now > t]:
-            del banned[i]
+        lr.expire_banned(now)
         # 巨石觸發最優先：每輪一開始就把所有充滿的藍巨石各拖到一顆紅巨石（回合高時王前搖短，要快）
-        fired, acts, critical = wb.step(img, board, fresh, banned, now, allow_trigger=not args.basic)
+        fired, acts, critical = wb.step(img, board, fresh, lr.banned, now, allow_trigger=not args.basic)
         boss_crit = wb.boss_critical()
-        has_empty = any(d[0] == "empty" for d in board.values())
-        can_summon = summon_ready(img)
-        if (args.practice_sp and has_empty and not can_summon and now_sp_ok(img)
-                and time.time() - last_sp > 3):
-            c.tap(*PRACTICE_SP_BTN)            # 只在練習模式畫面才按（正式對局沒有這顆）
-            last_sp = time.time()
-            acts.append("練習補 SP")
-            c.sleep(0.3)
-            img = c.screencap()
-            can_summon = summon_ready(img)
-        if has_empty and can_summon:
-            for _ in range(SUMMON_TAPS):
-                c.tap(*c.SUMMON)
-            acts.append("召喚")
-
-        keepers, fodder, need = split_board(board)
-        unstick_monocolor(board, keepers, fodder)
-        ensure_melody_slot(board, keepers, fodder)
-        km = kept_melodies(board)
         if STOP_WHEN_DONE and not args.dry:
-            # 版面排完就自己停：15 格都是這張圖真的看到（不是沿用的舊讀數）而且位置正確，連續 STOP_CONFIRM 秒
+            km = kept_melodies(board)
             full = (len(km) >= KEEP_MELODY
                     and all(i in fresh and (fits(i, board[i]) or i in km) for i in range(15)))
             done_since = (done_since or now) if full else None
             if done_since and now - done_since >= STOP_CONFIRM:
                 print(time.strftime("%H:%M:%S"), f"版面排完（15/15 連續 {STOP_CONFIRM:.0f} 秒），自動停止", flush=True)
                 break
-        move = None
-        if args.basic:
-            move = plan_merge(board, {i for i, d in board.items() if d[0] not in ("empty", "blocked")}, max_pip=6)
-        else:
-            if (USE_SWORD_MASTER and now - last_sword > SWORD_EVERY
-                    and any(d[0] == "sword" for d in board.values())):
-                m = pick_master(board)
-                if m is not None:
-                    c.tap(c.UPGRADE_X[DICE.index("sword")], c.UPGRADE_Y)
-                    c.sleep(0.5)
-                    c.tap(c.COLS_X[m % 5], c.ROWS_Y[m // 5])
-                    last_sword = now
-                    acts.append(f"魔劍主人 {label(board[m])}")
-                    c.sleep(0.3)
-                    board, fresh = merge_board_reads(clf.read_board(c.screencap()), seen, stable, time.time())
-                    keepers, fodder, need = split_board(board)
-                    unstick_monocolor(board, keepers, fodder)
-                    ensure_melody_slot(board, keepers, fodder)
-            # 魔劍本身不花 SP，但骰子消失後補位要召喚（費用越來越高）。
-            # 實測前期一直清 1 點骰，SP 被補位吃光、盤面清空 → 盤沒滿時只砍 2 點以上（減半不會消失）
-            # 使用者指定：分解優先，分解冷卻中才用魔劍
-            # 前期（正確 < SWORD_MID_AT）：魔劍優先，把 2 點以上的錯位骰砍到 1 點再拿去合
-            if sword_victim:
-                sv, sv_dice, sv_until = sword_victim
-                cur_sv = board.get(sv, ("unknown", 0, None))
-                # 魔劍紫色倒數光環偶爾會讓點數讀數抖動：只在使用時間到、該格變空、變成別種骰子或已放對時才解鎖
-                if now >= sv_until or cur_sv[0] == "empty" or (cur_sv[0] != "unknown" and (cur_sv[0] != sv_dice[0] or fits(sv, cur_sv) or sv in km)):
-                    sword_victim = None
-            sword_lock = {sword_victim[0]} if sword_victim else set()
-            early = len(keepers) < SWORD_MID_AT
-            decomp_ready = DECOMPOSE and now >= decomp_wait and not decomp and decompose_ready(img)
-            sure_decomp = ({i for i in fodder - set(banned) - fired - sword_lock
-                            if is_stable(stable, board, fresh, i, now, DECOMPOSE_CONFIRM, 0.8)}
-                           if decomp_ready else set())
-            has_decomp_target = (pick_decompose(board, sure_decomp, keepers, fodder) is not None) if sure_decomp else False
-            # 這輪剛拖過巨石就不用魔劍：拖曳後馬上按魔劍鈕，選主人的點擊常被吃掉（選單卡住）
-            if (sword_phase(board, keepers) and (early or not has_decomp_target) and not fired and not boss_crit
-                    and now - last_sword > SWORD_EVERY
-                    and any(d[0] == "sword" for d in board.values())):
-                decomp_pending = {decomp[0]} if decomp else set()
-                # 盤沒滿時先篩出 2 點以上再挑目標，同時排除無反應封鎖格（banned）與待分解／已砍格；
-                # 須連續至少 2 幀讀到同一顆錯位骰才用魔劍砍，防止單幀特效誤讀把排好的骰子砍掉
-                sword_pool = {i for i in fodder - fired - decomp_pending - sword_lock - set(banned)
-                              if (not has_empty or board[i][1] >= 2)
-                              and is_stable(stable, board, fresh, i, now, 2, 0.4)}
-                v = pick_sword_victim(board, sword_pool, keepers, fodder)
-                if v is not None:
-                    res = sword_pick(v)
-                    t_sw = time.time()
-                    if res == "ok":
-                        last_sword = t_sw
-                        sword_victim = (v, board[v], t_sw + 10.5)
-                        sword_lock = {v}
-                        fired.add(v)
-                        acts.append(f"魔劍清除 {label(board[v])}（格 {v}）")
-                    elif res == "not_open":
-                        last_sword = t_sw - SWORD_EVERY + 5.0   # 冷卻中／選單沒開：5 秒後再試，別狂點卡操作
-                        acts.append("魔劍選單未開（冷卻中）")
-                    else:
-                        last_sword = t_sw - SWORD_EVERY + 3.0
-                        banned[v] = t_sw + 5.0                  # 該格點不掉（剛換位？）：暫時避開 5 秒
-                        acts.append(f"魔劍清除 {label(board[v])}（格 {v}）：選單沒關，已取消")
-                    img = c.screencap()
-                    now = time.time()
-                    board, fresh = merge_board_reads(clf.read_board(img), seen, stable, now)
-                    has_empty = any(d[0] == "empty" for d in board.values())
-                    keepers, fodder, need = split_board(board)
-                    unstick_monocolor(board, keepers, fodder)
-                    ensure_melody_slot(board, keepers, fodder)
-            if not move and TRANSFER_EVERY and now - last_transfer > TRANSFER_EVERY:
-                move = plan_transfer(board)
-                if move:
-                    last_transfer = now
-            # 上一次拖曳後兩格都沒變 → 失敗（例如被王沉默）：目標格封鎖 15 秒、來源格 3 秒；
-            # 若剛拖完未滿 0.8 秒但格子已變化就立刻清掉，未變化則先鎖住這兩格避免重複拖曳覆蓋計時
-            pending_move = set()
-            if last_move:
-                la, lb, da, db, lt = last_move
-                if (la in fresh and board[la] != da) or (lb in fresh and board[lb] != db):
-                    last_move = None
-                elif now - lt > 0.8:
-                    # 僅在當幀真的確認至少一格仍未變化才封鎖；若全程被特效遮成 unknown 則直接清掉不誤封
-                    if (la in fresh and board[la] == da) or (lb in fresh and board[lb] == db):
-                        if da[0] == "joker" and db[0] == "boulder":
-                            banned[la] = now + 15   # 小丑複製巨石沒反應：只封小丑 15 秒，絕不誤封巨石影響打王觸發
-                            acts.append(f"格 {la} 小丑複製沒反應，暫停 15 秒")
-                        else:
-                            banned[lb] = now + 15
-                            banned[la] = now + 3
-                            acts.append(f"格 {lb} 沒反應，暫停 15 秒")
-                    last_move = None
-                else:
-                    pending_move = {la, lb}
-            if decomp:
-                di, before, dt = decomp
-                if di in fresh and board[di] != before:
-                    decomp = None
-                elif now - dt > 1.0:        # 超過 1 秒骰子還在：分解冷卻中
-                    decomp_wait = now + DECOMPOSE_RETRY
-                    acts.append("分解冷卻中")
-                    decomp = None
-            pending_decomp = {decomp[0]} if decomp else set()
-            ban = set(banned) | fired | pending_move | pending_decomp | sword_lock
-            usable = fodder - ban
-            # 合成／小丑複製／卡住湊對會改變骰子種類：只對當幀清晰可見（fresh）且連續 ≥2 幀讀到同一顆錯位骰操作，
-            # 避免單幀誤讀或被特效蓋住的過期記憶把排好的骰子合掉
-            sure_usable = {i for i in usable if is_stable(stable, board, fresh, i, now, 2, 0.4)}
-            joker_ban = ban | {i for i in board if not is_stable(stable, board, fresh, i, now, 2, 0.4)}
-            move = (move or plan_transfer_layout(board, sure_usable, keepers) or plan_joker(board, sure_usable, need, joker_ban)
-                    or (plan_merge(board, sure_usable - kept_transfers(board, keepers) - kept_swords(board, keepers, fodder))
-                        if (not has_empty or can_summon) else None))
-            # ↑ 有空格又叫不起骰子時不合成：合了只會少一顆骰子、DPS 掉、SP 更少
-            if (not move or move[2].startswith("巨石觸發")) and not has_empty:
-                move = plan_unstuck(board, keepers, sure_usable, fodder) or move
-            if not move and KEEP_MELODY > 0 and not boss_crit and not fired and now >= melody_wait:
-                mel_src = {i for i in kept_melodies(board) - ban
-                           if is_stable(stable, board, fresh, i, now, 2, 0.4)}
-                mel_ban = ban | {i for i in board if not is_stable(stable, board, fresh, i, now, 2, 0.4)}
-                move = plan_melody_farm(board, mel_src, ban_dst=mel_ban)
-            # 巨石觸發幾乎每輪都有，不能擋住分解
-            # 分解冷卻好了就用（不必等盤面滿）；不分解這輪要拖的骰子與魔劍正在砍的目標
-            if DECOMPOSE and not boss_crit and now >= decomp_wait and not decomp and decompose_ready(img):
-                # 分解會把骰子丟掉：只挑「連續 DECOMPOSE_CONFIRM 張都看到同一顆」且未被封鎖／拖曳／魔劍選中的格子
-                sure = {i for i in fodder - ban
-                        if is_stable(stable, board, fresh, i, now, DECOMPOSE_CONFIRM, 0.8)}
-                i = pick_decompose(board, sure, keepers, fodder)
-                if i is not None and not (move and i in move[:2]):
-                    if SAVE_DECOMP:
-                        try:      # 除錯：存下分解那格的畫面（logs/decomp_時間_格.png）
-                            from PIL import Image
-                            cx, cy = c.COLS_X[i % 5], c.ROWS_Y[i // 5]
-                            Image.fromarray(img[cy - 40:cy + 40, cx - 40:cx + 40, :3]).resize((160, 160)).save(
-                                os.path.join(os.path.dirname(os.path.abspath(__file__)), "logs",
-                                             time.strftime("decomp_%H%M%S_") + f"{i}.png"))
-                        except (OSError, ValueError):
-                            pass
-                    c.swipe(c.COLS_X[i % 5], c.ROWS_Y[i // 5], *c.DECOMPOSE, 300)
-                    t_dec = time.time()
-                    decomp = (i, board[i], t_dec)
-                    decomp_wait = t_dec + DECOMPOSE_COOLDOWN
-                    fired.add(i)
-                    acts.append(f"分解 {label(board[i])}（格 {i}）")
-            will_open = (decomp is not None) or (move is not None and move[2].startswith("合成"))
-            if not has_empty and not will_open and UPGRADE_ORDER:
-                # 滿級（MAX）或升不起的鈕，下面 SP 圖示會變灰 → 跳過，全灰就不點
-                for _ in range(len(UPGRADE_ORDER)):
-                    k = UPGRADE_ORDER[up_i % len(UPGRADE_ORDER)]
-                    up_i += 1
-                    if upgrade_ok(img, k):
-                        c.tap(c.UPGRADE_X[k], c.UPGRADE_Y)
-                        acts.append("升級")
-                        break
-        if move:
-            a, b, msg = move
-            c.drag_cell(a, b)
-            if msg.startswith("旋律"):
-                melody_wait = time.time() + MELODY_COOLDOWN   # 旋律同點互換可能仍為同色紅巨石，不進 last_move 防誤封紅格
-            else:
-                last_move = (a, b, board[a], board[b], time.time())
-            acts.append(msg)
-            fired |= {a, b}
+        img, board, fresh, now = lr.step(img, clf, board, fresh, seen, stable, fired, acts, now, boss_crit,
+                                         practice_sp=args.practice_sp, basic=args.basic)
         for i in fired:            # 動過的格子：舊讀數作廢，下次要重新看到才算
             seen.pop(i, None)
             stable.pop(i, None)
@@ -2066,16 +2118,9 @@ def main():
             print(time.strftime("%H:%M:%S"), "；".join(acts), flush=True)
         if args.seconds and time.time() - start > args.seconds:
             break
-        # 有實際動作（不只升級）就回到最快；閒著就每輪多睡 0.25 秒，上限 IDLE_MAX
         busy = any(not a.startswith("升級") for a in acts)
         idle = 0 if busy else idle + 1
-        cap = IDLE_MAX_BOULDER if BOULDER_TRIGGER else IDLE_MAX
-        if wb.waiting_boss() or wb.wave_state == "boss":
-            time.sleep(0.05)       # 王回合全程 20 FPS 緊盯（含雙王第 1、2 隻間隔），絕不拉長休眠錯過出王
-        elif critical:
-            time.sleep(0.15)       # boss 還沒死或下一隻是騎士的前一回合：看得很勤
-        elif not any(a.startswith("巨石觸發") for a in acts):   # 剛觸發過就馬上再看一次
-            time.sleep(min(cap, TICK + 0.25 * idle))
+        loop_sleep(wb, critical, acts, idle)
 
 
 if __name__ == "__main__":
