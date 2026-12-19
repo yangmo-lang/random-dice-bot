@@ -893,7 +893,7 @@ def t_anti_keeper_corruption():
         wb_lk.anchor_red = 6
         wb_lk.trigger_boulders(np.zeros((960, 540, 3), np.uint8), bs, set(bs), {}, 100.2,
                                hold=False, boss_wave=False, keep=2, single_red=True)
-        check("單紅維持期出口漏怪（僅背景偵測）立刻突破 0.5s 節流保命", len(drags_lk) == 1)
+        check("單紅維持期出口漏怪（僅背景偵測）立刻突破 0.5s 節流並解除單紅並行保命", len(drags_lk) == 2)
     finally:
         B.c.ROWS_Y[:] = old_rows
         B.white_zones, B.path_zones, B.c.drag_cell = old_wz, old_pz, old_drag
@@ -990,6 +990,66 @@ def t_melody_deck_and_farm():
         check("超過 10 秒無新失敗後自動解除 soft_banned", 0 not in tw_e.soft_banned(21.0))
         tw_e.check(be, {0, 6}, 21.0)
         check("過期後 fails 與 red_fail_srcs 自動清空", not tw_e.fails and not tw_e.red_fail_srcs)
+
+        # 11. 單紅維持期剛開火（anchor_pair 等待中）若遇出口漏怪 leaking=True，立刻破等待＋多紅並行全灌保命
+        import numpy as np
+        img_z = np.zeros((960, 540, 3), np.uint8)
+        old_rows = list(B.c.ROWS_Y)
+        old_f, old_pz, old_d = B.field, B.path_zones, B.c.drag_cell
+        old_cb, old_bi, old_wn, old_lm = B.card_bonus, B.boss_info, B.wave_number, B.late_mode
+        try:
+            B.c.force_layout("coop")
+            drags_em = []
+            B.c.drag_cell = lambda a, b_, ms=250: drags_em.append((a, b_))
+            B.field = lambda im, **k: (True, True, True)   # leaking=True 緊急漏怪
+            wb_em = B.WaveBossTracker()
+            wb_em.anchor_red = 6
+            wb_em.anchor_pair = (1, 6)
+            wb_em.anchor_fired_at = 100.0   # 才剛過 0.05s（原本會卡 anchor_pending 0.45s 不放）
+            b_em = {i: ("warp", 7, None) for i in range(15)}
+            for i in (2, 3, 4):
+                b_em[i] = ("boulder", 7, "charged")
+            for i in (6, 8, 9):
+                b_em[i] = ("boulder", 7, "red")
+            wb_em.trigger_boulders(img_z, b_em, FRESH, {}, 100.05, hold=False, boss_wave=False, keep=2, single_red=True)
+            check("單紅維持期出口漏怪立刻破 anchor 等待並多紅並行全灌保命（3 發）", len(drags_em) == 3)
+
+            # 12. 45+ 雙王在圈外（warp=373 < 950）就算場上有 7 顆滿藍，最多只打 1 發探傷不浪費 3 發在圈外
+            drags_em.clear()
+            B.field = lambda im, **k: (True, False, False)
+            B.path_zones = lambda im: {"top": 3000, "bottom": 3150, "warp": 373, "own_left": 3260, "left": 7000, "band": 400, "exit": 200}
+            wb_l7 = B.WaveBossTracker()
+            wb_l7.is_late, wb_l7.wave_state, wb_l7.boss_out, wb_l7.boss_seen = True, "boss", True, 200.0
+            b_l7 = {i: ("warp", 7, None) for i in range(15)}
+            for i in (1, 2, 4, 5, 6, 8, 9):
+                b_l7[i] = ("boulder", 7, "charged")
+            for i in (7, 12, 14):
+                b_l7[i] = ("boulder", 7, "red")
+            wb_l7.trigger_boulders(img_z, b_l7, FRESH, {}, 200.1, hold=False, boss_wave=True, keep=4, single_red=False)
+            check("45+ 雙王圈外即使 7 顆滿藍最多也只打 1 發探傷（保留 6 藍進扭曲圈秒殺）", len(drags_em) == 1)
+
+            # 13. 前期第 4/14 回合就算圓點閃爍（white=2 < 3），依 wave_no % 5 == 4 仍穩判 pre 不亂跳
+            wb_w4 = B.WaveBossTracker()
+            B.card_bonus = lambda im: 1
+            B.boss_info = lambda im, **k: (2, False, False)   # 圓點閃爍變 2
+            B.wave_number = lambda im: 14
+            B.late_mode = lambda im: False
+            wb_w4.update_wave(img_z, 300.0)
+            _, hold14, _, keep14 = wb_w4.update_wave(img_z, 300.2)
+            check("第 14 回合圓點閃爍變 2 時仍穩判 pre 並留 4 藍", hold14 and keep14 == 4)
+
+            # 14. 46–110 回合（cb=2）單幀 OCR 誤讀成 wave=5 時，is_late 不退回 False
+            wb_50 = B.WaveBossTracker()
+            wb_50.is_late = True
+            wb_50.wave_state = "pre"
+            B.card_bonus = lambda im: 2
+            B.wave_number = lambda im: 5
+            wb_50.update_wave(img_z, 400.0)
+            check("46–110 回合 cb=2 單幀誤讀 wave=5 時 is_late 鎖定不退回 False", wb_50.is_late)
+        finally:
+            B.c.ROWS_Y[:] = old_rows
+            B.field, B.path_zones, B.c.drag_cell = old_f, old_pz, old_d
+            B.card_bonus, B.boss_info, B.wave_number, B.late_mode = old_cb, old_bi, old_wn, old_lm
     finally:
         B.apply_deck("巨扭")
     check("切回巨扭牌組時 KEEP_MELODY 自動歸零", B.KEEP_MELODY == 0)

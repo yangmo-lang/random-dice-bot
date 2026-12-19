@@ -1097,9 +1097,7 @@ class WaveBossTracker:
             else:
                 self.rematch_n = 0
             if late_mode(img) or cb in (4, 6, 12) or (wave_no is not None and wave_no >= 45):
-                self.is_late = True                 # 進 45 回合後鎖定雙王模式，避免單幀誤判或 5 位數圓點位移退回前期
-            elif wave_no is not None and wave_no < 45 and cb in (1, 2, 3):
-                self.is_late = False
+                self.is_late = True                 # 進 45 回合後鎖定雙王模式，僅開新局 reset_match() 才解除，絕不因 46–110 回合（cb=2）單幀 OCR 誤讀退回前期
             if cb is None:
                 if self.is_late and wave_no is not None and wave_no >= 45:
                     # 45 回合後奇數回合必為雙 Boss、偶數回合必為 Boss 前小怪：就算未來出新獎勵數字也絕不卡死
@@ -1108,8 +1106,13 @@ class WaveBossTracker:
                     wr = self.wave_raw              # 認不出來（被遮住、換畫面）：維持原判斷
             elif cb in (3, 6, 12):
                 wr = "boss"
-            elif self.is_late or (white >= KNIGHT_HOLD_DOTS and (k_gray or BOSS_HOLD_ALL)):
-                wr = "pre"                          # boss 前一回合（45+ 回合每個非 Boss 回合必為 pre，不依賴圓點座標）
+            elif self.is_late:
+                wr = "pre"                          # 45+ 回合每個非 Boss 回合必為 pre，不依賴圓點座標
+            elif wave_no is not None and wave_no < 45 and BOSS_HOLD_ALL:
+                # 前期 5 回合一王：直接依回合數判第 4/9/14/…/44 回合為 pre，避免進度圓點閃爍導致 pre↔minion 亂跳把留藍放光
+                wr = "pre" if wave_no % 5 == 4 else "minion"
+            elif white >= KNIGHT_HOLD_DOTS and (k_gray or BOSS_HOLD_ALL):
+                wr = "pre"                          # 讀不到回合數時退回進度圓點判斷
             else:
                 wr = "minion"
             # 連 2 張讀到一樣才換狀態（圓點填色、換回合變暗時會跳來跳去）
@@ -1255,8 +1258,9 @@ class WaveBossTracker:
                 self._resolve_anchor_red(board, fresh, set(), (), (), now, want_wait=False)
         elif boss_wave and self.boss_out and self.boss_seen is None:
             self.boss_seen = now        # 雙王第 2 隻露頭：記錄新出生時間
-        if not single_red:
-            self.anchor_pair = None     # 王波切回多紅並行連發時清掉舊單紅配對，回小怪波再重新鎖定
+        use_single_red = single_red and not leaking
+        if not use_single_red:
+            self.anchor_pair = None     # 王波或出口漏怪緊急保命切回多紅並行連發時清掉舊單紅配對，回平時小怪波再重新鎖定
         if BOULDER_TRIGGER and allow_trigger and on_field:
             # 場上沒怪就先別放（使用者 2026-12-16：有怪再放巨石技能）
             # 來源藍巨石必須是這張圖真的看到充滿電；目標紅巨石若因剛射雷射粉紅閃光暫時 unknown，
@@ -1273,7 +1277,7 @@ class WaveBossTracker:
             no_dst = active_ban | ban_reds | {i for i in set(board) - fresh if kind(board[i]) != "boulder_red"}
             ban_pairs = self.tw.banned_pairs()
             only_red = None
-            if single_red and not blue_only:
+            if use_single_red and not blue_only:
                 blues = [i for i, d in board.items() if i not in no_src and d[0] == "boulder" and d[2] == "charged"]
                 only_red, waiting = self._resolve_anchor_red(board, fresh, no_dst, blues, ban_pairs, now)
                 if waiting:
@@ -1301,9 +1305,11 @@ class WaveBossTracker:
                     pz = path_zones(img) if c.ROWS_Y == c.ROWS_Y_COOP else None
                     boss_in_warp = (pz["warp"] >= BOSS_WARP_PX) if pz is not None else in_warp
                     if not boss_in_warp:
+                        # 圈外單發只有 57.5% 打不死王：就算場上有 7 顆滿藍，進圈前最多只先打 1 發探傷，
+                        # 完整保留滿藍與紅巨石狀態等 0.35 秒王進扭曲圈（180% 增傷）立刻並行秒殺並留彈給第 2 隻
                         charged = sum(1 for i, d in board.items()
                                       if i not in no_src and d[0] == "boulder" and d[2] == "charged")
-                        moves = moves[:max(0, charged - BOSS_WARP_RESERVE)]
+                        moves = moves[:min(1, max(0, charged - BOSS_WARP_RESERVE))]
                 if self.is_late and not leaking and BOSS_LATE_BURST_CAP > 0:
                     moves = moves[:BOSS_LATE_BURST_CAP]
                 if moves:
@@ -1330,7 +1336,7 @@ class WaveBossTracker:
                 fired |= {b, r}
                 self.trig_at[b] = t_done
                 self.tw.record(b, r, t_done, both_charged=(board[r][0] == "boulder" and board[r][2] == "charged"))
-                if single_red and not blue_only:
+                if use_single_red and not blue_only:
                     self.anchor_red = r
                     self.anchor_pair = (b, r)
                     self.anchor_fired_at = t_done
