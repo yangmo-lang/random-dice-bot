@@ -888,6 +888,22 @@ def unstick_monocolor(board, keepers, fodder):
     return True
 
 
+def ensure_melody_slot(board, keepers, fodder):
+    """旋律牌組（KEEP_MELODY > 0）防鎖死：15 格全排成 3 扭＋12 巨但場上 0 顆非扭曲格旋律時，
+    釋放 1 顆最低點數多餘紅巨石（紅 ≤2 時才放藍巨石）當材料交給分解重抽，直到抽出旋律為止。"""
+    if KEEP_MELODY <= 0 or fodder or len(keepers) < 15 or len(kept_melodies(board)) >= KEEP_MELODY:
+        return False
+    reds = [i for i, d in board.items() if kind(d) == "boulder_red"]
+    blues = [i for i, d in board.items() if d[0] == "boulder" and d[2] in ("blue", "charged")]
+    pool = reds if len(reds) > 2 else (blues if len(blues) > 2 else (reds + blues))
+    if not pool:
+        return False
+    pick = min(pool, key=lambda i: (board[i][1], i))
+    keepers.discard(pick)
+    fodder.add(pick)
+    return True
+
+
 class TriggerWatch:
     """巨石觸發有沒有吃到：拖完 TRIG_CHECK 秒後那格還是「充滿的藍」＝沒觸發（被沉默 Silence／駭入 1x10 等）。
     連續 TRIG_FAIL_N 次沒吃到 → 暫停那對 (藍, 紅) 配對 TRIG_BAN 秒，同時累計同一顆紅目標的連續失敗次數；
@@ -1547,10 +1563,8 @@ def plan_melody_farm(board, allowed_src, ban_dst=(), target_reds=None, avoid_red
         return None
     target = MELODY_TARGET_REDS if target_reds is None else target_reds
     src_set = set(allowed_src)
+    # 只用非扭曲格永久保留那顆旋律當來源：絕不拿扭曲格（0/3/10）的錯位旋律去換高星紅巨石，以免把扭曲格洗成 7 星卡死
     ms = sorted((kept_melodies(board) & src_set), key=lambda i: (-board[i][1], i))
-    if not ms:
-        ms = sorted((i for i in src_set if board.get(i, ("unknown", 0, None))[0] == "melody"),
-                    key=lambda i: (-board[i][1], i))
     if not ms:
         return None
     m = ms[0]
@@ -1563,7 +1577,9 @@ def plan_melody_farm(board, allowed_src, ban_dst=(), target_reds=None, avoid_red
             return None
         if avoid_red is not None and len(cand) > 1 and avoid_red in cand:
             cand = [r for r in cand if r != avoid_red]
-        r = min(cand, key=lambda i: (0 if board[i][1] == pm else (1 if board[i][1] < pm else 2), board[i][1], i))
+        # 優先選最接近旋律點數的紅巨石：同星（7↔7 不掉星）> 最高星的低於旋律紅（7 換 6 保住高星）> 最低星的高於旋律紅（不拉低 7 星紅）
+        r = min(cand, key=lambda i: (0 if board[i][1] == pm else (1 if board[i][1] < pm else 2),
+                                     -board[i][1] if board[i][1] < pm else board[i][1], i))
         return (m, r, f"旋律刷藍 {label(board[m])} → {label(board[r])}（紅 {len(reds)}→≤{target}）")
     blues = [i for i, d in board.items() if d[0] == "boulder" and d[2] in ("blue", "charged")]
     if len(reds) == 0 and len(blues) >= 2:
@@ -1802,6 +1818,7 @@ def main():
 
         keepers, fodder, need = split_board(board)
         unstick_monocolor(board, keepers, fodder)
+        ensure_melody_slot(board, keepers, fodder)
         if STOP_WHEN_DONE and not args.dry:
             # 版面排完就自己停：15 格都是這張圖真的看到（不是沿用的舊讀數）而且位置正確，連續 STOP_CONFIRM 秒
             full = all(i in fresh and fits(i, board[i]) for i in range(15))
@@ -1826,6 +1843,7 @@ def main():
                     board, fresh = merge_board_reads(clf.read_board(c.screencap()), seen, stable, time.time())
                     keepers, fodder, need = split_board(board)
                     unstick_monocolor(board, keepers, fodder)
+                    ensure_melody_slot(board, keepers, fodder)
             # 魔劍本身不花 SP，但骰子消失後補位要召喚（費用越來越高）。
             # 實測前期一直清 1 點骰，SP 被補位吃光、盤面清空 → 盤沒滿時只砍 2 點以上（減半不會消失）
             # 使用者指定：分解優先，分解冷卻中才用魔劍
@@ -1876,6 +1894,7 @@ def main():
                     has_empty = any(d[0] == "empty" for d in board.values())
                     keepers, fodder, need = split_board(board)
                     unstick_monocolor(board, keepers, fodder)
+                    ensure_melody_slot(board, keepers, fodder)
             if not move and TRANSFER_EVERY and now - last_transfer > TRANSFER_EVERY:
                 move = plan_transfer(board)
                 if move:
@@ -1916,8 +1935,8 @@ def main():
             if (not move or move[2].startswith("巨石觸發")) and not has_empty:
                 move = plan_unstuck(board, keepers, sure_usable, fodder) or move
             if not move and KEEP_MELODY > 0 and not critical and not fired and now >= melody_wait:
-                mel_src = {i for i in (kept_melodies(board) | usable) - ban
-                           if board[i][0] == "melody" and is_stable(stable, board, fresh, i, now, 2, 0.4)}
+                mel_src = {i for i in kept_melodies(board) - ban
+                           if is_stable(stable, board, fresh, i, now, 2, 0.4)}
                 mel_ban = ban | (set(board) - fresh)
                 move = plan_melody_farm(board, mel_src, ban_dst=mel_ban)
             # 巨石觸發幾乎每輪都有，不能擋住分解

@@ -412,7 +412,7 @@ def main(argv=None):
                         has_wrong = True
             has_red = any(B.kind(d) == "boulder_red" for d in board.values())
             has_blue = any(d[0] == "boulder" and d[2] in ("blue", "charged") for d in board.values())
-            full = (not has_wrong and has_red and has_blue
+            full = (not has_wrong and has_red and has_blue and len(km) >= B.KEEP_MELODY
                     and all(i in last_ok and now - last_ok[i] <= MAINT_CONFIRM + 2.0 for i in range(15)))
             ok_since = (ok_since or now) if full else None
             if ok_since and now - ok_since >= MAINT_CONFIRM:
@@ -452,6 +452,7 @@ def main(argv=None):
 
             keepers, fodder, need = B.split_board(board)
             B.unstick_monocolor(board, keepers, fodder)
+            B.ensure_melody_slot(board, keepers, fodder)
             if sword_victim:
                 sv, sv_dice, sv_until = sword_victim
                 cur_sv = board.get(sv, ("unknown", 0, None))
@@ -502,6 +503,8 @@ def main(argv=None):
                     has_empty = any(d[0] == "empty" for d in board.values())
                     keepers, fodder, need = B.split_board(board)
                     B.unstick_monocolor(board, keepers, fodder)
+                    B.ensure_melody_slot(board, keepers, fodder)
+                    km = B.kept_melodies(board)
             # 上一次拖曳後兩格都沒變 → 失敗（例如被王沉默）：目標格封鎖 15 秒、來源格 3 秒；
             # 若剛拖完未滿 0.8 秒但格子已變化就立刻清掉，未變化則先鎖住這兩格避免重複拖曳覆蓋計時
             pending_move = set()
@@ -538,8 +541,8 @@ def main(argv=None):
             if (not move or move[2].startswith("巨石觸發")) and not has_empty:
                 move = B.plan_unstuck(board, keepers, sure_usable, fodder) or move
             if not move and B.KEEP_MELODY > 0 and not critical and not fired and now >= melody_wait:
-                mel_src = {i for i in (km | usable) - ban
-                           if board[i][0] == "melody" and B.is_stable(stable, board, fresh, i, now, 2, 0.4)}
+                mel_src = {i for i in km - ban
+                           if B.is_stable(stable, board, fresh, i, now, 2, 0.4)}
                 mel_ban = ban | (set(board) - fresh)
                 move = B.plan_melody_farm(board, mel_src, ban_dst=mel_ban)
             # 巨石觸發幾乎每輪都有，不能擋住分解

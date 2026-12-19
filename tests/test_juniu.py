@@ -374,6 +374,10 @@ def test_melody_maint_entry_and_farm():
         mel_drags = [e for e in log if e[0] == "drag" and e[1][0] == 5]
         assert 1 <= len(mel_drags) <= 3, mel_drags
         assert all(e[1][1] in (1, 4, 7, 8, 12, 13) for e in mel_drags), mel_drags
+
+        # 0 旋律（3 扭＋12 巨）絕不進入維持期，避免永久卡死沒旋律刷藍
+        lines0, _ = run(Script(lambda n, b: None), 10)
+        assert not find(lines0, "版面排好，進入維持期"), lines0
     finally:
         B.apply_deck("巨扭")
 

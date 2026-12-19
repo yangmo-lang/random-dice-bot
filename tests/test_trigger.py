@@ -946,6 +946,29 @@ def t_melody_deck_and_farm():
         check("有旋律時 0 紅不觸發 unstick_monocolor 破壞盤面", not B.unstick_monocolor(b0, k0, f0))
         mv0 = B.plan_melody_farm(b0, {5})
         check("0 紅時旋律優先換未充滿藍（格 9）洗回紅巨石", mv0 is not None and mv0[:2] == (5, 9))
+
+        # 6. 扭曲格上的錯位旋律（格 0）絕不當刷藍來源（以免吸成 7 星卡死扭曲格）
+        bw = {i: ("warp", 7, None) if B.WANT[i] == "warp" else ("boulder", 7, "red") for i in range(15)}
+        bw[0] = ("melody", 1, None)
+        check("扭曲格上的錯位旋律不當刷藍來源", B.plan_melody_farm(bw, {0}) is None)
+
+        # 7. 7 星旋律換低星紅時挑最高星低紅（6 > 1），保住旋律高星數不掉到 1 星
+        bh = {i: ("warp", 7, None) if B.WANT[i] == "warp" else ("boulder", 7, "blue") for i in range(15)}
+        bh[5] = ("melody", 7, None)
+        for idx, p in ((1, 1), (4, 3), (7, 6), (8, 2), (12, 4)):
+            bh[idx] = ("boulder", p, "red")
+        mvh = B.plan_melody_farm(bh, {5})
+        check("7 星旋律換低星紅時優先換 6 星紅（格 7）保住旋律高星", mvh is not None and mvh[:2] == (5, 7))
+
+        # 8. 15/15 全巨石＋扭曲（0 旋律、7 紅 5 藍）時 ensure_melody_slot 釋放 1 顆最低點數紅巨石去分解抽旋律
+        bnm = {i: ("warp", 7, None) if B.WANT[i] == "warp" else ("boulder", 7, "blue") for i in range(15)}
+        for idx in (1, 4, 6, 7, 8, 12, 13):
+            bnm[idx] = ("boulder", 7, "red")
+        bnm[8] = ("boulder", 2, "red")
+        knm, fnm, _ = B.split_board(bnm)
+        check("滿盤 0 旋律時 ensure_melody_slot 釋放最低星紅巨石（格 8）",
+              B.ensure_melody_slot(bnm, knm, fnm) and fnm == {8} and len(knm) == 14)
+        check("釋放格 8 後 pick_decompose 立即分解以重抽旋律", B.pick_decompose(bnm, fnm, knm, fnm) == 8)
     finally:
         B.apply_deck("巨扭")
     check("切回巨扭牌組時 KEEP_MELODY 自動歸零", B.KEEP_MELODY == 0)
