@@ -969,6 +969,27 @@ def t_melody_deck_and_farm():
         check("滿盤 0 旋律時 ensure_melody_slot 釋放最低星紅巨石（格 8）",
               B.ensure_melody_slot(bnm, knm, fnm) and fnm == {8} and len(knm) == 14)
         check("釋放格 8 後 pick_decompose 立即分解以重抽旋律", B.pick_decompose(bnm, fnm, knm, fnm) == 8)
+
+        # 9. 45+ 回合偶數 pre 波時 boss_critical() 為 False（不鎖死旋律刷藍／魔劍／分解／Watchdog），僅王波為 True
+        wb_c = B.WaveBossTracker()
+        wb_c.is_late, wb_c.wave_state, wb_c.boss_out, wb_c.boss_active = True, "pre", True, False
+        check("45+ 偶數 pre 波 boss_critical() 為 False（不鎖死旋律與監控）", not wb_c.boss_critical())
+        wb_c.wave_state, wb_c.boss_out = "boss", False
+        check("王波等王出場時 boss_critical() 為 True", wb_c.boss_critical())
+        wb_c.boss_out, wb_c.boss_active = True, True
+        check("王在場上激戰時 boss_critical() 為 True", wb_c.boss_critical())
+        wb_c.boss_active = False
+        check("王已清完後 boss_critical() 恢復 False", not wb_c.boss_critical())
+
+        # 10. TriggerWatch 單次失敗超過 TRIG_BAN*2（10 秒）自動過期，不再整場卡 soft_banned
+        tw_e = B.TriggerWatch()
+        be = {0: ("boulder", 7, "charged"), 6: ("boulder", 7, "red")}
+        tw_e.record(0, 6, 10.0)
+        tw_e.check(be, {0, 6}, 10.5)
+        check("單次失敗後立即進入 soft_banned", 0 in tw_e.soft_banned(10.5))
+        check("超過 10 秒無新失敗後自動解除 soft_banned", 0 not in tw_e.soft_banned(21.0))
+        tw_e.check(be, {0, 6}, 21.0)
+        check("過期後 fails 與 red_fail_srcs 自動清空", not tw_e.fails and not tw_e.red_fail_srcs)
     finally:
         B.apply_deck("巨扭")
     check("切回巨扭牌組時 KEEP_MELODY 自動歸零", B.KEEP_MELODY == 0)

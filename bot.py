@@ -912,8 +912,9 @@ class TriggerWatch:
     def __init__(self):
         self.pending = {}       # 藍格 → (紅格, 拖的時間, both_charged)
         self.fails = {}         # 藍格 → 連續沒吃到幾次
+        self.fail_at = {}       # 藍格 → 上次失敗時間（超過 TRIG_BAN*2 秒自動歸零）
         self.ban = {}           # (藍格, 紅格) → 暫停到的時間
-        self.red_fail_srcs = {} # 目標紅格 → 連續沒吃到的不同來源藍格集合（2 顆不同藍都撞不動才判該紅被沉默）
+        self.red_fail_srcs = {} # 目標紅格 → {來源藍格: 失敗時間}（近 TRIG_BAN*2 秒內 2 顆不同藍撞不動才判該紅被沉默）
         self.red_ban = {}       # 目標紅格 → 暫停到的時間（場上有 ≥2 顆紅時繞開）
 
     def record(self, b, r, now, both_charged=False):
@@ -937,28 +938,45 @@ class TriggerWatch:
                 still_charged = still_charged and (dr[0] == "boulder" and dr[2] == "charged")
             if still_charged:
                 added = False
-                self.fails[b] = self.fails.get(b, 0) + 1
-                if self.fails[b] >= TRIG_FAIL_N:
+                prev_n = self.fails.get(b, 0) if (now - self.fail_at.get(b, -1e9) <= TRIG_BAN * 2) else 0
+                cur_n = prev_n + 1
+                if cur_n >= TRIG_FAIL_N:
                     self.ban[(b, r)] = now + TRIG_BAN
                     self.fails[b] = 0
+                    self.fail_at.pop(b, None)
                     out.append((b, r))
                     added = True
+                else:
+                    self.fails[b] = cur_n
+                    self.fail_at[b] = now
                 if not both_charged:
-                    srcs = self.red_fail_srcs.setdefault(r, set())
-                    srcs.add(b)
+                    srcs = {k: ts for k, ts in self.red_fail_srcs.get(r, {}).items() if now - ts <= TRIG_BAN * 2}
+                    srcs[b] = now
                     if len(srcs) >= TRIG_FAIL_N:
                         self.red_ban[r] = now + TRIG_BAN
-                        srcs.clear()
+                        self.red_fail_srcs.pop(r, None)
                         if not added:
                             out.append((b, r))
+                    else:
+                        self.red_fail_srcs[r] = srcs
             else:
                 self.fails[b] = 0
+                self.fail_at.pop(b, None)
                 self.red_fail_srcs.pop(r, None)
                 self.red_ban.pop(r, None)
         for pair in [k for k, t in self.ban.items() if now > t]:
             del self.ban[pair]
         for r in [k for k, t in self.red_ban.items() if now > t]:
             del self.red_ban[r]
+        for b in [k for k, ts in self.fail_at.items() if now - ts > TRIG_BAN * 2]:
+            del self.fail_at[b]
+            self.fails.pop(b, None)
+        for r in list(self.red_fail_srcs):
+            fresh_srcs = {k: ts for k, ts in self.red_fail_srcs[r].items() if now - ts <= TRIG_BAN * 2}
+            if fresh_srcs:
+                self.red_fail_srcs[r] = fresh_srcs
+            else:
+                del self.red_fail_srcs[r]
         return out
 
     def banned_pairs(self):
@@ -967,9 +985,12 @@ class TriggerWatch:
     def banned_reds(self):
         return set(self.red_ban)
 
-    def soft_banned(self):
-        """最近剛失敗過 1 次的藍格：有其他健康滿藍時先讓健康藍上陣，避免重複拖同一顆被沉默的藍。"""
-        return {b for b, n in self.fails.items() if n > 0}
+    def soft_banned(self, now=None):
+        """最近剛失敗過 1 次的藍格：有其他健康滿藍時先讓健康藍上陣，避免重複拖同一顆被沉默的藍。
+        超過 TRIG_BAN*2 秒自動失效，不會整場卡在隊尾。"""
+        if now is None:
+            return {b for b, n in self.fails.items() if n > 0}
+        return {b for b, n in self.fails.items() if n > 0 and now - self.fail_at.get(b, -1e9) <= TRIG_BAN * 2}
 
     def banned(self):
         """相容舊介面：回傳目前被暫停配對涉及的所有格子。"""
@@ -978,6 +999,7 @@ class TriggerWatch:
     def reset(self):
         self.pending.clear()
         self.fails.clear()
+        self.fail_at.clear()
         self.ban.clear()
         self.red_fail_srcs.clear()
         self.red_ban.clear()
@@ -1046,6 +1068,11 @@ class WaveBossTracker:
 
     def waiting_boss(self):
         return self.wave_state == "boss" and not self.boss_out
+
+    def boss_critical(self):
+        """真正處於王波（等王出生或王仍在場上）：此時才暫停魔劍／分解／旋律／Watchdog 慢探測；
+        45+ 回合偶數 pre 小怪波只加密輪詢（critical），絕不鎖死旋律刷藍、排版恢復與監控。"""
+        return self.wave_state == "boss" and (not self.boss_out or self.boss_active)
 
     def update_wave(self, img, now):
         """更新回合／boss／騎士狀態機，回傳 (acts, hold, boss_wave, keep)。"""
@@ -1252,7 +1279,7 @@ class WaveBossTracker:
                 if waiting:
                     return fired, acts
             moves = plan_boulders_all(board, no_src, blue_only=blue_only, dst_ban=no_dst,
-                                      ban_pairs=ban_pairs, only_red=only_red, soft_ban=self.tw.soft_banned())
+                                      ban_pairs=ban_pairs, only_red=only_red, soft_ban=self.tw.soft_banned(now))
             if hold and not leaking:
                 # boss 前且怪還沒過橫路中段：動態封頂保留數（至少留 1–2 顆藍清小怪，絕不因藍少而鎖死）；
                 # 一旦怪越過橫路中段（leaking=True）立刻解除保留優先保命！
@@ -1709,6 +1736,7 @@ def main():
     sword_close_n = 0      # 連續快速關閉魔劍選單次數（上限 2，防止非對戰紫色畫面誤判造成無限迴圈）
     paused_at = 0.0
     critical = False
+    boss_crit = False
     layout_init = False
     wb = WaveBossTracker()
     import restart_practice
@@ -1736,12 +1764,13 @@ def main():
             sword_close_n = 0
         else:
             critical = False         # 不在對戰畫面時絕不延後 Watchdog 探測／記憶體重開／健康檢查
-        if not args.dry and not critical and time.time() - health_at >= HEALTH_EVERY:
+            boss_crit = False
+        if not args.dry and not boss_crit and time.time() - health_at >= HEALTH_EVERY:
             health_at = health(ticks, health_at, errors_box)
             ticks = 0
         if WD is not None and not args.dry:
             n_ld_before = getattr(WD, "n_ld", 0)
-            WD.tick(img, battle_now, defer_slow=critical and battle_now)
+            WD.tick(img, battle_now, defer_slow=boss_crit and battle_now)
             if getattr(WD, "n_ld", 0) > n_ld_before:
                 lower_priority()     # 雷電剛被重開：重新確認宿主防干擾設定
         off = 0 if battle_now else off + 1
@@ -1801,6 +1830,7 @@ def main():
             del banned[i]
         # 巨石觸發最優先：每輪一開始就把所有充滿的藍巨石各拖到一顆紅巨石（回合高時王前搖短，要快）
         fired, acts, critical = wb.step(img, board, fresh, banned, now, allow_trigger=not args.basic)
+        boss_crit = wb.boss_critical()
         has_empty = any(d[0] == "empty" for d in board.values())
         can_summon = summon_ready(img)
         if (args.practice_sp and has_empty and not can_summon and now_sp_ok(img)
@@ -1819,9 +1849,11 @@ def main():
         keepers, fodder, need = split_board(board)
         unstick_monocolor(board, keepers, fodder)
         ensure_melody_slot(board, keepers, fodder)
+        km = kept_melodies(board)
         if STOP_WHEN_DONE and not args.dry:
             # 版面排完就自己停：15 格都是這張圖真的看到（不是沿用的舊讀數）而且位置正確，連續 STOP_CONFIRM 秒
-            full = all(i in fresh and fits(i, board[i]) for i in range(15))
+            full = (len(km) >= KEEP_MELODY
+                    and all(i in fresh and (fits(i, board[i]) or i in km) for i in range(15)))
             done_since = (done_since or now) if full else None
             if done_since and now - done_since >= STOP_CONFIRM:
                 print(time.strftime("%H:%M:%S"), f"版面排完（15/15 連續 {STOP_CONFIRM:.0f} 秒），自動停止", flush=True)
@@ -1852,7 +1884,7 @@ def main():
                 sv, sv_dice, sv_until = sword_victim
                 cur_sv = board.get(sv, ("unknown", 0, None))
                 # 魔劍紫色倒數光環偶爾會讓點數讀數抖動：只在使用時間到、該格變空、變成別種骰子或已放對時才解鎖
-                if now >= sv_until or cur_sv[0] == "empty" or (cur_sv[0] != "unknown" and (cur_sv[0] != sv_dice[0] or fits(sv, cur_sv))):
+                if now >= sv_until or cur_sv[0] == "empty" or (cur_sv[0] != "unknown" and (cur_sv[0] != sv_dice[0] or fits(sv, cur_sv) or sv in km)):
                     sword_victim = None
             sword_lock = {sword_victim[0]} if sword_victim else set()
             early = len(keepers) < SWORD_MID_AT
@@ -1862,7 +1894,7 @@ def main():
                            if decomp_ready else set())
             has_decomp_target = (pick_decompose(board, sure_decomp, keepers, fodder) is not None) if sure_decomp else False
             # 這輪剛拖過巨石就不用魔劍：拖曳後馬上按魔劍鈕，選主人的點擊常被吃掉（選單卡住）
-            if (sword_phase(board, keepers) and (early or not has_decomp_target) and not fired and not critical
+            if (sword_phase(board, keepers) and (early or not has_decomp_target) and not fired and not boss_crit
                     and now - last_sword > SWORD_EVERY
                     and any(d[0] == "sword" for d in board.values())):
                 decomp_pending = {decomp[0]} if decomp else set()
@@ -1934,14 +1966,14 @@ def main():
             # ↑ 有空格又叫不起骰子時不合成：合了只會少一顆骰子、DPS 掉、SP 更少
             if (not move or move[2].startswith("巨石觸發")) and not has_empty:
                 move = plan_unstuck(board, keepers, sure_usable, fodder) or move
-            if not move and KEEP_MELODY > 0 and not critical and not fired and now >= melody_wait:
+            if not move and KEEP_MELODY > 0 and not boss_crit and not fired and now >= melody_wait:
                 mel_src = {i for i in kept_melodies(board) - ban
                            if is_stable(stable, board, fresh, i, now, 2, 0.4)}
                 mel_ban = ban | (set(board) - fresh)
                 move = plan_melody_farm(board, mel_src, ban_dst=mel_ban)
             # 巨石觸發幾乎每輪都有，不能擋住分解
             # 分解冷卻好了就用（不必等盤面滿）；不分解這輪要拖的骰子與魔劍正在砍的目標
-            if DECOMPOSE and not critical and now >= decomp_wait and not decomp and decompose_ready(img):
+            if DECOMPOSE and not boss_crit and now >= decomp_wait and not decomp and decompose_ready(img):
                 # 分解會把骰子丟掉：只挑「連續 DECOMPOSE_CONFIRM 張都看到同一顆」且未被封鎖／拖曳／魔劍選中的格子
                 sure = {i for i in fodder - ban
                         if is_stable(stable, board, fresh, i, now, DECOMPOSE_CONFIRM, 0.8)}
