@@ -402,8 +402,31 @@ def t_wave111_and_boss_warp_reserve():
         wb.update_wave(img, 21.0)
         check("cb=None 時 45+ 奇數回合（147）備援切換回 boss", wb.wave_state == "boss" and not wb.boss_out)
 
-        # 3. 45+ 雙王剛出生在傳送門：就算扭曲光圈底噪讓 field 判 in_warp=True，只要 path_zones["warp"] < BOSS_WARP_PX (1200)
-        #    仍會保留 BOSS_WARP_RESERVE 顆滿藍給王真正進圈
+        # 3. 500+ / 4500+ 回合卡片倍率變化（502=+6 偶數波、503=+18 奇數波、4501=+30、4502=+10）：
+        #    45+ 一律以回合單雙數判定，絕不把 502 回合的 +6 誤判成 boss 波！
+        B.card_bonus = lambda im: 6
+        B.wave_number = lambda im: 502
+        wb.update_wave(img, 24.0)
+        wb.update_wave(img, 24.2)
+        check("502 回合（x3 倍率偶數波 +6）正確判成 pre 而非 boss", wb.wave_state == "pre")
+        # 502 回合單幀遮住回合數（wave_number=None）而卡片仍讀到 +6：max_wave>500 鎖定不誤切 boss
+        B.wave_number = lambda im: None
+        wb.update_wave(img, 24.4)
+        check("502 回合單幀遮字（wave=None、cb=6）仍穩留 pre 不誤切 boss", wb.wave_state == "pre")
+        B.card_bonus = lambda im: None   # +18
+        B.wave_number = lambda im: 503
+        wb.update_wave(img, 25.0)
+        check("503 回合（x3 倍率奇數波 +18）立刻切換 boss", wb.wave_state == "boss" and not wb.boss_out)
+        B.wave_number = lambda im: 4502  # +10
+        wb.update_wave(img, 26.0)
+        wb.update_wave(img, 26.2)
+        check("4502 回合（x5 倍率偶數波 +10）正確判成 pre", wb.wave_state == "pre")
+        B.wave_number = lambda im: 4501  # +30
+        wb.update_wave(img, 27.0)
+        check("4501 回合（x5 倍率奇數波 +30）立刻切換 boss", wb.wave_state == "boss" and not wb.boss_out)
+
+        # 4. 45+ 雙王零延遲出生秒灌：不等王走進扭曲圈（4500+ 前搖僅 1.0 秒，走進圈前就放技能），
+        #    傳送門一露頭（warp=650）立刻並行連發 BOSS_LATE_BURST_CAP (3) 發秒王！
         old_rows = list(B.c.ROWS_Y)
         B.c.force_layout("coop")
         try:
@@ -412,17 +435,10 @@ def t_wave111_and_boss_warp_reserve():
             for i in (1, 2, 4, 5):
                 b[i] = ("boulder", 7, "charged")
             B.path_zones = lambda im: {"top": 100, "bottom": 2500, "warp": 650, "left": 2600, "band": 100, "exit": 100}
-            B.field = lambda im, **k: (True, True, False)
-            wb.trigger_boulders(img, b, FRESH, {}, 30.2, hold=False, boss_wave=True, keep=4)
-            check("45+ 王剛出生圈外（warp=650<1200）時保留 BOSS_WARP_RESERVE 顆滿藍", len(drags) == 4 - B.BOSS_WARP_RESERVE)
-
-            # 4. 王一踏進扭曲圈（warp=2000>=1200）：保留的 2 顆立刻全放一發秒殺
-            drags.clear()
-            b[1] = ("boulder", 7, "blue")
-            b[2] = ("boulder", 7, "blue")
-            B.path_zones = lambda im: {"top": 100, "bottom": 3000, "warp": 2000, "left": 4500, "band": 100, "exit": 100}
-            wb.trigger_boulders(img, b, FRESH, {}, 30.5, hold=False, boss_wave=True, keep=4)
-            check("45+ 王進扭曲圈（warp>=1200）後立刻全放保留的滿藍", len(drags) == 2 and {d[0] for d in drags} == {4, 5})
+            B.field = lambda im, **k: (True, False, False)
+            wb.trigger_boulders(img, b, FRESH, {}, 30.05, hold=False, boss_wave=True, keep=4)
+            check("45+ 王剛露頭（不等進圈）立刻並行連發 BOSS_LATE_BURST_CAP (3) 發秒殺",
+                  len(drags) == B.BOSS_LATE_BURST_CAP)
         finally:
             B.c.ROWS_Y[:] = old_rows
     finally:
@@ -742,19 +758,15 @@ def t_boss_parallel_burst_and_double_boss_reset():
         wb.trigger_boulders(img, b, FRESH, {}, 11.0, hold=False, boss_wave=True, keep=4, single_red=False)
         check("雙王第 1 隻清掉後重置 boss_seen", wb.boss_seen is None)
 
-        # 第 2 隻剛在傳送門圈外出生（warp=650 < 950），盤上剩 3 顆滿藍（3,4,5）→ 保留 3 顆不浪費在圈外
+        # 第 2 隻剛在傳送門露頭（warp=650），盤上剩 3 顆滿藍（3,4,5）→ 零延遲立刻並行連發 3 發秒殺（不等進圈）
         drags.clear()
         for i in range(3):
             b[i] = ("boulder", 7, "blue")
         B.field = lambda im, **k: (True, False, False)
         B.path_zones = lambda im: {"top": 100, "bottom": 1200, "warp": 650, "own_left": 1400, "left": 1500, "band": 100, "exit": 100}
         wb.trigger_boulders(img, b, FRESH, {}, 13.5, hold=False, boss_wave=True, keep=4, single_red=False)
-        check("雙王第 2 隻圈外出生重新記錄 boss_seen 並保留 3 顆滿藍", wb.boss_seen == 13.5 and len(drags) == 0)
-
-        # 0.4 秒後第 2 隻踏進扭曲圈（warp=1050 >= 950）→ 剩餘 3 顆瞬間並行連發秒殺
-        B.path_zones = lambda im: {"top": 100, "bottom": 1800, "warp": 1050, "own_left": 2400, "left": 2500, "band": 100, "exit": 100}
-        wb.trigger_boulders(img, b, FRESH, {}, 13.9, hold=False, boss_wave=True, keep=4, single_red=False)
-        check("雙王第 2 隻一碰扭曲圈立刻並行連發 3 發秒殺", len(drags) == 3 and {src for src, _ in drags} == {3, 4, 5})
+        check("雙王第 2 隻一露頭立刻零延遲並行連發 3 發秒殺（搶在 1.0s 前搖前）",
+              wb.boss_seen == 13.5 and len(drags) == 3 and {src for src, _ in drags} == {3, 4, 5})
 
         # 3. 前期單王（如第 15 回合騎士，is_late=False）→ 5 顆滿藍單輪並行一次全灌不限發數
         drags.clear()
@@ -1014,7 +1026,7 @@ def t_melody_deck_and_farm():
             wb_em.trigger_boulders(img_z, b_em, FRESH, {}, 100.05, hold=False, boss_wave=False, keep=2, single_red=True)
             check("單紅維持期出口漏怪立刻破 anchor 等待並多紅並行全灌保命（3 發）", len(drags_em) == 3)
 
-            # 12. 45+ 雙王在圈外（warp=373 < 950）就算場上有 7 顆滿藍，最多只打 1 發探傷不浪費 3 發在圈外
+            # 12. 45+ 雙王在傳送門剛露頭（warp=373）就算還沒進圈，也立刻零延遲並行 3 發秒殺（保留其餘滿藍給第 2 隻）
             drags_em.clear()
             B.field = lambda im, **k: (True, False, False)
             B.path_zones = lambda im: {"top": 3000, "bottom": 3150, "warp": 373, "own_left": 3260, "left": 7000, "band": 400, "exit": 200}
@@ -1025,8 +1037,8 @@ def t_melody_deck_and_farm():
                 b_l7[i] = ("boulder", 7, "charged")
             for i in (7, 12, 14):
                 b_l7[i] = ("boulder", 7, "red")
-            wb_l7.trigger_boulders(img_z, b_l7, FRESH, {}, 200.1, hold=False, boss_wave=True, keep=4, single_red=False)
-            check("45+ 雙王圈外即使 7 顆滿藍最多也只打 1 發探傷（保留 6 藍進扭曲圈秒殺）", len(drags_em) == 1)
+            wb_l7.trigger_boulders(img_z, b_l7, FRESH, {}, 200.05, hold=False, boss_wave=True, keep=4, single_red=False)
+            check("45+ 雙王傳送門露頭當幀零延遲並行連發 3 發秒殺（保留 4 藍給第 2 隻）", len(drags_em) == 3)
 
             # 13. 前期第 4/14 回合就算圓點閃爍（white=2 < 3），依 wave_no % 5 == 4 仍穩判 pre 不亂跳
             wb_w4 = B.WaveBossTracker()

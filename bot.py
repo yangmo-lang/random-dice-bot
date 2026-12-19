@@ -82,15 +82,15 @@ MINION_WARP_GAP = 0.5     # 維持期單紅模式：小怪在扭曲內（未快�
 ANCHOR_SETTLE_MAX = 0.45  # 單紅模式觸發後，最多等幾秒讓畫面反映 50% 換位／放電結果（> TRIG_CHECK 0.40）
 BOSS_HOLD_ALL = True    # 每隻 boss 都留：boss 前一回合起留充滿藍巨石，boss 一出生立刻全灌死
 BOSS_LIT_DELTA = 25      # boss 圖示比前一回合亮這麼多 = boss 出場了
-BOSS_SPAWN_PX = 500      # 左下出生區跟背景差這麼多像素 = boss 剛露頭（沒怪 ≤330，剛露頭 ≥840；降門檻提前 1–2 幀反應）
-BOSS_WARP_PX = 950       # 扭曲範圍門檻（3 顆 7 星扭曲光圈底噪 ≤667，王一碰圈邊 ≥950 立刻全速秒殺）
+BOSS_SPAWN_PX = 400      # 左下出生區跟背景差這麼多像素 = boss 剛露頭（沒怪 ≤330，剛露頭 ≥840；提前到 400 第一幀搶秒）
+BOSS_WARP_PX = 950       # 扭曲範圍門檻（3 顆 7 星扭曲光圈底噪 ≤667）
 BOSS_GONE_PX = 1500     # boss 出生後左邊路線差異低於這個（加上橫路、出口也沒怪）= boss 沒了
 BOSS_FALLBACK = 15.0     # boss 回合開始幾秒還沒偵測到出場，就當作出來了（練習模式沒有背景圖）
 BOSS_KEEP_CHARGED = 2   # boss 前一回合留幾顆充滿的藍巨石（依場上藍總數動態封頂，至少留藍清小怪）
 BOSS_KEEP_LATE = 4      # 45 回合後雙 boss：最多留 4 顆（至少留 1–2 顆清小怪，快漏怪時解除保留）
-BOSS_WARP_RESERVE = 3   # 45+ 雙王出生在左下傳送門（圈外單發 57.5% 打不死）：進圈前保留 3 顆滿藍，一碰扭曲圈並行 3 發直接秒
-BOSS_WARP_WAIT = 0.9    # 進扭曲圈最多等 0.9 秒就強制全放（王從傳送門踏進扭曲圈僅約 0.4 秒，絕不等到王放技能）
-BOSS_LATE_BURST_CAP = 3 # 45+ 雙王單輪並行連發上限（3 發 ~0.35 秒秒掉第 1 隻並留彈給第 2 隻；若沒死 50ms 後立刻再補 3 發）
+BOSS_WARP_RESERVE = 0   # 零延遲出生秒殺：4500+ 回合王前搖僅 1.0 秒、走進圈前就會放技能，不等進圈直接在傳送門露頭當幀並行連發秒掉
+BOSS_WARP_WAIT = 0.0    # 不等進圈（保留常數供調參）
+BOSS_LATE_BURST_CAP = 3 # 45+ 雙王單輪並行連發上限（3 發 ~0.33 秒直接秒第 1 隻並留彈給第 2 隻；若未死 50ms 後立刻再補 3 發）
 BOSS_SHOT_SETTLE = 0.0  # 出生全灌模式不等結算緩衝（保留常數供測試／設定相容）
 KNIGHT_WAVES = (15,)    # 騎士在第幾回合（左上「回合 N」讀得到時用這個，比數 boss 準：中途開跑、出錯重來都不會亂）
 KNIGHT_BOSS_NO = (3,)   # 合作第幾隻 boss 是騎士（第 15 回合；2026-12-16 三場都一樣）
@@ -1054,6 +1054,8 @@ class WaveBossTracker:
         self.boss_gone_n = 0
         self.boss_active = False
         self.is_late = False
+        self.max_wave = 0
+        self._last_wave = None
         self.knight_next = False
         self.boss_count = 0
         self.rematch_n = 0
@@ -1084,10 +1086,10 @@ class WaveBossTracker:
             need_icon = not (BOSS_HOLD_ALL and (self.is_late or (self.knight_next and self.wave_state in ("pre", "boss"))))
             white, k_gray, k_lit = boss_info(img, check_icon=need_icon)
             cb = card_bonus(img)
-            # 45+ 回合已鎖定且停在同一 boss 狀態緊盯出王時，免每 50ms 重跑 wave_number OCR；
-            # 但若 cb 認不出（例如超高回合出現未建樣板的 +24 等），仍須讀 wave_number 依單雙數判斷！
-            need_wave = not (self.is_late and cb in (6, 12) and self.wave_raw == self.wave_state == "boss")
-            wave_no = wave_number(img) if need_wave else None
+            # 一律讀 wave_number（內建 _WAVE_LAST 畫面未變快取僅 ~0.04ms）：
+            # 500+ 回合卡片倍率變 x3，偶數小怪波是 +6、奇數王波是 +18（1000+ 是 +8/+24，1500+ 是 +10/+30），
+            # 絕不能把 502 回合的 +6 誤認成王波，必須以 45+ 回合單雙數為最高依據！
+            wave_no = wave_number(img)
             if wave_no is not None and wave_no <= 3 and cb not in (4, 6, 12) and (self.is_late or self.boss_count > 0):
                 self.rematch_n += 1
                 # +1 只可能出現在前期（<45 回合）可直接確認開新局；否則須連 2 幀確認，防止五位數回合單幀誤讀觸發誤重置
@@ -1098,16 +1100,22 @@ class WaveBossTracker:
                 self.rematch_n = 0
             if late_mode(img) or cb in (4, 6, 12) or (wave_no is not None and wave_no >= 45):
                 self.is_late = True                 # 進 45 回合後鎖定雙王模式，僅開新局 reset_match() 才解除，絕不因 46–110 回合（cb=2）單幀 OCR 誤讀退回前期
-            if cb is None:
-                if self.is_late and wave_no is not None and wave_no >= 45:
-                    # 45 回合後奇數回合必為雙 Boss、偶數回合必為 Boss 前小怪：就算未來出新獎勵數字也絕不卡死
-                    wr = "boss" if wave_no % 2 == 1 else "pre"
-                else:
-                    wr = self.wave_raw              # 認不出來（被遮住、換畫面）：維持原判斷
-            elif cb in (3, 6, 12):
+            if wave_no is not None:
+                # 連 2 幀讀到相同回合數或正常遞增才推進 max_wave，防單幀 OCR 雜訊拉高
+                if wave_no == self._last_wave or (self.max_wave > 0 and self.max_wave < wave_no <= self.max_wave + 5):
+                    if wave_no > self.max_wave:
+                        self.max_wave = wave_no
+                self._last_wave = wave_no
+            if wave_no is not None and wave_no >= 45:
+                # 45 回合起永遠是「奇數＝雙 Boss、偶數＝Boss 前小怪」，覆蓋 500+（+6/+18）、1000+（+8/+24）、1500+（+10/+30）所有倍率
+                wr = "boss" if wave_no % 2 == 1 else "pre"
+            elif cb is None:
+                wr = self.wave_raw                  # 認不出來（被遮住、換畫面）：維持原判斷
+            elif cb == 12 or (cb in (3, 6) and self.max_wave <= 111):
+                # +12 永遠只會是王波；+6 在 501–1000 回合（x3 倍率）是偶數小怪波，超過 111 回合後絕不再把 +6 判成王波
                 wr = "boss"
             elif self.is_late:
-                wr = "pre"                          # 45+ 回合每個非 Boss 回合必為 pre，不依賴圓點座標
+                wr = "pre"                          # 45+ 回合讀不到回合數時，非 boss 獎勵（含 501–1000 的 +6）即為 pre
             elif wave_no is not None and wave_no < 45 and BOSS_HOLD_ALL:
                 # 前期 5 回合一王：直接依回合數判第 4/9/14/…/44 回合為 pre，避免進度圓點閃爍導致 pre↔minion 亂跳把留藍放光
                 wr = "pre" if wave_no % 5 == 4 else "minion"
@@ -1163,8 +1171,8 @@ class WaveBossTracker:
                 why = None
                 if self.boss_seen is not None:
                     why = "騎士出生" if self.knight_next else "boss 出生"
-                elif z.get("own_left", z.get("left", 0)) >= 2200 and not wave_banner(img) and now - self.boss_since >= 1.5:
-                    # 備援：若跳幀錯過左下出生點，或隊友上路王走到共用轉角（我方開始打得到，空路 own_left ≤950、boss ≥2200）
+                elif z.get("own_left", z.get("left", 0)) >= 2200 and not wave_banner(img) and now - self.boss_since >= 0.5:
+                    # 備援：若跳幀錯過左下出生點，或隊友上路王走到共用轉角（0.5s 即可介入，搶在 4500+ 1.0s 前搖前秒王）
                     self.boss_seen = now
                     why = "boss 現身左路"
                 elif now - self.boss_since > BOSS_FALLBACK:
@@ -1253,7 +1261,7 @@ class WaveBossTracker:
         if not on_field:
             self.out_since = None
             if boss_wave and self.boss_out and self.is_late:
-                self.boss_seen = None   # 雙王第 1 隻清掉後重置，讓第 2 隻出生也能精準等 0.4 秒進扭曲圈秒殺
+                self.boss_seen = None   # 雙王第 1 隻清掉後重置，讓第 2 隻露頭同樣當幀觸發爆發秒殺
             if single_red and not blue_only and self.anchor_pair is not None:
                 self._resolve_anchor_red(board, fresh, set(), (), (), now, want_wait=False)
         elif boss_wave and self.boss_out and self.boss_seen is None:
@@ -1296,9 +1304,8 @@ class WaveBossTracker:
                 self.out_since = None
                 moves = []              # boss 回合、boss 還沒出來：全部留著，絕不空放
             elif boss_wave:
-                # boss 已出場：前期（血量低）立刻多紅並行全灌；45+ 雙王剛在傳送門（圈外單發 57.5% 打不死）先保留
-                # BOSS_WARP_RESERVE 顆滿藍，一碰扭曲圈（warp >= BOSS_WARP_PX）立刻並行連發秒殺（單輪最多 BOSS_LATE_BURST_CAP
-                # 發保留彈藥給第 2 隻，若未死 50ms 後下一幀立即續補），讓王連技能都放不出來就死。
+                # boss 已出場：傳送門露頭當幀立刻多紅並行爆發（BOSS_WARP_RESERVE=0 不等進扭曲圈，搶在 4500+ 1.0s 前搖前秒王）；
+                # 45+ 雙王單輪上限 BOSS_LATE_BURST_CAP (3) 發（~0.33s）保留彈藥給第 2 隻，若未死 50ms 後下一幀立即續補 3 發。
                 self.out_since = None
                 if (self.is_late and BOSS_WARP_RESERVE > 0 and not leaking
                         and self.boss_seen is not None and now - self.boss_seen < BOSS_WARP_WAIT):
