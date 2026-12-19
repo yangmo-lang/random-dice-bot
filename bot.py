@@ -239,8 +239,8 @@ ERRORS = [0]             # 出錯重來的次數（__main__ 會加）
 
 
 BOT_LOW_PRIORITY = True  # bot 自己：低於標準優先權＋Windows 效率模式（開別的遊戲時讓 CPU）
-LD_LOW_PRIORITY = True   # 雷電：低於標準優先權（沒人搶時照常全速；你玩別的遊戲時先讓給它）
-LD_AFFINITY = "auto"     # "auto" = 混合架構 CPU 自動綁最後 4 顆 E-core（例如 i5-12500H 的 [12,13,14,15]）；也可填清單或 None
+LD_LOW_PRIORITY = False  # 不降級雷電核心優先權：避免雙開或高負載時 Android 網路心跳逾時斷線
+LD_AFFINITY = None       # 絕不強制綁核（Intel 混合架構對 VirtualBox Ring-0 VT-x 硬鎖 E-core 易造成整機死當與 VM 當機）
 
 
 def _eco(pid):
