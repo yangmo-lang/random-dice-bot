@@ -488,10 +488,15 @@ def t_five_digit_wave_support():
         wb.update_wave(img, 11.0)
         check("五位數回合（cb=12）單幀誤讀 wave=1 不會誤觸發 reset_match", wb.is_late and wb.wave_state == "boss")
 
-        # 就算 cb=None，單幀誤讀 wave=1 也不會重置（須連 2 幀）
+        # 就算 cb=None，20 FPS 下短暫連 3 幀（0.15 秒）誤讀 wave=1 也不會誤重置（須持續 ≥1.5 秒且非 late_mode）
         B.card_bonus = lambda im: None
         wb.update_wave(img, 12.0)
-        check("五位數回合（cb=None）單幀誤讀 wave=1 不會誤重置", wb.is_late)
+        wb.update_wave(img, 12.05)
+        wb.update_wave(img, 12.10)
+        check("五位數回合（cb=None）20 FPS 短暫連 3 幀遮字誤讀 wave=1 不會誤重置", wb.is_late)
+        # 持續超過 1.5 秒且連 ≥3 幀讀到 wave=1（非 late_mode）才真正重置新局
+        wb.update_wave(img, 13.60)
+        check("真正開新局持續 ≥1.5 秒讀到 wave=1（非 late_mode）正確重置", not wb.is_late and wb.max_wave == 0)
     finally:
         B.card_bonus, B.boss_info, B.wave_number, B.late_mode, B.path_zones = old_cb, old_bi, old_wn, old_lm, old_pz
 

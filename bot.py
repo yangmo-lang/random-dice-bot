@@ -1059,6 +1059,7 @@ class WaveBossTracker:
         self.knight_next = False
         self.boss_count = 0
         self.rematch_n = 0
+        self.rematch_since = 0.0
         self.last_trig = 0.0
         self.out_since = None
         self.trig_at = {}
@@ -1091,15 +1092,28 @@ class WaveBossTracker:
             # 500+ 回合卡片倍率變 x3，偶數小怪波是 +6、奇數王波是 +18（1000+ 是 +8/+24，1500+ 是 +10/+30），
             # 絕不能把 502 回合的 +6 誤認成王波，必須以 45+ 回合單雙數為最高依據！
             wave_no = wave_number(img)
+            late_now = late_mode(img)
             if wave_no is not None and wave_no <= 3 and cb not in (4, 6, 12) and (self.is_late or self.boss_count > 0):
-                self.rematch_n += 1
-                # +1 只可能出現在前期（<45 回合）可直接確認開新局；否則須連 2 幀確認，防止五位數回合單幀誤讀觸發誤重置
-                if cb == 1 or self.rematch_n >= 2:
+                # +1 只會出現在前期（<45 回合）可直接確認開新局；
+                # 1001+ 回合卡片倍率為 +8/+10/+24/+30（cb=None），20 FPS 王波下 0.1s 遮字就可能連 2 幀讀成 1/2/3，
+                # 因此 cb!=1 時須同時確認非 late_mode、連續 ≥3 幀且持續 ≥1.5 秒才重置，絕不於王波中途誤清狀態
+                if cb == 1:
                     self.reset_match()              # 快速開新局（暫停 ≤15 秒未重置）：自動清掉上場狀態
                     self.wave_raw, self.wave_n = None, 0
+                elif not late_now:
+                    if self.rematch_n == 0:
+                        self.rematch_since = now
+                    self.rematch_n += 1
+                    if self.rematch_n >= 3 and now - self.rematch_since >= 1.5:
+                        self.reset_match()
+                        self.wave_raw, self.wave_n = None, 0
+                else:
+                    self.rematch_n = 0
+                    self.rematch_since = 0.0
             else:
                 self.rematch_n = 0
-            if late_mode(img) or cb in (4, 6, 12) or (wave_no is not None and wave_no >= 45):
+                self.rematch_since = 0.0
+            if late_now or cb in (4, 6, 12) or (wave_no is not None and wave_no >= 45):
                 self.is_late = True                 # 進 45 回合後鎖定雙王模式，僅開新局 reset_match() 才解除，絕不因 46–110 回合（cb=2）單幀 OCR 誤讀退回前期
             if wave_no is not None:
                 # 連 2 幀讀到相同回合數或正常遞增才推進 max_wave，防單幀 OCR 雜訊拉高
@@ -1359,7 +1373,7 @@ class WaveBossTracker:
                                                  allow_trigger, blue_only=blue_only, single_red=single_red)
         if trig_acts:
             acts.extend(trig_acts)
-        critical = self.boss_critical() or (hold and (self.knight_next or self.is_late))
+        critical = self.boss_critical() or (hold and (BOSS_HOLD_ALL or self.knight_next or self.is_late))
         return fired, acts, critical
 
 
@@ -1986,7 +2000,7 @@ def main():
             if not move and KEEP_MELODY > 0 and not boss_crit and not fired and now >= melody_wait:
                 mel_src = {i for i in kept_melodies(board) - ban
                            if is_stable(stable, board, fresh, i, now, 2, 0.4)}
-                mel_ban = ban | (set(board) - fresh)
+                mel_ban = ban | {i for i in board if not is_stable(stable, board, fresh, i, now, 2, 0.4)}
                 move = plan_melody_farm(board, mel_src, ban_dst=mel_ban)
             # 巨石觸發幾乎每輪都有，不能擋住分解
             # 分解冷卻好了就用（不必等盤面滿）；不分解這輪要拖的骰子與魔劍正在砍的目標

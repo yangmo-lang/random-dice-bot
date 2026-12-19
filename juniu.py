@@ -283,7 +283,7 @@ def main(argv=None):
                 print(stamp(), "斷線恢復：" + wd.summary(), flush=True)
             ticks = 0
         off = 0 if (args.dry or inb) else off + 1
-        if off and not paused and not args.dry and sword_close_n < 2 and B.sword_menu_open(img):
+        if off and not paused and not args.dry and sword_close_n < 2 and "sword" in B.DICE and B.sword_menu_open(img):
             # 魔劍選單卡住時蓋住 SP 圖示 → 立刻關掉（最多連續試 2 次，免得誤判卡無限迴圈）
             c.tap(c.UPGRADE_X[B.DICE.index("sword")], c.UPGRADE_Y)
             sword_close_n += 1
@@ -297,7 +297,7 @@ def main(argv=None):
                 print(stamp(), "不在對戰畫面，暫停動作", flush=True)
                 paused = True
                 paused_at = time.time()
-            if not args.dry and sword_close_n < 4 and B.sword_menu_open(img):
+            if not args.dry and sword_close_n < 4 and "sword" in B.DICE and B.sword_menu_open(img):
                 c.tap(c.UPGRADE_X[B.DICE.index("sword")], c.UPGRADE_Y)
                 sword_close_n += 1
                 print(stamp(), "魔劍選主人選單卡著，再按魔劍鈕關掉", flush=True)
@@ -436,7 +436,7 @@ def main(argv=None):
         if trig_acts:
             acts.extend(trig_acts)
         boss_crit = wb.boss_critical()
-        critical = boss_crit or (hold and (wb.knight_next or wb.is_late))
+        critical = boss_crit or (hold and (B.BOSS_HOLD_ALL or wb.knight_next or wb.is_late))
         record_late(img, now, wb.wave_state, async_save=True, is_late=wb.is_late)
         if not maint:
             has_empty = any(d[0] == "empty" for d in board.values())
@@ -547,7 +547,7 @@ def main(argv=None):
             if not move and B.KEEP_MELODY > 0 and not boss_crit and not fired and now >= melody_wait:
                 mel_src = {i for i in km - ban
                            if B.is_stable(stable, board, fresh, i, now, 2, 0.4)}
-                mel_ban = ban | (set(board) - fresh)
+                mel_ban = ban | {i for i in board if not B.is_stable(stable, board, fresh, i, now, 2, 0.4)}
                 move = B.plan_melody_farm(board, mel_src, ban_dst=mel_ban)
             # 巨石觸發幾乎每輪都有，不能擋住分解
             # 分解冷卻好了就用（不必等盤面滿）；不分解這輪要拖的骰子與魔劍正在砍的目標
@@ -595,7 +595,7 @@ def main(argv=None):
             if B.KEEP_MELODY > 0 and not boss_crit and not fired and not wb.anchor_pending and now >= melody_wait:
                 mel_src = {i for i in km - set(banned)
                            if B.is_stable(stable, board, fresh, i, now, 2, 0.4)}
-                mel_ban = set(banned) | fired | (set(board) - fresh)
+                mel_ban = set(banned) | fired | {i for i in board if not B.is_stable(stable, board, fresh, i, now, 2, 0.4)}
                 mv = B.plan_melody_farm(board, mel_src, ban_dst=mel_ban, avoid_red=wb.anchor_red)
                 if mv:
                     a, b, msg = mv
