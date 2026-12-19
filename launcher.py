@@ -361,14 +361,16 @@ class App:
         self.stop_btn.set_enabled(True, fg=BAD)
 
     def reader(self, p):
-        for raw in p.stdout:
-            self.q.put(("log", raw.decode("utf-8", "replace")))
+        with p.stdout:
+            for raw in p.stdout:
+                self.q.put(("log", raw.decode("utf-8", "replace")))
         p.wait()
-        self.q.put(("done", p.returncode))
+        self.q.put(("done", (p, p.returncode)))
 
     def stop(self, sync=False):
         p = self.proc
         if p and p.poll() is None:
+            self.stop_btn.set_enabled(False)
             # trial.py 會再開子程式，要連子程序一起停；平常放背景避免卡住視窗
             def kill():
                 try:
@@ -394,11 +396,13 @@ class App:
                     self.write_line(val, flush=False)
                     wrote = True
                 elif kind == "done":
-                    self.proc = None
-                    ok = val == 0
-                    self.status.config(text="✓ 完成" if ok else f"結束（代碼 {val}）", fg=OK if ok else WARN)
-                    self.start_btn.set_enabled(True, fg="#ffffff")
-                    self.stop_btn.set_enabled(False)
+                    proc, rc = val
+                    if proc is self.proc:
+                        self.proc = None
+                        ok = rc == 0
+                        self.status.config(text="✓ 完成" if ok else f"結束（代碼 {rc}）", fg=OK if ok else WARN)
+                        self.start_btn.set_enabled(True, fg="#ffffff")
+                        self.stop_btn.set_enabled(False)
                 elif kind == "adb":
                     self.adb_dot.config(fg=OK if val else BAD)
                     self.adb_text.config(text="ADB 已連線" if val else "ADB 連不到（雷電有開嗎？）",

@@ -290,7 +290,9 @@ class _WinCap:
         _, _, _, mdc, bmp, _, bi = self._gdi
         if not u.PrintWindow(self.hwnd, mdc, 2):  # PW_RENDERFULLCONTENT：被別的視窗蓋住也抓得到
             raise OSError("雷電視窗 PrintWindow 擷取失敗")
-        g.GetDIBits(mdc, bmp, 0, h, self.buf, ct.byref(bi), 0)
+        if not g.GetDIBits(mdc, bmp, 0, h, self.buf, ct.byref(bi), 0):
+            self.close()
+            raise OSError("雷電視窗 GetDIBits 擷取失敗")
         raw = np.frombuffer(self.buf, np.uint8).reshape(h, w, 4)
         if raw[::16, ::16, :3].max() < 8:
             raise OSError("雷電視窗擷取到全黑（最小化？）")
@@ -418,20 +420,32 @@ class _Monkey:
         self.hold = self.sock = self.f = None
 
     def run(self, lines, gaps=None):
-        """送一串指令；成功回 True。gaps[i] = 第 i 個指令之後要等幾秒。"""
+        """送一串指令；成功回 True。gaps[i] = 第 i 個指令之後要等幾秒。
+        若在第一條指令（i==0）就斷線（閒置 socket 失效）才重試一次；
+        若已送出 touch down（i>0）後才中斷，盡力補送 touch up 並結束，絕不重頭再拖第二次以免誤合成。"""
         if time.time() < self.dead_until:
             return False
         for attempt in range(2):
+            sent = 0
             try:
                 if self.f is None:
                     self._start()
                 for i, ln in enumerate(lines):
                     if not self._send(ln):
                         raise OSError(ln)
+                    sent = i + 1
                     if gaps and gaps[i]:
                         time.sleep(gaps[i])
                 return True
             except (OSError, ValueError):
+                if sent > 0 and lines and lines[-1].startswith("touch up"):
+                    try:
+                        if self.f is not None:
+                            self._send(lines[-1])
+                    except (OSError, ValueError):
+                        pass
+                    self.close()
+                    return True   # 拖曳已起手並嘗試放開，不退回 input swipe 重複再拖一次
                 self.close()
         self.dead_until = time.time() + 30    # 一直失敗：30 秒內先用 input
         return False

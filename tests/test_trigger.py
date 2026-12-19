@@ -860,6 +860,44 @@ def t_anti_keeper_corruption():
     finally:
         B.KEEP_TRANSFERS = old_kt
 
+    # 9. 單顆被沉默藍連撞 2 次健康紅只封 (藍,紅) 配對、不誤封健康紅（避免單紅錨點白白換掉）
+    tw_s = B.TriggerWatch()
+    bs = {i: ("warp", 7, None) for i in range(15)}
+    bs[0] = ("boulder", 7, "charged")
+    bs[1] = ("boulder", 7, "charged")
+    bs[6] = ("boulder", 7, "red")
+    bs[8] = ("boulder", 7, "red")
+    tw_s.record(0, 6, 10.0)
+    tw_s.check(bs, set(bs), 10.5)
+    tw_s.record(0, 6, 11.0)
+    tw_s.check(bs, set(bs), 11.5)
+    check("單顆沉默藍連失敗 2 次只封 (0,6) 配對、不誤封健康紅格 6",
+          (0, 6) in tw_s.banned_pairs() and 6 not in tw_s.banned_reds())
+
+    # 10. in_battle 遇到橫向／小尺寸截圖不崩潰且安全回傳 False
+    check("in_battle 橫向小圖安全回傳 False", not B.in_battle(np.zeros((540, 960, 3), np.uint8)))
+
+    # 11. 單紅維持期／Boss 波即使白字只在扭曲區（出口無白字），仍會檢查 path_zones exit 防漏怪
+    old_rows = list(B.c.ROWS_Y)
+    old_wz, old_pz, old_drag = B.white_zones, B.path_zones, B.c.drag_cell
+    try:
+        B.c.force_layout("coop")
+        B.white_zones = lambda im: {"left": 80, "own_left": 80, "warp": 80, "band": 0, "exit": 0}
+        B.path_zones = lambda im: {"top": 0, "bottom": 0, "warp": 1200, "own_left": 1200, "left": 1200, "band": 300, "exit": 900}
+        on, inw, leak = B.field(np.zeros((960, 540, 3), np.uint8), need_leaking=True)
+        check("出口僅靠背景相減（無白字）在 need_leaking=True 時仍判 leaking=True", on and inw and leak)
+        drags_lk = []
+        B.c.drag_cell = lambda a, b_, ms=250: drags_lk.append((a, b_))
+        wb_lk = B.WaveBossTracker()
+        wb_lk.last_trig = 100.0   # 剛開過一槍（< MINION_WARP_GAP 0.5s），正常單紅會節流；但出口漏怪必須立刻破節流
+        wb_lk.anchor_red = 6
+        wb_lk.trigger_boulders(np.zeros((960, 540, 3), np.uint8), bs, set(bs), {}, 100.2,
+                               hold=False, boss_wave=False, keep=2, single_red=True)
+        check("單紅維持期出口漏怪（僅背景偵測）立刻突破 0.5s 節流保命", len(drags_lk) == 1)
+    finally:
+        B.c.ROWS_Y[:] = old_rows
+        B.white_zones, B.path_zones, B.c.drag_cell = old_wz, old_pz, old_drag
+
 
 if __name__ == "__main__":
     for f in (t_two_fails_ban, t_success_resets, t_swap_is_success, t_stale_ignored, t_not_seen_waits,

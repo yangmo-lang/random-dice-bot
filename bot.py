@@ -427,6 +427,8 @@ WD = None    # 斷線／當機恢復（recover.Watchdog）；模組層級，出�
 def in_battle(img):
     """對戰畫面才有左下 SP 圖示（實測固定色 133,201,204；練習、合作都一樣）。
     大廳、商店、結算、Android 桌面都沒有 → 不要動作，免得點到別的東西。"""
+    if img.shape[0] < 812 or img.shape[1] < 540:
+        return False
     px = img[795:812, 75:100, :3]
     s = px.sum(axis=(0, 1))
     n = px.shape[0] * px.shape[1]
@@ -873,11 +875,11 @@ class TriggerWatch:
     當場上還有其他紅巨石時，紅目標連 2 次無效即暫時繞開該紅（避免單紅模式被沉默卡死 5 秒），若只剩 1 顆紅絕不封死。"""
 
     def __init__(self):
-        self.pending = {}     # 藍格 → (紅格, 拖的時間, both_charged)
-        self.fails = {}       # 藍格 → 連續沒吃到幾次
-        self.ban = {}         # (藍格, 紅格) → 暫停到的時間
-        self.red_fails = {}   # 目標紅格 → 連續沒吃到幾次（不論來源藍格）
-        self.red_ban = {}     # 目標紅格 → 暫停到的時間（場上有 ≥2 顆紅時繞開）
+        self.pending = {}       # 藍格 → (紅格, 拖的時間, both_charged)
+        self.fails = {}         # 藍格 → 連續沒吃到幾次
+        self.ban = {}           # (藍格, 紅格) → 暫停到的時間
+        self.red_fail_srcs = {} # 目標紅格 → 連續沒吃到的不同來源藍格集合（2 顆不同藍都撞不動才判該紅被沉默）
+        self.red_ban = {}       # 目標紅格 → 暫停到的時間（場上有 ≥2 顆紅時繞開）
 
     def record(self, b, r, now, both_charged=False):
         self.pending[b] = (r, now, both_charged)
@@ -907,15 +909,16 @@ class TriggerWatch:
                     out.append((b, r))
                     added = True
                 if not both_charged:
-                    self.red_fails[r] = self.red_fails.get(r, 0) + 1
-                    if self.red_fails[r] >= TRIG_FAIL_N:
+                    srcs = self.red_fail_srcs.setdefault(r, set())
+                    srcs.add(b)
+                    if len(srcs) >= TRIG_FAIL_N:
                         self.red_ban[r] = now + TRIG_BAN
-                        self.red_fails[r] = 0
+                        srcs.clear()
                         if not added:
                             out.append((b, r))
             else:
                 self.fails[b] = 0
-                self.red_fails[r] = 0
+                self.red_fail_srcs.pop(r, None)
                 self.red_ban.pop(r, None)
         for pair in [k for k, t in self.ban.items() if now > t]:
             del self.ban[pair]
@@ -929,6 +932,10 @@ class TriggerWatch:
     def banned_reds(self):
         return set(self.red_ban)
 
+    def soft_banned(self):
+        """最近剛失敗過 1 次的藍格：有其他健康滿藍時先讓健康藍上陣，避免重複拖同一顆被沉默的藍。"""
+        return {b for b, n in self.fails.items() if n > 0}
+
     def banned(self):
         """相容舊介面：回傳目前被暫停配對涉及的所有格子。"""
         return {i for pair in self.ban for i in pair}
@@ -937,7 +944,7 @@ class TriggerWatch:
         self.pending.clear()
         self.fails.clear()
         self.ban.clear()
-        self.red_fails.clear()
+        self.red_fail_srcs.clear()
         self.red_ban.clear()
 
 
@@ -1172,7 +1179,9 @@ class WaveBossTracker:
         fired = set()
         acts = []
         self.anchor_pending = False
-        on_field, in_warp, leaking = field(img, need_leaking=hold) if BOULDER_TRIGGER else (False, False, False)
+        on_field, in_warp, leaking = (
+            field(img, need_leaking=hold or boss_wave or single_red) if BOULDER_TRIGGER else (False, False, False)
+        )
         if boss_wave and self.boss_out and self.boss_seen is not None and now - self.boss_seen < 0.5:
             on_field = True         # 剛偵測到 boss 露頭那瞬間直接放，不被 field() 的 1500 門檻擋掉
         self.boss_active = bool(boss_wave and self.boss_out and on_field)
@@ -1208,7 +1217,7 @@ class WaveBossTracker:
                 if waiting:
                     return fired, acts
             moves = plan_boulders_all(board, no_src, blue_only=blue_only, dst_ban=no_dst,
-                                      ban_pairs=ban_pairs, only_red=only_red)
+                                      ban_pairs=ban_pairs, only_red=only_red, soft_ban=self.tw.soft_banned())
             if hold and not leaking:
                 # boss 前且怪還沒過橫路中段：動態封頂保留數（至少留 1–2 顆藍清小怪，絕不因藍少而鎖死）；
                 # 一旦怪越過橫路中段（leaking=True）立刻解除保留優先保命！
@@ -1282,17 +1291,18 @@ TRIG_FAIL_N = 2      # 連續幾次沒吃到才暫停
 TRIG_BAN = 5.0       # 暫停該配對幾秒（不封整顆紅，縮為 5 秒更快恢復）
 
 
-def plan_boulders_all(board, ban=(), blue_only=False, dst_ban=None, ban_pairs=(), only_red=None):
+def plan_boulders_all(board, ban=(), blue_only=False, dst_ban=None, ban_pairs=(), only_red=None, soft_ban=()):
     """所有充滿的藍巨石配對觸發：
     - blue_only=False（標準規則）：各配一顆不同的紅巨石（點數高的紅優先，7 點紅一次打 7 隻）；
       指定 only_red 時只對該單一紅巨石觸發（其餘紅巨石完全不動）。
     - blue_only=True（保留選配）：只配藍巨石。
-    ban = 來源封鎖格；dst_ban = 目標封鎖格；ban_pairs = 被暫停的 (來源, 目標) 配對。"""
+    ban = 來源封鎖格；dst_ban = 目標封鎖格；ban_pairs = 被暫停的 (來源, 目標) 配對；
+    soft_ban = 最近失敗過 1 次的來源藍格（優先讓其他健康滿藍上陣，快速區分是藍被沉默還是紅被沉默）。"""
     if dst_ban is None:
         dst_ban = ban
-    # 高點數藍巨石充電較快：只放 1 顆時先放高點藍，避免高點藍滿電閒置浪費充能時間
+    # 高點數藍巨石充電較快：只放 1 顆時先放高點藍，避免高點藍滿電閒置浪費充能時間；曾失敗 1 次的藍排後
     blues = sorted((i for i, d in board.items() if i not in ban and d[0] == "boulder" and d[2] == "charged"),
-                   key=lambda i: -board[i][1])
+                   key=lambda i: (1 if i in soft_ban else 0, -board[i][1]))
     moves = []
     if blue_only:
         targets = sorted(
@@ -1695,7 +1705,8 @@ def main():
             stable.clear()                 # 連續讀數也作廢（換場後同一格可能剛好同樣讀數）
             last_move = decomp = sword_victim = None
         mode_before = list(c.ROWS_Y)
-        c.set_layout(img)
+        if not (c.ROWS_Y == c.ROWS_Y_COOP and card_bonus(img) is not None):
+            c.set_layout(img)
         if c.ROWS_Y != mode_before:
             print(f"盤面座標切換 → {c.ROWS_Y}", flush=True)
             seen.clear()
@@ -1819,12 +1830,14 @@ def main():
                     last_move = None
                 else:
                     pending_move = {la, lb}
-            if decomp and now - decomp[2] > 1.0:
-                i, before, _ = decomp
-                if board[i] == before:      # 骰子還在：分解冷卻中
+            if decomp:
+                di, before, dt = decomp
+                if board[di] != before:
+                    decomp = None
+                elif now - dt > 1.0:        # 超過 1 秒骰子還在：分解冷卻中
                     decomp_wait = now + DECOMPOSE_RETRY
                     acts.append("分解冷卻中")
-                decomp = None
+                    decomp = None
             pending_decomp = {decomp[0]} if decomp else set()
             ban = set(banned) | fired | pending_move | pending_decomp | sword_lock
             usable = fodder - ban

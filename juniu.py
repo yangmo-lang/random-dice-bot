@@ -321,7 +321,8 @@ def main(argv=None):
             wrong_since.clear()
         if not maint:
             mode_before = list(c.ROWS_Y)
-            c.set_layout(img)
+            if not (c.ROWS_Y == c.ROWS_Y_COOP and B.card_bonus(img) is not None):
+                c.set_layout(img)
             if c.ROWS_Y != mode_before:
                 print(f"盤面座標切換 → {c.ROWS_Y}", flush=True)
                 seen.clear()
@@ -421,6 +422,7 @@ def main(argv=None):
         single_red = maint and MAINT_SINGLE_RED and not boss_wave
         fired, trig_acts = wb.trigger_boulders(img, board, fresh, banned, now, hold, boss_wave, keep,
                                                allow_trigger=True, single_red=single_red)
+        trig_fired = set(fired)
         if trig_acts:
             acts.extend(trig_acts)
         critical = (boss_wave and (not wb.boss_out or wb.boss_active)) or (hold and (wb.knight_next or wb.is_late))
@@ -507,12 +509,14 @@ def main(argv=None):
                     last_move = None
                 else:
                     pending_move = {la, lb}
-            if decomp and now - decomp[2] > 1.0:
-                i, before, _ = decomp
-                if board[i] == before:      # 骰子還在：分解冷卻中
+            if decomp:
+                di, before, dt = decomp
+                if board[di] != before:
+                    decomp = None
+                elif now - dt > 1.0:        # 超過 1 秒骰子還在：分解冷卻中
                     decomp_wait = now + B.DECOMPOSE_RETRY
                     acts.append("分解冷卻中")
-                decomp = None
+                    decomp = None
             pending_decomp = {decomp[0]} if decomp else set()
             ban = set(banned) | fired | pending_move | pending_decomp | sword_lock
             usable = fodder - ban
@@ -580,6 +584,7 @@ def main(argv=None):
             stable.pop(i, None)
             wrong_n.pop(i, None)
             wrong_since.pop(i, None)
+        for i in trig_fired:       # 僅巨石觸發格才標記換位動畫保護，避免分解／合成格誤享換位豁免
             last_fired[i] = now
         if acts:
             print(stamp(), "；".join(acts), flush=True)
