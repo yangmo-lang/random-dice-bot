@@ -101,15 +101,16 @@ def is_charged(crop):
     排除：
     1. 未充滿的青色水位（G 高達 130–170，外圈幾乎無深海藍）；
     2. 半水位未充滿藍巨石（上半部大面積白底 top_wht >= 0.36，即使下半有換位水花也不誤判）；
-    3. 換位中的暗色空格（幾乎沒有亮白星星／三角形，b > 165 < 5%）。
-    （2026-12-19 回合 145 實測修正：舊版未檢查 G 通道把 50%–95% 未充滿青色水位誤判為滿電）"""
+    3. 粉紅爆炸／暗殺特效疊蓋（warm = (r > g + 25) >= 80）；
+    4. 換位中的暗色空格（平滑無邊緣，edge_dens < 0.18 且 b > 165 < 5%）。
+    同時支援低星（1–3 點）滿電藍巨石（三角形較暗 b > 165 僅 1–4%，但 b > 120 >= 4% 且內部邊緣密度 >= 0.18）。"""
     x = crop[8:-8, 8:-8]
     r = x[:, :, 0].astype(np.int16)
     g = x[:, :, 1].astype(np.int16)
     b = x[:, :, 2].astype(np.int16)
-    if int((b > 165).sum()) < 0.05 * r.size:
-        return False
     if int(((r[:10, :] > 120) & (g[:10, :] > 140)).sum()) >= 0.36 * (10 * r.shape[1]):
+        return False
+    if int((r > g + 25).sum()) >= 80:
         return False
     navy = (r < 55) & (g < 115) & (b > 50) & (b - r > 15) & (b - g > 4)
     navy_frac = int(navy.sum()) / r.size
@@ -124,7 +125,15 @@ def is_charged(crop):
     ) / (10 * (r.shape[0] + r.shape[1]))
     if top_r < 0.08 or bot_r < 0.08 or ring < 0.15:
         return False
-    return navy_frac >= 0.18 or ring >= 0.22
+    if not (navy_frac >= 0.18 or ring >= 0.22):
+        return False
+    if int((b > 165).sum()) >= 0.05 * r.size:
+        return True
+    if int((b > 120).sum()) < 0.04 * r.size:
+        return False
+    gr = x.astype(np.float32).sum(2) * (1.0 / 3.0)
+    ed = ((np.abs(gr[1:, :] - gr[:-1, :]) > 20).mean() + (np.abs(gr[:, 1:] - gr[:, :-1]) > 20).mean()) * 0.5
+    return ed >= 0.18
 
 
 def boulder_color(crop, charged=None):

@@ -827,6 +827,23 @@ def t_anti_keeper_corruption():
     b_u, f_u = B.merge_board_reads(raw_unk, seen_s, stab_s, 11.00)
     check("當幀變 unknown（不在 fresh）即使舊記憶滿秒也不通過 is_stable", not B.is_stable(stab_s, b_u, f_u, 8, 11.00, 2, 0.4))
 
+    # 6. 低星（1 星）滿電藍巨石不漏判且正確辨識為 1 點；疊加粉紅特效不誤判滿電
+    chg1 = os.path.join(vision.TPL_DIR, "boulder_1_chg0.npy")
+    if os.path.exists(chg1):
+        cr_c1 = np.load(chg1)
+        check("1 星滿電藍巨石 is_charged 不漏判", vision.is_charged(cr_c1))
+        check("1 星滿電藍巨石正確判成 boulder 1（不誤判成 3/7 星）", clf.predict(cr_c1) == ("boulder", 1))
+        cr_pink = cr_c1.copy()
+        cr_pink[12:24, 12:24] = [230, 50, 180]
+        check("疊加粉紅特效（warm>=80）不誤判成滿電", not vision.is_charged(cr_pink))
+
+    # 7. wave_banner 須左右兩側同時變暗：只有右側出口變暗（暗色 Boss 走到出口）不誤判成橫幅
+    im_ban = np.full((960, 540, 3), 120, np.uint8)
+    im_ban[385:415, 440:540] = 40    # 只有右側出口被暗色 Boss 遮暗
+    check("只有右側出口變暗時 wave_banner 不誤判（不遮掉 exit）", not B.wave_banner(im_ban))
+    im_ban[385:415, 0:95] = 40       # 真正橫幅：左右全寬變暗
+    check("全寬回合橫幅左右皆暗時 wave_banner 正確判 True", B.wave_banner(im_ban))
+
 
 if __name__ == "__main__":
     for f in (t_two_fails_ban, t_success_resets, t_swap_is_success, t_stale_ignored, t_not_seen_waits,
