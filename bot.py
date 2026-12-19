@@ -1530,7 +1530,8 @@ def plan_unstuck(board, keepers, fodder, all_fodder=None):
         cand = [i for i in fodder if i != j and i not in skip
                 and board[i][1] == dj[1] and board[i][0] != "joker"]
         if cand:
-            cand.sort(key=lambda i: (1 if board[i][0] == "transfer" else 0, i))
+            keep_b = kept_red_boulders(board) | kept_blue_boulders(board)
+            cand.sort(key=lambda i: (1 if i in keep_b else 0, 1 if board[i][0] == "transfer" else 0, i))
             return (j, cand[0], f"卡住，小丑複製 {label(board[cand[0]])} 湊對")
     return None
 
@@ -1970,9 +1971,15 @@ def main():
                 if (la in fresh and board[la] != da) or (lb in fresh and board[lb] != db):
                     last_move = None
                 elif now - lt > 0.8:
-                    banned[lb] = now + 15
-                    banned[la] = now + 3
-                    acts.append(f"格 {lb} 沒反應，暫停 15 秒")
+                    # 僅在當幀真的確認至少一格仍未變化才封鎖；若全程被特效遮成 unknown 則直接清掉不誤封
+                    if (la in fresh and board[la] == da) or (lb in fresh and board[lb] == db):
+                        if da[0] == "joker" and db[0] == "boulder":
+                            banned[la] = now + 15   # 小丑複製巨石沒反應：只封小丑 15 秒，絕不誤封巨石影響打王觸發
+                            acts.append(f"格 {la} 小丑複製沒反應，暫停 15 秒")
+                        else:
+                            banned[lb] = now + 15
+                            banned[la] = now + 3
+                            acts.append(f"格 {lb} 沒反應，暫停 15 秒")
                     last_move = None
                 else:
                     pending_move = {la, lb}
@@ -1990,7 +1997,7 @@ def main():
             # 合成／小丑複製／卡住湊對會改變骰子種類：只對當幀清晰可見（fresh）且連續 ≥2 幀讀到同一顆錯位骰操作，
             # 避免單幀誤讀或被特效蓋住的過期記憶把排好的骰子合掉
             sure_usable = {i for i in usable if is_stable(stable, board, fresh, i, now, 2, 0.4)}
-            joker_ban = ban | (set(board) - fresh)
+            joker_ban = ban | {i for i in board if not is_stable(stable, board, fresh, i, now, 2, 0.4)}
             move = (move or plan_transfer_layout(board, sure_usable, keepers) or plan_joker(board, sure_usable, need, joker_ban)
                     or (plan_merge(board, sure_usable - kept_transfers(board, keepers) - kept_swords(board, keepers, fodder))
                         if (not has_empty or can_summon) else None))

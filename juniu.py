@@ -517,9 +517,15 @@ def main(argv=None):
                 if (la in fresh and board[la] != da) or (lb in fresh and board[lb] != db):
                     last_move = None
                 elif now - lt > 0.8:
-                    banned[lb] = now + 15
-                    banned[la] = now + 3
-                    acts.append(f"{cell_zh(lb)}沒反應，暫停 15 秒")
+                    # 僅在當幀真的確認至少一格仍未變化才封鎖；若全程被特效遮成 unknown 則直接清掉不誤封
+                    if (la in fresh and board[la] == da) or (lb in fresh and board[lb] == db):
+                        if da[0] == "joker" and db[0] == "boulder":
+                            banned[la] = now + 15   # 小丑複製巨石沒反應：只封小丑 15 秒，絕不誤封巨石影響打王觸發
+                            acts.append(f"{cell_zh(la)}小丑複製沒反應，暫停 15 秒")
+                        else:
+                            banned[lb] = now + 15
+                            banned[la] = now + 3
+                            acts.append(f"{cell_zh(lb)}沒反應，暫停 15 秒")
                     last_move = None
                 else:
                     pending_move = {la, lb}
@@ -537,7 +543,7 @@ def main(argv=None):
             # 合成／小丑複製／卡住湊對會改變骰子種類：只對當幀清晰可見（fresh）且連續 ≥2 幀讀到同一顆錯位骰操作，
             # 避免單幀誤讀或被特效蓋住的過期記憶把排好的骰子合掉
             sure_usable = {i for i in usable if B.is_stable(stable, board, fresh, i, now, 2, 0.4)}
-            joker_ban = ban | (set(board) - fresh)
+            joker_ban = ban | {i for i in board if not B.is_stable(stable, board, fresh, i, now, 2, 0.4)}
             move = (B.plan_joker(board, sure_usable, need, joker_ban)
                     or (B.plan_merge(board, sure_usable - B.kept_swords(board, keepers, fodder))
                         if (not has_empty or can_summon) else None))
