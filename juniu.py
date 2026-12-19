@@ -42,7 +42,8 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 
 # ===== 維持期設定 =====
 MAINT_CONFIRM = 3.0        # 15 格都這張圖真的讀到、位置正確，要連續幾秒才進維持期
-MAINT_EXIT_N = 3           # 維持期任一格連續幾張真的讀到放錯 → 回排版期
+MAINT_EXIT_N = 3           # 維持期任一格連續幾張真的讀到放錯（且持續 ≥ MAINT_EXIT_SEC 秒）→ 回排版期
+MAINT_EXIT_SEC = 0.8       # 20 FPS 王波下 3 幀僅 0.15 秒（短於換位動畫／特效閃爍），須同時持續 ≥ 0.8 秒才退出維持期
 MAINT_UPGRADE_EVERY = 10.0  # 維持期升級檢查間隔（秒）
 # 2026-12-18 用 mon4 實測：維持期 read_board 全盤約 20 ms（> 5 ms）→ 每輪只讀 12 顆巨石格，全盤 5 秒讀一次
 MAINT_PARTIAL = True
@@ -231,6 +232,7 @@ def main(argv=None):
     last_ok = {}           # 格 → 最近一次這張圖真的讀到放對的時間（避免巨石換位 1 幀閃 unknown 卡死永遠進不了維持期）
     last_fired = {}        # 格 → 最近一次巨石觸發拖動的時間（允許 1.5 秒內換位動畫暫時變空／unknown）
     wrong_n = {}           # 格 → 連續幾張真的讀到放錯（維持期用）
+    wrong_since = {}       # 格 → 連續讀錯開始時間（防 20 FPS 特效閃 0.15 秒誤退出）
     last_full = 0.0        # 上次讀全盤的時間（維持期用）
     last_board = None      # 上一輪的盤面（維持期只讀巨石格時，其他格沿用）
     last_up = 0.0          # 上次升級檢查時間（維持期用）
@@ -316,6 +318,7 @@ def main(argv=None):
             last_ok.clear()
             last_fired.clear()
             wrong_n.clear()
+            wrong_since.clear()
         if not maint:
             mode_before = list(c.ROWS_Y)
             c.set_layout(img)
@@ -326,6 +329,7 @@ def main(argv=None):
                 last_ok.clear()
                 last_fired.clear()
                 wrong_n.clear()
+                wrong_since.clear()
         # ---- 維持期等 Boss 出生快速通道：不讀 12 格，只看 Boss 進度，出生當幀再立刻讀並放巨石 ----
         tnow = time.time()
         wave_done = None
@@ -363,8 +367,17 @@ def main(argv=None):
             for i in fresh:
                 if raw[i][0] == "blocked":
                     continue                # 被王技能的深色方塊蓋住：不算放錯
-                wrong_n[i] = 0 if B.fits(i, raw[i]) else wrong_n.get(i, 0) + 1
-            bad = [i for i in range(15) if wrong_n.get(i, 0) >= MAINT_EXIT_N]
+                if raw[i][0] == "empty" and B.WANT[i].startswith("boulder") and now - last_fired.get(i, 0.0) <= 1.0:
+                    continue                # 巨石剛觸發 50% 換位起跳動畫短暫變空（約 0.2 秒）：不算放錯
+                if B.fits(i, raw[i]):
+                    wrong_n[i] = 0
+                    wrong_since.pop(i, None)
+                else:
+                    if wrong_n.get(i, 0) == 0:
+                        wrong_since[i] = now
+                    wrong_n[i] = wrong_n.get(i, 0) + 1
+            bad = [i for i in range(15)
+                   if wrong_n.get(i, 0) >= MAINT_EXIT_N and now - wrong_since.get(i, now) >= MAINT_EXIT_SEC]
             if bad:
                 desc = "、".join(f"{cell_zh(i)} {B.label(board[i])}（要{B.ZH.get(B.WANT[i].split('_')[0], B.WANT[i])}）"
                                  for i in bad)
@@ -372,6 +385,7 @@ def main(argv=None):
                 maint, ok_since = False, None
                 last_ok.clear()
                 wrong_n.clear()
+                wrong_since.clear()
                 wb.anchor_red = wb.anchor_pair = None
                 wb.anchor_pending = False
         else:
@@ -395,6 +409,7 @@ def main(argv=None):
             if ok_since and now - ok_since >= MAINT_CONFIRM:
                 maint, ok_since = True, None
                 wrong_n.clear()
+                wrong_since.clear()
                 last_move = decomp = sword_victim = None     # 排版期留下的待確認動作作廢（回排版時才不會拿舊讀數誤判「沒反應」）
                 last_full = now
                 print(stamp(), "版面排好，進入維持期", flush=True)
@@ -450,7 +465,7 @@ def main(argv=None):
             early = len(keepers) < B.SWORD_MID_AT
             decomp_ready = B.DECOMPOSE and now >= decomp_wait and not decomp and B.decompose_ready(img)
             sure_decomp = ({i for i in fodder - set(banned) - fired - sword_lock
-                            if i in fresh and i in stable and stable[i][0] == board[i] and stable[i][1] >= B.DECOMPOSE_CONFIRM}
+                            if B.is_stable(stable, board, fresh, i, now, B.DECOMPOSE_CONFIRM, 0.8)}
                            if decomp_ready else set())
             has_decomp_target = (B.pick_decompose(board, sure_decomp, keepers, fodder) is not None) if sure_decomp else False
             # 這輪剛拖過巨石就不用魔劍：拖曳後馬上按魔劍鈕，選主人的點擊常被吃掉（選單卡住）
@@ -462,7 +477,7 @@ def main(argv=None):
                 # 須連續至少 2 幀讀到同一顆錯位骰才用魔劍砍，防止單幀特效誤讀把排好的骰子砍掉
                 sword_pool = {i for i in fodder - fired - decomp_pending - sword_lock - set(banned)
                               if (not has_empty or board[i][1] >= 2)
-                              and i in fresh and i in stable and stable[i][0] == board[i] and stable[i][1] >= 2}
+                              and B.is_stable(stable, board, fresh, i, now, 2, 0.4)}
                 v = B.pick_sword_victim(board, sword_pool, keepers, fodder)
                 if v is not None:
                     res = B.sword_pick(v)
@@ -511,7 +526,7 @@ def main(argv=None):
             usable = fodder - ban
             # 合成／小丑複製／卡住湊對會改變骰子種類：只對當幀清晰可見（fresh）且連續 ≥2 幀讀到同一顆錯位骰操作，
             # 避免單幀誤讀或被特效蓋住的過期記憶把排好的骰子合掉
-            sure_usable = {i for i in usable if i in fresh and i in stable and stable[i][0] == board[i] and stable[i][1] >= 2}
+            sure_usable = {i for i in usable if B.is_stable(stable, board, fresh, i, now, 2, 0.4)}
             joker_ban = ban | (set(board) - fresh)
             move = (B.plan_joker(board, sure_usable, need, joker_ban)
                     or (B.plan_merge(board, sure_usable - B.kept_swords(board, keepers, fodder))
@@ -524,7 +539,7 @@ def main(argv=None):
             if B.DECOMPOSE and not critical and now >= decomp_wait and not decomp and B.decompose_ready(img):
                 # 分解會把骰子丟掉：只挑「連續 DECOMPOSE_CONFIRM 張都看到同一顆」且未被封鎖／拖曳／魔劍選中的格子
                 sure = {i for i in fodder - ban
-                        if i in fresh and i in stable and stable[i][0] == board[i] and stable[i][1] >= B.DECOMPOSE_CONFIRM}
+                        if B.is_stable(stable, board, fresh, i, now, B.DECOMPOSE_CONFIRM, 0.8)}
                 i = B.pick_decompose(board, sure, keepers, fodder)
                 if i is not None and not (move and i in move[:2]):
                     if B.SAVE_DECOMP:
@@ -572,6 +587,7 @@ def main(argv=None):
             seen.pop(i, None)
             stable.pop(i, None)
             wrong_n.pop(i, None)
+            wrong_since.pop(i, None)
             last_fired[i] = now
         if acts:
             print(stamp(), "；".join(acts), flush=True)

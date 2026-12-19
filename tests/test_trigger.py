@@ -812,6 +812,21 @@ def t_anti_keeper_corruption():
     check("plan_joker 目標不在 fresh（ban 排除）時不複製", B.plan_joker(bj, {10}, need_j, ban={0}) is None)
     check("plan_joker 雙方都已確認且在 fresh 時正常複製", B.plan_joker(bj, {10}, need_j, ban=set()) is not None)
 
+    # 5. is_stable 時間＋幀數＋fresh 三重防抖：20 FPS 下 0.15 秒連 3 幀不通過，滿時間且當幀可見才通過
+    seen_s, stab_s = {}, {}
+    raw_sw = {i: ("boulder", 5, "red") for i in range(15)}
+    raw_sw[8] = ("sword", 1, None)
+    b_s, f_s = B.merge_board_reads(raw_sw, seen_s, stab_s, 10.00)
+    b_s, f_s = B.merge_board_reads(raw_sw, seen_s, stab_s, 10.05)
+    b_s, f_s = B.merge_board_reads(raw_sw, seen_s, stab_s, 10.10)
+    check("20 FPS 連 3 幀僅 0.10 秒不通過 is_stable（防短暫特效）", not B.is_stable(stab_s, b_s, f_s, 8, 10.10, 2, 0.4))
+    b_s, f_s = B.merge_board_reads(raw_sw, seen_s, stab_s, 10.50)
+    check("連續 ≥2 幀且持續 ≥0.4 秒＋當幀可見通過 is_stable", B.is_stable(stab_s, b_s, f_s, 8, 10.50, 2, 0.4))
+    raw_unk = dict(raw_sw)
+    raw_unk[8] = ("unknown", 0, None)
+    b_u, f_u = B.merge_board_reads(raw_unk, seen_s, stab_s, 11.00)
+    check("當幀變 unknown（不在 fresh）即使舊記憶滿秒也不通過 is_stable", not B.is_stable(stab_s, b_u, f_u, 8, 11.00, 2, 0.4))
+
 
 if __name__ == "__main__":
     for f in (t_two_fails_ban, t_success_resets, t_swap_is_success, t_stale_ignored, t_not_seen_waits,

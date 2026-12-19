@@ -943,10 +943,10 @@ def merge_board_reads(raw, seen, stable, tnow, base=None):
     fresh = {i for i, d in raw.items() if d[0] != "unknown"}
     board = dict(base) if (base is not None and len(raw) < 15) else {}
     board.update(raw)
-    for i, d in raw.items():           # 同一格連續幾張讀到一樣（分解前確認用）
+    for i, d in raw.items():           # 同一格連續幾張、持續多久讀到一樣（防 20 FPS 短暫特效誤操作）
         if i in fresh:
             prev = stable.get(i)
-            stable[i] = (d, prev[1] + 1) if prev and prev[0] == d else (d, 1)
+            stable[i] = (d, prev[1] + 1, prev[2]) if prev and prev[0] == d else (d, 1, tnow)
         # 認不出來（unknown）的那張不算數、也不歸零：搜魂的靈魂飄在格子上會一直遮住，
         # 歸零的話那格永遠湊不到 3 張，錯的骰子就一直不分解（使用者 2026-12-16 回報）
     # 狙擊鏡的準星圖示、特效閃一下就會讓骰子暫時認不出來 → 沿用幾秒內最後一次的讀數
@@ -956,6 +956,15 @@ def merge_board_reads(raw, seen, stable, tnow, base=None):
         elif d[0] != "unknown":
             seen[i] = (d, tnow)
     return board, fresh
+
+
+def is_stable(stable, board, fresh, i, now, min_n=2, min_sec=0.4):
+    """該格當幀清晰可見（fresh），且連續 ≥min_n 幀、持續 ≥min_sec 秒都讀到同一顆骰子。
+    同時檢查幀數與秒數，確保 20 FPS 王波期間 0.1–0.2 秒的特效閃爍不會誤觸發合成／魔劍／小丑／分解。"""
+    if i not in fresh:
+        return False
+    st = stable.get(i)
+    return st is not None and st[0] == board[i] and st[1] >= min_n and now - st[2] >= min_sec
 
 
 class WaveBossTracker:
@@ -1764,7 +1773,7 @@ def main():
             early = len(keepers) < SWORD_MID_AT
             decomp_ready = DECOMPOSE and now >= decomp_wait and not decomp and decompose_ready(img)
             sure_decomp = ({i for i in fodder - set(banned) - fired - sword_lock
-                            if i in fresh and i in stable and stable[i][0] == board[i] and stable[i][1] >= DECOMPOSE_CONFIRM}
+                            if is_stable(stable, board, fresh, i, now, DECOMPOSE_CONFIRM, 0.8)}
                            if decomp_ready else set())
             has_decomp_target = (pick_decompose(board, sure_decomp, keepers, fodder) is not None) if sure_decomp else False
             # 這輪剛拖過巨石就不用魔劍：拖曳後馬上按魔劍鈕，選主人的點擊常被吃掉（選單卡住）
@@ -1776,7 +1785,7 @@ def main():
                 # 須連續至少 2 幀讀到同一顆錯位骰才用魔劍砍，防止單幀特效誤讀把排好的骰子砍掉
                 sword_pool = {i for i in fodder - fired - decomp_pending - sword_lock - set(banned)
                               if (not has_empty or board[i][1] >= 2)
-                              and i in fresh and i in stable and stable[i][0] == board[i] and stable[i][1] >= 2}
+                              and is_stable(stable, board, fresh, i, now, 2, 0.4)}
                 v = pick_sword_victim(board, sword_pool, keepers, fodder)
                 if v is not None:
                     res = sword_pick(v)
@@ -1828,7 +1837,7 @@ def main():
             usable = fodder - ban
             # 合成／小丑複製／卡住湊對會改變骰子種類：只對當幀清晰可見（fresh）且連續 ≥2 幀讀到同一顆錯位骰操作，
             # 避免單幀誤讀或被特效蓋住的過期記憶把排好的骰子合掉
-            sure_usable = {i for i in usable if i in fresh and i in stable and stable[i][0] == board[i] and stable[i][1] >= 2}
+            sure_usable = {i for i in usable if is_stable(stable, board, fresh, i, now, 2, 0.4)}
             joker_ban = ban | (set(board) - fresh)
             move = (move or plan_transfer_layout(board, sure_usable, keepers) or plan_joker(board, sure_usable, need, joker_ban)
                     or (plan_merge(board, sure_usable - kept_transfers(board, keepers) - kept_swords(board, keepers, fodder))
@@ -1854,7 +1863,7 @@ def main():
             if DECOMPOSE and not critical and now >= decomp_wait and not decomp and decompose_ready(img):
                 # 分解會把骰子丟掉：只挑「連續 DECOMPOSE_CONFIRM 張都看到同一顆」且未被封鎖／拖曳／魔劍選中的格子
                 sure = {i for i in fodder - ban
-                        if i in fresh and i in stable and stable[i][0] == board[i] and stable[i][1] >= DECOMPOSE_CONFIRM}
+                        if is_stable(stable, board, fresh, i, now, DECOMPOSE_CONFIRM, 0.8)}
                 i = pick_decompose(board, sure, keepers, fodder)
                 if i is not None and not (move and i in move[:2]):
                     if SAVE_DECOMP:
