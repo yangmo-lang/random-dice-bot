@@ -803,6 +803,15 @@ def t_anti_keeper_corruption():
     mvs = B.plan_boulders_all(b)
     check("非 7 星滿藍優先打不同點數紅巨石防誤合成", len(mvs) == 1 and mvs[0][1] == 3)
 
+    # 4. plan_joker 只從傳入的 fodder（已通過連續 2 幀＋fresh 確認）挑小丑，絕不拖未確認格或非 fresh 目標
+    bj = {i: ("empty", 0, None) for i in range(15)}
+    bj[0] = ("warp", 2, None)
+    bj[10] = ("joker", 2, None)
+    _, _, need_j = B.split_board(bj)
+    check("plan_joker 不在 sure_usable（未連 2 幀確認）的小丑不動作", B.plan_joker(bj, set(), need_j) is None)
+    check("plan_joker 目標不在 fresh（ban 排除）時不複製", B.plan_joker(bj, {10}, need_j, ban={0}) is None)
+    check("plan_joker 雙方都已確認且在 fresh 時正常複製", B.plan_joker(bj, {10}, need_j, ban=set()) is not None)
+
 
 if __name__ == "__main__":
     for f in (t_two_fails_ban, t_success_resets, t_swap_is_success, t_stale_ignored, t_not_seen_waits,

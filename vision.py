@@ -252,18 +252,18 @@ class Classifier:
                 return ("boulder", self._vote_charged_pip(crop, self.y[j0][1]), True)
             # 跟所有模板都不像：王技能的雜訊、暗殺準星、變身中的骰子… 不猜，交給 bot 沿用記憶或跳過
             return ("unknown", 0, None)
-        if name == "sword":
-            # 全部真實魔劍模板皆無青綠色（teal=0）；剛放完電 0% 水位的 6 星藍巨石（teal≈860、purple≈1）
-            # 偶爾與魔劍6同分被誤判並遭分解 → 有明顯青綠且幾乎無紫時，改取非魔劍的最佳候選（否則回 unknown）
+        if name in ("sword", "transfer"):
+            # 全部真實魔劍（63 張）與轉換（54 張）模板皆無青綠色（teal=0）；剛放完電 0% 水位的藍巨石（teal≈860）
+            # 或扭曲（teal≈608–688）偶爾與其同分被誤判並遭合成／分解 → 有明顯青綠且幾乎無紫時，改取非魔劍／轉換的最佳候選
             px = crop[4:-4, 4:-4].astype(np.int16)
             r_, g_, b_ = px[:, :, 0], px[:, :, 1], px[:, :, 2]
             teal = int(((b_ > r_ + 25) & (g_ > r_ + 15)).sum())
             purple = int(((r_ > g_ + 15) & (b_ > g_ + 15)).sum())
             if teal >= 200 and purple < 50:
-                non_sw = [idx for idx, yn in enumerate(self.y) if yn[0] != "sword"]
-                if not non_sw:
+                non_st = [idx for idx, yn in enumerate(self.y) if yn[0] not in ("sword", "transfer")]
+                if not non_st:
                     return ("unknown", 0, None)
-                j0 = max(non_sw, key=lambda idx: float(d[idx]))
+                j0 = max(non_st, key=lambda idx: float(d[idx]))
                 if d[j0] < UNKNOWN_SIM:
                     return ("unknown", 0, None)
                 name = self.y[j0][0]

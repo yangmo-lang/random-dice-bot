@@ -450,7 +450,7 @@ def main(argv=None):
             early = len(keepers) < B.SWORD_MID_AT
             decomp_ready = B.DECOMPOSE and now >= decomp_wait and not decomp and B.decompose_ready(img)
             sure_decomp = ({i for i in fodder - set(banned) - fired - sword_lock
-                            if i in stable and stable[i][0] == board[i] and stable[i][1] >= B.DECOMPOSE_CONFIRM}
+                            if i in fresh and i in stable and stable[i][0] == board[i] and stable[i][1] >= B.DECOMPOSE_CONFIRM}
                            if decomp_ready else set())
             has_decomp_target = (B.pick_decompose(board, sure_decomp, keepers, fodder) is not None) if sure_decomp else False
             # 這輪剛拖過巨石就不用魔劍：拖曳後馬上按魔劍鈕，選主人的點擊常被吃掉（選單卡住）
@@ -462,7 +462,7 @@ def main(argv=None):
                 # 須連續至少 2 幀讀到同一顆錯位骰才用魔劍砍，防止單幀特效誤讀把排好的骰子砍掉
                 sword_pool = {i for i in fodder - fired - decomp_pending - sword_lock - set(banned)
                               if (not has_empty or board[i][1] >= 2)
-                              and i in stable and stable[i][0] == board[i] and stable[i][1] >= 2}
+                              and i in fresh and i in stable and stable[i][0] == board[i] and stable[i][1] >= 2}
                 v = B.pick_sword_victim(board, sword_pool, keepers, fodder)
                 if v is not None:
                     res = B.sword_pick(v)
@@ -509,9 +509,11 @@ def main(argv=None):
             pending_decomp = {decomp[0]} if decomp else set()
             ban = set(banned) | fired | pending_move | pending_decomp | sword_lock
             usable = fodder - ban
-            # 合成／卡住湊對會改變骰子種類：只對連續 ≥2 幀讀到同一顆錯位骰的格子操作，避免單幀誤讀把排好的骰子合掉
-            sure_usable = {i for i in usable if i in stable and stable[i][0] == board[i] and stable[i][1] >= 2}
-            move = (B.plan_joker(board, usable, need, ban)
+            # 合成／小丑複製／卡住湊對會改變骰子種類：只對當幀清晰可見（fresh）且連續 ≥2 幀讀到同一顆錯位骰操作，
+            # 避免單幀誤讀或被特效蓋住的過期記憶把排好的骰子合掉
+            sure_usable = {i for i in usable if i in fresh and i in stable and stable[i][0] == board[i] and stable[i][1] >= 2}
+            joker_ban = ban | (set(board) - fresh)
+            move = (B.plan_joker(board, sure_usable, need, joker_ban)
                     or (B.plan_merge(board, sure_usable - B.kept_swords(board, keepers, fodder))
                         if (not has_empty or can_summon) else None))
             # ↑ 有空格又叫不起骰子時不合成：合了只會少一顆骰子、DPS 掉、SP 更少
@@ -522,7 +524,7 @@ def main(argv=None):
             if B.DECOMPOSE and not critical and now >= decomp_wait and not decomp and B.decompose_ready(img):
                 # 分解會把骰子丟掉：只挑「連續 DECOMPOSE_CONFIRM 張都看到同一顆」且未被封鎖／拖曳／魔劍選中的格子
                 sure = {i for i in fodder - ban
-                        if i in stable and stable[i][0] == board[i] and stable[i][1] >= B.DECOMPOSE_CONFIRM}
+                        if i in fresh and i in stable and stable[i][0] == board[i] and stable[i][1] >= B.DECOMPOSE_CONFIRM}
                 i = B.pick_decompose(board, sure, keepers, fodder)
                 if i is not None and not (move and i in move[:2]):
                     if B.SAVE_DECOMP:
