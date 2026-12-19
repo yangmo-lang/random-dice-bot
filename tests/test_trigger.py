@@ -685,6 +685,28 @@ def t_coop_flow_fixes():
     check("紅藍俱全時 unstick_monocolor 不動盤面", not B.unstick_monocolor(b_mono, k_ok, f_ok) and not f_ok)
 
 
+def t_seven_star_not_misread_as_one():
+    """驗證 7 星不被誤判成 1 星：
+    1. 合作座標 ROWS_Y_COOP 已對齊 [513, 573, 633]（避免 dy=+1 造成 7 星邊緣相似度腰斬）；
+    2. 藍巨石 7 星即使在 y=16..18 疊上強烈青色充電水位線干擾 24×24，仍透過 14×14 覆核準確判成 7 星；
+    3. 真實 1 星巨石絕不被 14×14 覆核誤判成 7 星。"""
+    import glob
+    import numpy as np
+    import vision
+    check("合作盤面 ROWS_Y_COOP 對齊 [513, 573, 633]", B.c.ROWS_Y_COOP == [513, 573, 633])
+    clf = vision.Classifier(names=["boulder", "warp", "transfer", "joker", "sword"])
+    tpl7 = os.path.join(vision.TPL_DIR, "boulder_7_9_c4.npy")
+    tpl1 = os.path.join(vision.TPL_DIR, "boulder_1_9_c0.npy")
+    if os.path.exists(tpl7) and os.path.exists(tpl1):
+        cr7 = np.load(tpl7).copy()
+        # 模擬充電水位線壓在 y=16..18（落入 24x24 但未覆蓋 14x14 星星中心）
+        cr7[17:44, 6:46] = (cr7[17:44, 6:46].astype(np.float32) * 0.4 + np.array([40, 175, 195]) * 0.6).astype(np.uint8)
+        cr7[16:18, 6:46] = [190, 245, 250]
+        check("7 星巨石疊加充電水位線仍判成 7 星（不誤判成 1 星）", clf.predict(cr7) == ("boulder", 7))
+        cr1 = np.load(tpl1).copy()
+        check("真實 1 星巨石不被誤判成 7 星", clf.predict(cr1) == ("boulder", 1))
+
+
 if __name__ == "__main__":
     for f in (t_two_fails_ban, t_success_resets, t_swap_is_success, t_stale_ignored, t_not_seen_waits,
               t_expired_banned_dict_ignored, t_high_pip_blue_first,
@@ -692,6 +714,6 @@ if __name__ == "__main__":
               t_stable_anti_leak_and_red_protection, t_single_red_anchor_tracking,
               t_wave111_and_boss_warp_reserve, t_five_digit_wave_support,
               t_sword_merge_decompose_rules, t_similar_layout_and_trigger_safeguards,
-              t_coop_flow_fixes):
+              t_coop_flow_fixes, t_seven_star_not_misread_as_one):
         f()
     print("全部通過")

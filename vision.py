@@ -48,6 +48,7 @@ def _sobel_mats(n):
 _BILIN_W, _BILIN_WT = _bilin_mat(40, FEAT)
 _BILIN20_W, _BILIN20_WT = _bilin_mat(40, 20)
 _SOBEL_D, _SOBEL_S, _SOBEL_DT, _SOBEL_ST = _sobel_mats(24)
+_SOBEL14_D, _SOBEL14_S, _SOBEL14_DT, _SOBEL14_ST = _sobel_mats(14)
 _SOBEL40_D, _SOBEL40_S, _SOBEL40_DT, _SOBEL40_ST = _sobel_mats(40)
 
 
@@ -69,6 +70,14 @@ def center_feature(crop):
     """骰面中央 24x24 的邊緣強度，用來分 1 點圓點和 7 點星星。"""
     g = crop[14:38, 14:38].astype(np.float32).sum(2) * (1.0 / 3.0)
     e = np.hypot(_SOBEL_D @ g @ _SOBEL_ST, _SOBEL_S @ g @ _SOBEL_DT).ravel()
+    e -= e.sum() / e.size
+    return e / (math.sqrt(float(e @ e)) + 1e-6)
+
+
+def star_feature(crop):
+    """骰面正中央 14x14（緊貼星星／圓點本體、避開外圈巨石三角形背景與充電水位線）的邊緣強度。"""
+    g = crop[19:33, 19:33].astype(np.float32).sum(2) * (1.0 / 3.0)
+    e = np.hypot(_SOBEL14_D @ g @ _SOBEL14_ST, _SOBEL14_S @ g @ _SOBEL14_DT).ravel()
     e -= e.sum() / e.size
     return e / (math.sqrt(float(e @ e)) + 1e-6)
 
@@ -159,7 +168,7 @@ class Classifier:
         names = names or deck_dice()
         keep = None if names is None else set(names) | {"empty"}
         feats, labels = [], []
-        center, charged = {}, []
+        center, star, charged = {}, {}, []
         for f in sorted(glob.glob(os.path.join(tpl_dir, "*.npy"))):
             crop = np.load(f)
             if is_blocked(crop) and not os.path.basename(f).startswith("empty"):
@@ -173,24 +182,27 @@ class Classifier:
                 labels.append((name, int(pip)))
                 if k == 0 or CENTER_DEGRADED:
                     center.setdefault(name, []).append((center_feature(cr), int(pip)))
+                    star.setdefault(name, []).append((star_feature(cr), int(pip)))
                 if name == "boulder" and is_charged(cr) and (k == 0 or CHARGED_DEGRADED):
                     charged.append((edge_feature(cr), int(pip)))
         self.X = np.stack(feats)
         self.y = labels
         self._center_mat = {}
-        for name, items in center.items():
-            ordered = sorted(items, key=lambda t: t[1])
-            mat = np.stack([f for f, _ in ordered])
-            slices = []
-            a = 0
-            while a < len(ordered):
-                p = ordered[a][1]
-                b = a + 1
-                while b < len(ordered) and ordered[b][1] == p:
-                    b += 1
-                slices.append((p, a, b))
-                a = b
-            self._center_mat[name] = (mat, slices)
+        self._star_mat = {}
+        for dst, src in ((self._center_mat, center), (self._star_mat, star)):
+            for name, items in src.items():
+                ordered = sorted(items, key=lambda t: t[1])
+                mat = np.stack([f for f, _ in ordered])
+                slices = []
+                a = 0
+                while a < len(ordered):
+                    p = ordered[a][1]
+                    b = a + 1
+                    while b < len(ordered) and ordered[b][1] == p:
+                        b += 1
+                    slices.append((p, a, b))
+                    a = b
+                dst[name] = (mat, slices)
         self._charged_mat = (
             (np.stack([f for f, _ in charged]), [p for _, p in charged])
             if charged else None
@@ -199,7 +211,7 @@ class Classifier:
             (name, pip): np.array([yn == name and yp != pip for yn, yp in labels], dtype=bool)
             for name, pip in set(labels)
         }
-        del feats, center, charged
+        del feats, center, star, charged
         gc.collect()
 
     @staticmethod
@@ -277,6 +289,16 @@ class Classifier:
             n = pips.count_pips(crop)
         if sims and top == 1 and n != 1 and sims[1] - sims.get(n, -1.0) > 0.15:
             n = 1
+        # 判成 1 點時，用 14x14 正中央緊密邊緣覆核：藍巨石水位線常干擾 24x24 造成 7 星誤判為 1 星
+        if n == 1:
+            sm = self._star_mat.get(name)
+            if sm is not None:
+                s_scores = sm[0] @ star_feature(crop)
+                s_sims = {p: float(s_scores[a:b].max()) for p, a, b in sm[1]}
+                if s_sims:
+                    s_top = max(s_sims, key=s_sims.get)
+                    if s_top == 7 and s_sims[7] >= 0.55 and s_sims[7] - s_sims.get(1, 0.0) >= 0.12:
+                        n = 7
         return (name, n, charged)
 
     def predict(self, crop):
