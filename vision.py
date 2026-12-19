@@ -1,6 +1,7 @@
 """骰子辨識：最近鄰比對 templates/ 裡的模板。"""
 import gc
 import glob
+import hashlib
 import math
 import os
 
@@ -18,6 +19,7 @@ DEGRADE_K = 439 / 540   # 螢幕 125% 縮放時雷電畫面只到 439x781
 CENTER_DEGRADED = False   # 退化模板是否也進 center（實測會把 mon3 的紅巨石 7 點星星讀成 1 點，所以不加）
 CHARGED_DEGRADED = False
 UNKNOWN_SIM = 0.7   # 最像的模板相似度低於這個就回報 unknown（實測王技能雜訊 0.47–0.66，正常 ≥0.8）
+_CACHE_VER = 1      # 模板特徵磁碟快取版本（特徵公式變動時遞增即可自動重建）
 
 
 def _bilin_mat(src, dst):
@@ -105,11 +107,12 @@ def is_charged(crop):
     4. 換位中的暗色空格（平滑無邊緣，edge_dens < 0.18 且 b > 165 < 5%）。
     同時支援低星（1–3 點）滿電藍巨石（三角形較暗 b > 165 僅 1–4%，但 b > 120 >= 4% 且內部邊緣密度 >= 0.18）。"""
     x = crop[8:-8, 8:-8]
+    # 先用零拷貝 uint8 快速篩除白底未充滿骰（絕大多數非滿電巨石直接短路，免建 int16 陣列）
+    if int(((x[:10, :, 0] > 120) & (x[:10, :, 1] > 140)).sum()) >= 0.36 * (10 * x.shape[1]):
+        return False
     r = x[:, :, 0].astype(np.int16)
     g = x[:, :, 1].astype(np.int16)
     b = x[:, :, 2].astype(np.int16)
-    if int(((r[:10, :] > 120) & (g[:10, :] > 140)).sum()) >= 0.36 * (10 * r.shape[1]):
-        return False
     if int((r > g + 25).sum()) >= 80:
         return False
     navy = (r < 55) & (g < 115) & (b > 50) & (b - r > 15) & (b - g > 4)
@@ -138,6 +141,8 @@ def is_charged(crop):
 
 def boulder_color(crop, charged=None):
     """巨石外觀：'red'（攻擊）或 'blue'（充電）。"""
+    if charged is True:
+        return "charged"       # is_charged 已確認 warm < 80（絕非紅巨石），直接短路省去 int16 拷貝
     x = crop[8:-8, 8:-8].astype(np.int16)
     r, g, b = x[:, :, 0], x[:, :, 1], x[:, :, 2]
     # 暖色（r 明顯大於 g）vs 冷色（b 明顯大於 r）。1 點紅巨石的桃紅像素很少，
@@ -176,51 +181,112 @@ class Classifier:
         # 只載入這副牌組的骰子模板，避免跟別副牌的骰子搞混
         names = names or deck_dice()
         keep = None if names is None else set(names) | {"empty"}
-        feats, labels = [], []
-        center, star, charged = {}, {}, []
+        files = []
+        sig = hashlib.sha1(f"{_CACHE_VER}|{degraded}|{CENTER_DEGRADED}|{CHARGED_DEGRADED}|{sorted(keep) if keep else '*'}".encode())
         for f in sorted(glob.glob(os.path.join(tpl_dir, "*.npy"))):
-            crop = np.load(f)
-            if is_blocked(crop) and not os.path.basename(f).startswith("empty"):
-                continue
-            name, pip = os.path.basename(f).split("_")[:2]
+            base = os.path.basename(f)
+            name, pip = base.split("_")[:2]
             if keep is not None and name not in keep:
                 continue
-            # 原版 + 退化版（視窗縮小再放大的樣子，標籤同原版）
-            for k, cr in enumerate((crop, degrade(crop)) if degraded else (crop,)):
-                feats.append(feature(cr))
-                labels.append((name, int(pip)))
-                if k == 0 or CENTER_DEGRADED:
-                    center.setdefault(name, []).append((center_feature(cr), int(pip)))
-                    star.setdefault(name, []).append((star_feature(cr), int(pip)))
-                if name == "boulder" and is_charged(cr) and (k == 0 or CHARGED_DEGRADED):
-                    charged.append((edge_feature(cr), int(pip)))
-        self.X = np.stack(feats)
-        self.y = labels
-        self._center_mat = {}
-        self._star_mat = {}
-        for dst, src in ((self._center_mat, center), (self._star_mat, star)):
-            for name, items in src.items():
-                ordered = sorted(items, key=lambda t: t[1])
-                mat = np.stack([f for f, _ in ordered])
-                slices = []
-                a = 0
-                while a < len(ordered):
-                    p = ordered[a][1]
-                    b = a + 1
-                    while b < len(ordered) and ordered[b][1] == p:
-                        b += 1
-                    slices.append((p, a, b))
-                    a = b
-                dst[name] = (mat, slices)
-        self._charged_mat = (
-            (np.stack([f for f, _ in charged]), [p for _, p in charged])
-            if charged else None
-        )
+            st = os.stat(f)
+            sig.update(f"|{base}:{st.st_size}:{st.st_mtime_ns}".encode())
+            files.append((f, base, name, int(pip)))
+        cache_path = os.path.join(tpl_dir, f".cache_{sig.hexdigest()[:12]}.npz")
+        loaded = False
+        if files and os.path.exists(cache_path):
+            try:
+                with np.load(cache_path, allow_pickle=False) as z:
+                    self.X = np.ascontiguousarray(z["X"])
+                    labels = list(zip(z["y_names"].tolist(), z["y_pips"].tolist()))
+                    self.y = labels
+                    self._center_mat = {}
+                    self._star_mat = {}
+                    for nm in z["c_keys"].tolist():
+                        self._center_mat[nm] = (np.ascontiguousarray(z[f"c_{nm}"]),
+                                                [tuple(row) for row in z[f"cs_{nm}"].tolist()])
+                    for nm in z["s_keys"].tolist():
+                        self._star_mat[nm] = (np.ascontiguousarray(z[f"s_{nm}"]),
+                                              [tuple(row) for row in z[f"ss_{nm}"].tolist()])
+                    self._charged_mat = (
+                        (np.ascontiguousarray(z["chg_X"]), z["chg_p"].tolist())
+                        if "chg_X" in z else None
+                    )
+                    loaded = True
+            except Exception:
+                loaded = False
+        if not loaded:
+            feats, labels = [], []
+            center, star, charged = {}, {}, []
+            for f, base, name, pip_i in files:
+                crop = np.load(f)
+                if is_blocked(crop) and not base.startswith("empty"):
+                    continue
+                # 原版 + 退化版（視窗縮小再放大的樣子，標籤同原版）
+                for k, cr in enumerate((crop, degrade(crop)) if degraded else (crop,)):
+                    feats.append(feature(cr))
+                    labels.append((name, pip_i))
+                    if k == 0 or CENTER_DEGRADED:
+                        center.setdefault(name, []).append((center_feature(cr), pip_i))
+                        star.setdefault(name, []).append((star_feature(cr), pip_i))
+                    if name == "boulder" and is_charged(cr) and (k == 0 or CHARGED_DEGRADED):
+                        charged.append((edge_feature(cr), pip_i))
+            self.X = np.ascontiguousarray(np.stack(feats))
+            self.y = labels
+            self._center_mat = {}
+            self._star_mat = {}
+            for dst, src in ((self._center_mat, center), (self._star_mat, star)):
+                for name, items in src.items():
+                    ordered = sorted(items, key=lambda t: t[1])
+                    mat = np.ascontiguousarray(np.stack([f for f, _ in ordered]))
+                    slices = []
+                    a = 0
+                    while a < len(ordered):
+                        p = ordered[a][1]
+                        b = a + 1
+                        while b < len(ordered) and ordered[b][1] == p:
+                            b += 1
+                        slices.append((p, a, b))
+                        a = b
+                    dst[name] = (mat, slices)
+            self._charged_mat = (
+                (np.ascontiguousarray(np.stack([f for f, _ in charged])), [p for _, p in charged])
+                if charged else None
+            )
+            del feats, center, star, charged
+            try:
+                payload = {
+                    "X": self.X,
+                    "y_names": np.array([n for n, _ in labels]),
+                    "y_pips": np.array([p for _, p in labels], dtype=np.int32),
+                    "c_keys": np.array(list(self._center_mat.keys())),
+                    "s_keys": np.array(list(self._star_mat.keys())),
+                }
+                for nm, (mat, sl) in self._center_mat.items():
+                    payload[f"c_{nm}"] = mat
+                    payload[f"cs_{nm}"] = np.array(sl, dtype=np.int32)
+                for nm, (mat, sl) in self._star_mat.items():
+                    payload[f"s_{nm}"] = mat
+                    payload[f"ss_{nm}"] = np.array(sl, dtype=np.int32)
+                if self._charged_mat is not None:
+                    payload["chg_X"] = self._charged_mat[0]
+                    payload["chg_p"] = np.array(self._charged_mat[1], dtype=np.int32)
+                tmp = f"{cache_path}.{os.getpid()}.tmp.npz"
+                np.savez(tmp, **payload)
+                os.replace(tmp, cache_path)
+                # 只保留最新 4 份牌組快取，避免殘留舊檔
+                old_caches = sorted(glob.glob(os.path.join(tpl_dir, ".cache_*.npz")), key=os.path.getmtime)
+                for old in old_caches[:-4]:
+                    try:
+                        os.remove(old)
+                    except OSError:
+                        pass
+            except OSError:
+                pass
+        self._non_st_mask = np.array([yn[0] not in ("sword", "transfer") for yn in self.y], dtype=bool)
         self._diff_pip_mask = {
-            (name, pip): np.array([yn == name and yp != pip for yn, yp in labels], dtype=bool)
-            for name, pip in set(labels)
+            (name, pip): np.array([yn == name and yp != pip for yn, yp in self.y], dtype=bool)
+            for name, pip in set(self.y)
         }
-        del feats, center, star, charged
         gc.collect()
 
     @staticmethod
@@ -269,10 +335,9 @@ class Classifier:
             teal = int(((b_ > r_ + 25) & (g_ > r_ + 15)).sum())
             purple = int(((r_ > g_ + 15) & (b_ > g_ + 15)).sum())
             if teal >= 200 and purple < 50:
-                non_st = [idx for idx, yn in enumerate(self.y) if yn[0] not in ("sword", "transfer")]
-                if not non_st:
+                if not self._non_st_mask.any():
                     return ("unknown", 0, None)
-                j0 = max(non_st, key=lambda idx: float(d[idx]))
+                j0 = int(np.argmax(np.where(self._non_st_mask, d, -np.inf)))
                 if d[j0] < UNKNOWN_SIM:
                     return ("unknown", 0, None)
                 name = self.y[j0][0]

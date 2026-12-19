@@ -28,7 +28,6 @@ import numpy as np
 
 import core as c
 from vision import Classifier
-import soul
 import recover
 
 # ===== 規則設定 =====
@@ -96,12 +95,8 @@ KNIGHT_HOLD = True      # 騎士 boss（合作第 15 回合）前留著充滿的
 KNIGHT_HOLD_DOTS = 3    # 上方 boss 進度圓點白了幾顆（= 再幾回合到 boss）就開始留；3 = 第 14 回合
 IDLE_MAX = 2.0         # 一直沒事做（只剩升級）時，截圖間隔慢慢拉長到這麼久，省模擬器資源
 IDLE_MAX_BOULDER = 0.8 # 有巨石觸發的牌組：回合高時王前搖短，不能睡太久
-STOP_WHEN_DONE = False   # 版面 15 格都排對就自動停止（月劍扭用）
+STOP_WHEN_DONE = False   # 版面 15 格都排對就自動停止（月劍扭／月劍魂用）
 STOP_CONFIRM = 3.0       # 要連續全對幾秒才停（避免一張誤讀就停）
-SOUL_DUPE = False        # 卡魂（搜魂 bug，限合作 2 人以上）：月劍魂才開
-SOUL_DUPE_AT = 15        # 版面正確格數到這個數才開始卡魂
-SOUL_CUT_DELAY = 1.35    # 移除搜魂後幾秒切出遊戲：卡在鄰格正在吸收靈魂的瞬間（飛到鄰格約 1.2–1.5 秒）
-SOUL_MIN_RECEIVERS = 1   # 移除的搜魂 3x3 內至少幾顆搜魂接收（使用者：「兩顆以上搜魂」含被移除那顆，現版面 2 顆即可）
 DICE = ["boulder", "warp", "transfer", "joker", "sword"]  # 牌組順序 = 練習模式調色盤順序 = 底部升級鈕順序
 DECK_NAME = "巨扭"
 # ====================
@@ -171,8 +166,7 @@ def _prune_files():
     """除錯檔只留最新的一批（每次啟動清一次），免得越堆越多。"""
     import glob
     here = os.path.dirname(os.path.abspath(__file__))
-    for pattern, keep in (("logs/bot_*.log", 30), ("logs/decomp_*.png", 200),
-                          ("soul_digits/pick_*.png", 50), ("soul_digits/u_*.npy", 200)):
+    for pattern, keep in (("logs/bot_*.log", 30), ("logs/decomp_*.png", 200)):
         fs = sorted(glob.glob(os.path.join(here, pattern)), key=os.path.getmtime)
         for f in fs[:-keep]:
             try:
@@ -196,7 +190,7 @@ POPUP_OK = (270, 592)   # 「通知」對話框的黃色確認鈕
 
 
 def popup_ok(img):
-    """遊戲的「通知」對話框（例如卡魂切出去後的「網路連線不穩定，遊戲將重新連線」）：
+    """遊戲的「通知」對話框（例如網路斷線時的「網路連線不穩定，遊戲將重新連線」）：
     中間淺灰面板 + 下方黃色確認鈕。位置從 2026-12-16 使用者截圖換算。"""
     if img.shape[0] < 960:
         return False
@@ -349,8 +343,10 @@ def _resolve_affinity():
 
 
 def lower_priority():
-    """降低 bot 與雷電的 CPU 優先權（重開就恢復，所以啟動時跟每次健康檢查都套一次）。回傳說明字串。"""
+    """降低 bot CPU 優先權（啟動時套一次；若未來啟用雷電優先權／綁核則健康檢查時重套）。回傳說明字串。"""
     global _BOT_PRIO_DONE
+    if (_BOT_PRIO_DONE or not BOT_LOW_PRIORITY) and not LD_LOW_PRIORITY and not LD_AFFINITY:
+        return ""
     out = []
     try:
         import psutil
@@ -431,8 +427,12 @@ WD = None    # 斷線／當機恢復（recover.Watchdog）；模組層級，出�
 def in_battle(img):
     """對戰畫面才有左下 SP 圖示（實測固定色 133,201,204；練習、合作都一樣）。
     大廳、商店、結算、Android 桌面都沒有 → 不要動作，免得點到別的東西。"""
-    px = img[795:812, 75:100, :3].mean(axis=(0, 1))
-    return bool(np.abs(px - (133, 201, 204)).max() < 25)
+    px = img[795:812, 75:100, :3]
+    s = px.sum(axis=(0, 1))
+    n = px.shape[0] * px.shape[1]
+    return (abs(int(s[0]) - 133 * n) < 25 * n
+            and abs(int(s[1]) - 201 * n) < 25 * n
+            and abs(int(s[2]) - 204 * n) < 25 * n)
 
 
 BOSS_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "templates_boss")
@@ -498,24 +498,21 @@ def boss_info(img, check_icon=True):
 
 
 def _white_mask(img, y0, y1, x0, x1):
-    """區域內的純白／淺灰像素遮罩（min > 215 且 max - min < 25；先三通道 byte 篩選再細算色差）。"""
+    """區域內的純白／淺灰像素遮罩（min > 215 且 max - min < 25；原地 &= 減少暫存配置）。"""
     px = img[y0:y1, x0:x1, :3]
-    m = (px[:, :, 0] > 215) & (px[:, :, 1] > 215) & (px[:, :, 2] > 215)
+    m = px[:, :, 0] > 215
+    if not m.any():
+        return m
+    m &= px[:, :, 1] > 215
+    if not m.any():
+        return m
+    m &= px[:, :, 2] > 215
     if m.any():
         sub = px[m]
         ok = (sub.max(axis=1) - sub.min(axis=1)) < 25
         if not ok.all():
             m[m] = ok
     return m
-
-
-def monsters_on_field(img):
-    """場上有沒有怪：怪物底下都有純白血量數字。
-    怪走左邊直路（x 0–95）和中間橫路（y 372–450）；中間 x 160–380 會跳「回合 N」白字橫幅，不算。
-    2026-12-16 合作實錄：沒怪的畫面白點 0–6，有怪 150 以上。"""
-    return (int(_white_mask(img, 60, 800, 0, 95).sum())
-            + int(_white_mask(img, 372, 450, 95, 160).sum())
-            + int(_white_mask(img, 372, 450, 380, 540).sum())) > 30
 
 
 _WAVE_T = []
@@ -578,7 +575,10 @@ def wave_number(img):
         return None
     # 切「回合」右側到圓點前的寬範圍（x 140–285, y 20–48），完整涵蓋 1～6 位數回合（5 位數會往左延到 x≈173）；
     # 之後用字間距分群（數字間距 1–6 px，與右側進度圓點相距 33+ px）自動切開圓點，絕不裁字也不誤認圓點
-    m = img[20:48, 140:285, :3].min(axis=2) > 200
+    wpx = img[20:48, 140:285, :3]
+    m = wpx[:, :, 0] > 200
+    m &= wpx[:, :, 1] > 200
+    m &= wpx[:, :, 2] > 200
     if _WAVE_LAST[0] is not None and _WAVE_LAST[1] == WAVE_DIGIT_MAX and np.array_equal(m, _WAVE_LAST[0]):
         return _WAVE_LAST[2]
     from PIL import Image
@@ -649,7 +649,11 @@ def wave_banner(img):
     """每回合開始的「回合 N」橫幅：橫跨整個寬度 y≈380–420 的深色條（2026-12-18 合作錄影 mon3/mon4）。
     左右兩側 (x0–95 與 x440–540, y385–415) 同時變暗（< 85）才是真正橫幅；單純暗色 Boss 走到右側出口時
     左側仍是亮的，不會誤判成橫幅而把 exit 遮掉。"""
-    return float(img[385:415, 440:540, :3].mean()) < 85 and float(img[385:415, 0:95, :3].mean()) < 85
+    r = img[385:415, 440:540, :3]
+    if int(r.sum()) >= 85 * r.size:
+        return False
+    l = img[385:415, 0:95, :3]
+    return int(l.sum()) < 85 * l.size
 
 
 _PZ_LAST = [None, None]   # (圖, 結果)：同一張圖 field() 與 boss 判斷都會呼叫，只算一次（每次約 3.6 ms）
@@ -678,17 +682,22 @@ def _path_zones(img):
         q = os.path.join(BOSS_DIR, "path_ignore.png")
         ignore = np.asarray(Image.open(q).convert("L")) > 127 if os.path.exists(q) else None
         if bg is not None:
-            # 預先算好 uint8 上下界（|p - bg| > 70 ⇔ p > hi | p < lo）與左路／橫路連續切片，省掉每輪 int16 轉換與相減
+            # 預先算好 uint8 上下界（|p - bg| > 70 ⇔ p > hi | p < lo），把 path_ignore 直接烘焙為 (255, 0)
+            # 並拆成連續 2D 單通道陣列，省掉每輪 int16 轉換、跨步讀取與額外遮罩相乘（耗時減半）
             bg_hi = np.minimum(bg + 70, 255).astype(np.uint8)
             bg_lo = np.maximum(bg - 70, 0).astype(np.uint8)
-            keep = ~ignore if ignore is not None else None
-            pre = (
-                bg.shape[:2],
-                (np.ascontiguousarray(bg_hi[0:800, 0:95]), np.ascontiguousarray(bg_lo[0:800, 0:95]),
-                 np.ascontiguousarray(keep[0:800, 0:95]) if keep is not None else None),
-                (np.ascontiguousarray(bg_hi[372:452, 95:540]), np.ascontiguousarray(bg_lo[372:452, 95:540]),
-                 np.ascontiguousarray(keep[372:452, 95:540]) if keep is not None else None),
-            )
+            if ignore is not None:
+                bg_hi[ignore] = 255
+                bg_lo[ignore] = 0
+
+            def _split(y0, y1, x0, x1):
+                hi = bg_hi[y0:y1, x0:x1]
+                lo = bg_lo[y0:y1, x0:x1]
+                return (np.ascontiguousarray(hi[:, :, 0]), np.ascontiguousarray(hi[:, :, 1]),
+                        np.ascontiguousarray(hi[:, :, 2]), np.ascontiguousarray(lo[:, :, 0]),
+                        np.ascontiguousarray(lo[:, :, 1]), np.ascontiguousarray(lo[:, :, 2]))
+
+            pre = (bg.shape[:2], _split(0, 800, 0, 95), _split(372, 452, 95, 540))
         else:
             pre = None
         _PATH_BG.append(pre)   # 建完輕量 uint8 上下界後不保留 3.6 MB 全圖 bg／ignore
@@ -697,13 +706,14 @@ def _path_zones(img):
         return None
     banner = wave_banner(img)
 
-    def mask(px, hi, lo, kp, y0, y1):
+    def mask(px, h0, h1, h2, l0, l1, l2, y0, y1):
         p0, p1, p2 = px[:, :, 0], px[:, :, 1], px[:, :, 2]
-        m = ((p0 > hi[:, :, 0]) | (p0 < lo[:, :, 0])
-             | (p1 > hi[:, :, 1]) | (p1 < lo[:, :, 1])
-             | (p2 > hi[:, :, 2]) | (p2 < lo[:, :, 2]))
-        if kp is not None:
-            m &= kp
+        m = p0 > h0
+        m |= p0 < l0
+        m |= p1 > h1
+        m |= p1 < l1
+        m |= p2 > h2
+        m |= p2 < l2
         if banner and y1 > BANNER_Y[0] and y0 < BANNER_Y[1]:
             m[max(0, BANNER_Y[0] - y0):max(0, BANNER_Y[1] - y0)] = False
         return m
@@ -720,10 +730,9 @@ def _path_zones(img):
 
 def white_zones(img):
     """怪物底下的純白血量數字（白／淺灰、不偏色；路線的青白光不算），各區有幾個白點。
-    left = 左邊整條直路 (x0–95, y60–800)、own_left = 我方打得到的左路＋共用轉角 (y365–800)、
+    合作模式只掃我方打得到的左路（y365–800，省去隊友上方 41% 私人路線掃描）；練習模式掃完整左路（y60–800）。
     warp = 扭曲範圍那段 (左邊 y410–735 ＋ 中間橫路 x95–380)、
     exit = 警戒防漏段（無橫幅時提前到橫路中段 x280–540，離終點約 4 秒即可清怪；有橫幅時只看 x380–540）。"""
-    ml = _white_mask(img, 60, 800, 0, 95)
     if wave_banner(img):
         band = int(_white_mask(img, 372, 450, 95, 160).sum())
         ex = int(_white_mask(img, 372, 450, 380, 540).sum())
@@ -731,6 +740,11 @@ def white_zones(img):
         mh = _white_mask(img, 372, 450, 95, 540)
         band = int(mh[:, :285].sum())
         ex = int(mh[:, 185:].sum())     # x = 95 + 185 = 280 到 540：怪過橫路中段就判 leaking 立刻清場
+    if c.ROWS_Y == c.ROWS_Y_COOP:
+        ml = _white_mask(img, 365, 800, 0, 95)
+        own = int(ml.sum())
+        return {"left": own, "own_left": own, "warp": int(ml[45:370].sum()) + band, "band": band, "exit": ex}
+    ml = _white_mask(img, 60, 800, 0, 95)
     return {"left": int(ml.sum()), "own_left": int(ml[305:].sum()),
             "warp": int(ml[350:675].sum()) + band, "band": band, "exit": ex}
 
@@ -770,25 +784,14 @@ def boss_wave_flag_lit(wave_state, k_lit):
 
 def late_mode(img):
     """45 回合後（上方只剩 1 顆圓點＋「+?」，雙 boss）。"""
-    p1 = img[29:34, 266:271, :3].mean(axis=(0, 1))
-    return p1[2] - p1[0] > 40
+    s = img[29:34, 266:271, :3].sum(axis=(0, 1))
+    return int(s[2]) - int(s[0]) > 40 * 25
 
 
 def boss_icon_level(img):
     """上方 boss 圖示的平均亮度（45 回合前在 x 345–395，之後在 x 296–336）。"""
     ic = img[10:52, 296:336, :3] if late_mode(img) else img[8:58, 345:395, :3]
     return float(ic.mean())
-
-
-def partner_dice(img):
-    """合作模式上方隊友盤面有幾顆骰子（列中心 y 177/237/297，欄同自己盤面）。0 = 隊友離開了。"""
-    n = 0
-    for y in (177, 237, 297):
-        for x in c.COLS_X:
-            p = img[y - 15:y + 15, x - 15:x + 15, :3].astype(np.float32)
-            if p.std(axis=(0, 1)).mean() > 25 or p.mean() > 110:
-                n += 1
-    return n
 
 
 def decompose_ready(img):
@@ -1331,19 +1334,6 @@ def plan_boulders_all(board, ban=(), blue_only=False, dst_ban=None, ban_pairs=()
     return moves
 
 
-def plan_boulder(board, ban=()):
-    """充滿電的藍巨石 → 拖到紅巨石放傷害（實測 7 點對 7 點也安全，不會合成；50% 紅藍換位）。"""
-    reds = [i for i, d in board.items() if kind(d) == "boulder_red" and i not in ban]
-    for b, d in board.items():
-        if b not in ban and d[0] == "boulder" and d[2] == "charged":
-            # 同點數可能會被當成合成（只驗證過 7 對 7 安全）→ 先避開
-            ok = [r for r in reds if BOULDER_SAME_PIP_OK or board[r][1] != d[1] or d[1] == 7]
-            if ok:
-                r = ok[0]
-                return (b, r, f"巨石觸發 {label(d)} → {label(board[r])}")
-    return None
-
-
 def plan_joker(board, fodder, need, ban=()):
     """小丑複製成「自己這格」要的骰子（同點數才複製得到）；優先處理 PRIORITY_CELLS 與高點數小丑。
     只從傳入的 fodder 挑小丑（配合外層連續 ≥2 幀＋當幀清晰可見防護，避免單幀誤讀把排好骰子拖去誤合成）。
@@ -1850,19 +1840,6 @@ def main():
                 move = plan_unstuck(board, keepers, sure_usable, fodder) or move
             # 巨石觸發幾乎每輪都有，不能擋住分解
             # 分解冷卻好了就用（不必等盤面滿）；不分解這輪要拖的骰子與魔劍正在砍的目標
-            # 卡魂：版面排好後，用分解移除一顆搜魂、在靈魂往下掉時切出遊戲（見 soul.py）
-            if SOUL_DUPE:
-                soul.observe(img, board)   # 記下讀得到的魂數（挑最高魂用）
-            # 分解冷卻要看畫面（召喚鈕下方高亮）：bot 剛開跑時不知道上次分解的時間（使用者 2026-12-16 回報）
-            # 注意：隊友盤面空的不代表隊友離開（使用者 2026-12-16：對面在），所以不看隊友盤面
-            if (SOUL_DUPE and not has_empty and len(keepers) >= SOUL_DUPE_AT
-                    and now >= decomp_wait and not decomp and decompose_ready(img)):
-                t = soul.pick_target(board, img, SOUL_MIN_RECEIVERS)
-                if t is not None and t not in fired:
-                    r = soul.dupe(t, SOUL_CUT_DELAY, log=lambda m: acts.append(m), board=board)
-                    # 分解還在冷卻：15 秒後再試（每試一次就要先切 3 次，別太頻繁）
-                    decomp_wait = time.time() + (15.0 if r == "cooldown" else DECOMPOSE_COOLDOWN)
-                    move = None        # 盤面已經變了，這輪不再拖
             if DECOMPOSE and not critical and now >= decomp_wait and not decomp and decompose_ready(img):
                 # 分解會把骰子丟掉：只挑「連續 DECOMPOSE_CONFIRM 張都看到同一顆」且未被封鎖／拖曳／魔劍選中的格子
                 sure = {i for i in fodder - ban

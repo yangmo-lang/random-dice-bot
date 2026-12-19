@@ -7,7 +7,7 @@
     python -X utf8 juniu.py --practice-sp
 
 跟 bot.py 的差別：重用 bot.py 的辨識與規劃函式（import bot as B），自己寫精簡主迴圈。
-- 拿掉巨扭用不到的東西：卡魂、轉換當增益、養魔劍、轉換調位、版面排完自動停止、--basic。
+- 拿掉巨扭用不到的東西：轉換當增益、養魔劍、轉換調位、版面排完自動停止、--basic。
 - 回合／boss／騎士判斷、巨石觸發、召喚、魔劍清錯位、小丑、合成、unstuck、分解、封鎖格、升級、
   健康紀錄的邏輯跟 bot.py 完全一樣。
 - 維持期：15 格都排對連續 3 秒就進入，之後不再召喚／合成／小丑／分解，只留巨石觸發與 boss 邏輯，
@@ -417,24 +417,14 @@ def main(argv=None):
 
         # 巨石觸發最優先：滿藍 → 紅巨石
         # 維持期小怪／留藍回合啟用 single_red 保護其餘紅巨石不動；Boss 回合解除單紅改多紅並行爆發，讓王連技能都放不出來就秒殺
-        if wave_done is not None:
-            acts, hold, boss_wave, keep = wave_done
-            single_red = maint and MAINT_SINGLE_RED and not boss_wave
-            fired, trig_acts = wb.trigger_boulders(img, board, fresh, banned, now, hold, boss_wave, keep,
-                                                   allow_trigger=True, single_red=single_red)
-            if trig_acts:
-                acts.extend(trig_acts)
-            critical = (boss_wave and (not wb.boss_out or wb.boss_active)) or (hold and (wb.knight_next or wb.is_late))
-            record_late(img, now, wb.wave_state, async_save=True, is_late=wb.is_late)
-        else:
-            acts, hold, boss_wave, keep = wb.update_wave(img, now)
-            single_red = maint and MAINT_SINGLE_RED and not boss_wave
-            fired, trig_acts = wb.trigger_boulders(img, board, fresh, banned, now, hold, boss_wave, keep,
-                                                   allow_trigger=True, single_red=single_red)
-            if trig_acts:
-                acts.extend(trig_acts)
-            critical = (boss_wave and (not wb.boss_out or wb.boss_active)) or (hold and (wb.knight_next or wb.is_late))
-            record_late(img, now, wb.wave_state, async_save=True, is_late=wb.is_late)
+        acts, hold, boss_wave, keep = wave_done if wave_done is not None else wb.update_wave(img, now)
+        single_red = maint and MAINT_SINGLE_RED and not boss_wave
+        fired, trig_acts = wb.trigger_boulders(img, board, fresh, banned, now, hold, boss_wave, keep,
+                                               allow_trigger=True, single_red=single_red)
+        if trig_acts:
+            acts.extend(trig_acts)
+        critical = (boss_wave and (not wb.boss_out or wb.boss_active)) or (hold and (wb.knight_next or wb.is_late))
+        record_late(img, now, wb.wave_state, async_save=True, is_late=wb.is_late)
         if not maint:
             has_empty = any(d[0] == "empty" for d in board.values())
             can_summon = B.summon_ready(img)

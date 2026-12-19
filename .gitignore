@@ -7,10 +7,9 @@ coop_cap/
 manual_cut/
 trial/
 logs/
-soul_digits/
-soul_test/
 *.log
 now*.png
+templates/.cache_*.npz
 __pycache__/
 *.pyc
 .claude/

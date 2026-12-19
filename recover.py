@@ -14,7 +14,6 @@ import subprocess
 import time
 
 import core as c
-import soul
 
 LD_AUTO_RESTART = True
 FREEZE_SEC = 30.0        # 對戰中畫面完全不變幾秒算凍結
@@ -39,6 +38,10 @@ AFTER_BOOT_WAIT = 10.0
 LAUNCH_RETRY = 15.0      # 開機後叫遊戲：每幾秒確認一次有沒有進前景
 LAUNCH_TIMEOUT = 120.0
 GAME_PKG = "com.percent.royaldice"
+# 叫回遊戲：與點擊桌面圖示相同（MAIN + LAUNCHER，NEW_TASK|RESET_TASK_IF_NEEDED）
+LAUNCH = ("am start -a android.intent.action.MAIN -c android.intent.category.LAUNCHER "
+          "-f 0x10200000 -n com.percent.royaldice/com.google.firebase.MessagingUnityPlayerActivity")
+HASH_EVERY = 0.5         # 畫面凍結雜湊最短檢查間隔（秒）：30 秒凍結門檻不需在 20 FPS 王波下每 50ms 重算雜湊
 
 
 class Backend:
@@ -163,6 +166,7 @@ class Watchdog:
         self.sleep = sleep
         t = clock()
         self.last_hash = None
+        self.last_hash_at = 0.0
         self.last_change = t
         self.battle_at_change = False
         self.next_probe = t + PROBE_EVERY
@@ -190,10 +194,16 @@ class Watchdog:
     # ---- 主入口 ----
     def tick(self, img, in_battle_now, defer_slow=False):
         t = self.now()
-        h = hash(img[::8, ::8].tobytes()) if img is not None else None
-        if h != self.last_hash:
-            self.last_hash, self.last_change = h, t
-            self.battle_at_change = bool(in_battle_now)
+        if img is None:
+            if self.last_hash is not None:
+                self.last_hash, self.last_change = None, t
+                self.battle_at_change = bool(in_battle_now)
+        elif self.last_hash is None or t - self.last_hash_at >= HASH_EVERY:
+            self.last_hash_at = t
+            h = hash(img[::8, ::8].tobytes())
+            if h != self.last_hash:
+                self.last_hash, self.last_change = h, t
+                self.battle_at_change = bool(in_battle_now)
         if t < self.limit_until:
             return           # 重開上限：先不處理，等下次檢查
         # 1. 凍結
@@ -256,7 +266,7 @@ class Watchdog:
             elif t - self.away_since >= AWAY_SEC:
                 self.log(f"遊戲不在前景超過 {int(AWAY_SEC)} 秒，重新叫回遊戲")
                 try:
-                    self.b.shell(soul.LAUNCH)
+                    self.b.shell(LAUNCH)
                 except (OSError, subprocess.SubprocessError) as e:
                     self.log(f"叫回遊戲失敗：{e}")
                 self.away_since = None
@@ -299,7 +309,7 @@ class Watchdog:
         try:
             self.b.shell(f"am force-stop {GAME_PKG}")
             self.sleep(2)
-            self.b.shell(soul.LAUNCH)
+            self.b.shell(LAUNCH)
         except (OSError, subprocess.SubprocessError) as e:
             self.log(f"重開遊戲失敗：{e}")
         self.last_change = self.now()
@@ -343,7 +353,7 @@ class Watchdog:
             # 2026-12-18 實測：開機完成 10 秒後送 LAUNCH 會被吃掉（停在桌面）→ 確認遊戲進前景，沒有就每 15 秒重送，最多 2 分鐘
             t1 = self.now()
             while True:
-                self.b.shell(soul.LAUNCH)
+                self.b.shell(LAUNCH)
                 self.sleep(LAUNCH_RETRY)
                 if self.b.game_in_front():
                     self.log("遊戲已在前景")

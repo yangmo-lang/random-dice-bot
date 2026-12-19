@@ -32,7 +32,6 @@ MODES = [
     ("測試 N 秒", "照目前盤面跑，存截圖", lambda s: ["trial.py", str(s)], True, "對局"),
     ("只跑 N 秒", "跑完自動停", lambda s: ["bot.py", "--seconds", str(s)], True, "對局"),
     ("只辨識盤面", "印出盤面，不操作", lambda s: ["bot.py", "--dry"], False, "對局"),
-    ("卡魂一次", "合作中用：切 3 次→移除搜魂→掉落時切", lambda s: ["soul.py"], False, "對局"),
     ("擺滿 7 點版面", "照目標版面擺好", lambda s: ["setup_layout.py"], False, "練習模式"),
     ("進空盤練習", "大廳或對局中都可，自動判斷", lambda s: ["restart_practice.py", "--fresh"], False, "練習模式"),
 ]

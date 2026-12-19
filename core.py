@@ -353,9 +353,6 @@ def screencap():
             reconnect()
 
 
-screencap_fast = screencap   # 舊名稱（soul.py 用）；socket 版本身就夠快
-
-
 def shell(cmd):
     """跑一個 shell 指令並等它做完（走 socket，不開 adb.exe）；失敗就退回 adb.exe。"""
     for k in range(3):

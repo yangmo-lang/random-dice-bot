@@ -44,7 +44,7 @@ class FakeBackend:
         return self.moving
 
     def shell(self, cmd):
-        self.calls.append("shell:" + ("LAUNCH" if cmd == recover.soul.LAUNCH else cmd))
+        self.calls.append("shell:" + ("LAUNCH" if cmd == recover.LAUNCH else cmd))
 
     def ld_running(self):
         return self.running
