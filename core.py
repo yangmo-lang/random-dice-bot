@@ -64,16 +64,47 @@ def cells():
     return [(r * 5 + c, x, y) for r, y in enumerate(ROWS_Y) for c, x in enumerate(COLS_X)]
 
 
-def reconnect():
-    """重連 ADB：先 disconnect 再 connect，清掉雷電開機／重設 adbd 後殘留的 offline 殭屍連線。"""
+def _pick_live_device():
+    """從 adb devices 找出對應 LD_INDEX 且狀態為 device（非 offline）的連線名稱：
+    雷電 9 開機後常自動以 emulator-5554/5556 上線而讓 127.0.0.1:5555/5557 卡在 offline，兩者皆接受並優先選活著的。"""
+    tcp = f"127.0.0.1:{5555 + LD_INDEX * 2}"
+    emu = f"emulator-{5554 + LD_INDEX * 2}"
     try:
-        subprocess.run([ADB, "disconnect", DEVICE], capture_output=True, timeout=6, creationflags=NOWIN)
+        out = subprocess.run([ADB, "devices"], capture_output=True, text=True, timeout=8, creationflags=NOWIN).stdout
+    except Exception:
+        return None
+    live = {}
+    for line in out.splitlines():
+        parts = line.split()
+        if len(parts) >= 2 and parts[1] == "device":
+            live[parts[0]] = True
+    if tcp in live:
+        return tcp
+    if emu in live:
+        return emu
+    return None
+
+
+def reconnect():
+    """重連 ADB：若對應模擬器已以 tcp 或 emulator-XXXX 在線就直接切過去；否則 disconnect + connect 清除 offline 殭屍連線。"""
+    global DEVICE
+    live = _pick_live_device()
+    if live:
+        DEVICE = live
+        return
+    tcp = f"127.0.0.1:{5555 + LD_INDEX * 2}"
+    try:
+        subprocess.run([ADB, "disconnect", tcp], capture_output=True, timeout=6, creationflags=NOWIN)
+        time.sleep(0.3)
     except Exception:
         pass
     try:
-        subprocess.run([ADB, "connect", DEVICE], capture_output=True, timeout=10, creationflags=NOWIN)
+        subprocess.run([ADB, "connect", tcp], capture_output=True, timeout=10, creationflags=NOWIN)
     except Exception:     # adb.exe 開不起來也別讓 bot 當掉，下一輪再試
         pass
+    live = _pick_live_device()
+    if live:
+        DEVICE = live
 
 
 def adb(*args, binary=False, tries=4):

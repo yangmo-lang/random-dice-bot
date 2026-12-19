@@ -10,6 +10,8 @@
 4. 遊戲不在前景超過 AWAY_SEC 秒 → 叫回遊戲。
 限制：1 小時內最多重開雷電 MAX_RESTARTS 次，超過只記 log、每 10 分鐘再檢查。
 """
+import json
+import os
 import subprocess
 import time
 
@@ -83,8 +85,30 @@ class Backend:
         subprocess.run([c.LDCONSOLE, "quit", "--index", str(c.LD_INDEX)],
                        capture_output=True, timeout=60, creationflags=c.NOWIN)
 
+    def _fix_ld_window_config(self):
+        """雷電 9 透過 ldconsole quit 關機偶爾會把 leidianN.config 的 width/height 寫回 0，導致下次卡在「平板電腦正在啟動...」；
+        啟動前自動補回 540x960（UTF-8 無 BOM），確保重開雷電絕不卡死。"""
+        cfg_path = os.path.join(os.path.dirname(c.LDCONSOLE), "vms", "config", f"leidian{c.LD_INDEX}.config")
+        try:
+            with open(cfg_path, encoding="utf-8") as f:
+                cfg = json.load(f)
+            if not cfg.get("basicSettings.width") or not cfg.get("basicSettings.height"):
+                cfg["basicSettings.width"] = 540
+                cfg["basicSettings.height"] = 960
+                cfg["basicSettings.realWidth"] = 580
+                cfg["basicSettings.realHeigh"] = 995
+                if not cfg.get("basicSettings.left"):
+                    cfg["basicSettings.left"] = 1104 if c.LD_INDEX == 0 else 500
+                if not cfg.get("basicSettings.top"):
+                    cfg["basicSettings.top"] = 1
+                with open(cfg_path, "w", encoding="utf-8", newline="\n") as f:
+                    json.dump(cfg, f, indent=4, ensure_ascii=False)
+        except (OSError, ValueError):
+            pass
+
     def ld_launch(self):
         self._ld_procs = []
+        self._fix_ld_window_config()
         subprocess.run([c.LDCONSOLE, "launch", "--index", str(c.LD_INDEX)],
                        capture_output=True, timeout=60, creationflags=c.NOWIN)
 
