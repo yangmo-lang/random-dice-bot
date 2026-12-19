@@ -35,7 +35,7 @@ def main():
     nums = [a for a in sys.argv[1:] if not a.startswith("--")]
     secs = float(nums[0]) if nums else 300
     extra = ["--practice-sp"] if ("--fresh" in sys.argv or "--practice-sp" in sys.argv) else []
-    script = "juniu.py" if B.DECK_NAME == "巨扭" else "bot.py"
+    script = "juniu.py" if B.DECK_NAME.startswith("巨扭") else "bot.py"
     log_path = os.path.join(OUT, "bot.log")
     p = _spawn(script, secs, extra, log_path, "w")
     clf = Classifier(names=B.DICE)

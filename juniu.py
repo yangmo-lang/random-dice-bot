@@ -17,7 +17,7 @@
 """
 import os as _os
 _os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")   # 多執行緒時 OpenBLAS 偶爾要不到記憶體而當掉
-_os.environ.setdefault("RDBOT_DECK", "巨扭")          # vision.Classifier 只載入巨扭的骰子模板
+_os.environ.setdefault("RDBOT_DECK", "巨扭")          # 未指定牌組時預設巨扭；支援巨扭／巨扭（旋律）
 
 import argparse
 import glob
@@ -36,7 +36,8 @@ import core as c
 import vision
 from vision import Classifier
 
-B.apply_deck("巨扭")
+if not B.DECK_NAME.startswith("巨扭"):
+    B.apply_deck("巨扭")
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 
@@ -196,9 +197,12 @@ def main(argv=None):
     ap = argparse.ArgumentParser()
     ap.add_argument("--dry", action="store_true")
     ap.add_argument("--seconds", type=float, default=0)
+    ap.add_argument("--deck", help="牌組名稱（decks/ 裡的檔名，例如 巨扭 或 巨扭（旋律））或 .json 路徑")
     ap.add_argument("--practice-sp", action="store_true",
                     help="練習模式測試用：SP 不夠召喚時按左上「SP +10000」")
     args = ap.parse_args(argv)
+    if args.deck:
+        B.apply_deck(args.deck)
     if not args.dry:
         _prune_logs()
         _tee_log()
@@ -208,6 +212,7 @@ def main(argv=None):
     clf = Classifier(names=B.DICE)
     start = time.time()
     last_sword = 0.0
+    melody_wait = 0.0      # 旋律交換冷卻到期時間（巨扭（旋律）用）
     sword_victim = None    # (格, 當時骰子, 保護到的時間)：魔劍選中後 10 秒內不拿去合成或分解
     up_i = 0
     last_move = None   # (a, b, 拖之前的 a, 拖之前的 b, 時間)
@@ -311,6 +316,7 @@ def main(argv=None):
                 wb.reset_match()           # 停很久 = 換了一場
                 banned.clear()
                 decomp_wait = 0.0
+                melody_wait = 0.0
             seen.clear()
             stable.clear()                 # 連續讀數也作廢（換場後同一格可能剛好同樣讀數）
             last_move = decomp = sword_victim = None
@@ -365,13 +371,14 @@ def main(argv=None):
             del banned[i]
 
         # ---- 維持期進出 ----
+        km = B.kept_melodies(board)
         if maint:
             for i in fresh:
                 if raw[i][0] == "blocked":
                     continue                # 被王技能的深色方塊蓋住：不算放錯
                 if raw[i][0] == "empty" and B.WANT[i].startswith("boulder") and now - last_fired.get(i, 0.0) <= 1.0:
                     continue                # 巨石剛觸發 50% 換位起跳動畫短暫變空（約 0.2 秒）：不算放錯
-                if B.fits(i, raw[i]):
+                if B.fits(i, raw[i]) or i in km:
                     wrong_n[i] = 0
                     wrong_since.pop(i, None)
                 else:
@@ -396,7 +403,7 @@ def main(argv=None):
             has_wrong = False
             for i in range(15):
                 if i in fresh:
-                    if B.fits(i, raw[i]):
+                    if B.fits(i, raw[i]) or i in km:
                         last_ok[i] = now
                     elif raw[i][0] == "empty" and B.WANT[i].startswith("boulder") and now - last_fired.get(i, 0.0) <= 1.5:
                         continue
@@ -530,6 +537,11 @@ def main(argv=None):
             # ↑ 有空格又叫不起骰子時不合成：合了只會少一顆骰子、DPS 掉、SP 更少
             if (not move or move[2].startswith("巨石觸發")) and not has_empty:
                 move = B.plan_unstuck(board, keepers, sure_usable, fodder) or move
+            if not move and B.KEEP_MELODY > 0 and not critical and not fired and now >= melody_wait:
+                mel_src = {i for i in (km | usable) - ban
+                           if board[i][0] == "melody" and B.is_stable(stable, board, fresh, i, now, 2, 0.4)}
+                mel_ban = ban | (set(board) - fresh)
+                move = B.plan_melody_farm(board, mel_src, ban_dst=mel_ban)
             # 巨石觸發幾乎每輪都有，不能擋住分解
             # 分解冷卻好了就用（不必等盤面滿）；不分解這輪要拖的骰子與魔劍正在砍的目標
             if B.DECOMPOSE and not critical and now >= decomp_wait and not decomp and B.decompose_ready(img):
@@ -565,11 +577,25 @@ def main(argv=None):
             if move:
                 a, b, msg = move
                 c.drag_cell(a, b)
-                last_move = (a, b, board[a], board[b], time.time())
+                if msg.startswith("旋律"):
+                    melody_wait = time.time() + B.MELODY_COOLDOWN   # 旋律同點互換可能仍為紅巨石，不進 last_move 防誤封紅格
+                else:
+                    last_move = (a, b, board[a], board[b], time.time())
                 acts.append(zh_cells(msg))
                 fired |= {a, b}
         else:
-            # 維持期：不召喚、不合成、不小丑、不分解、不用魔劍；升級 10 秒檢查一次
+            # 維持期：不召喚、不合成、不小丑、不分解、不用魔劍；旋律牌組紅巨石 >4 顆時自動刷藍；升級 10 秒檢查一次
+            if B.KEEP_MELODY > 0 and not critical and not fired and not wb.anchor_pending and now >= melody_wait:
+                mel_src = {i for i in km - set(banned)
+                           if B.is_stable(stable, board, fresh, i, now, 2, 0.4)}
+                mel_ban = set(banned) | fired | (set(board) - fresh)
+                mv = B.plan_melody_farm(board, mel_src, ban_dst=mel_ban, avoid_red=wb.anchor_red)
+                if mv:
+                    a, b, msg = mv
+                    c.drag_cell(a, b)
+                    melody_wait = time.time() + B.MELODY_COOLDOWN
+                    acts.append(zh_cells(msg))
+                    fired |= {a, b}
             if B.UPGRADE_ORDER and now - last_up >= MAINT_UPGRADE_EVERY:
                 last_up = now
                 for _ in range(len(B.UPGRADE_ORDER)):

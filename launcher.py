@@ -49,11 +49,12 @@ BAD = "#f0566a"
 WARN = "#f2b84b"
 CELL_COLOR = {
     "warp": "#b8bcc8", "boulder_red": "#ff5fa2", "boulder_blue": "#39c6e0",
+    "melody": "#d48cff",
     "holysword": "#f2c94c", "moon": "#7aa2ff", "soul": "#56d6b0",
     "snowball": "#9be2f7", "scope": "#f08c55",
 }
 DICE_ZH = {
-    "boulder": "巨石", "warp": "扭曲", "transfer": "轉換", "joker": "小丑", "sword": "魔劍",
+    "boulder": "巨石", "warp": "扭曲", "transfer": "轉換", "melody": "旋律", "joker": "小丑", "sword": "魔劍",
     "holysword": "聖劍", "moon": "月", "soul": "搜魂", "snowball": "雪球", "scope": "狙擊",
 }
 
@@ -347,8 +348,8 @@ class App:
             self.write("秒數要大於 0\n", "bad")
             return
         script = make(int(secs) if secs.is_integer() else secs)
-        if script[0] == "bot.py" and d[0] == "巨扭":
-            script[0] = "juniu.py"      # 巨扭用專用主程式（維持期、斷線恢復），參數照傳
+        if script[0] == "bot.py" and d[0].startswith("巨扭"):
+            script[0] = "juniu.py"      # 巨扭／巨扭（旋律）用專用主程式（維持期、斷線恢復），參數照傳
         args = [sys.executable, "-X", "utf8", "-u"] + script
         env = dict(os.environ, RDBOT_DECK=d[1], PYTHONIOENCODING="utf-8")
         self.write(f"\n━━ {title}｜牌組 {d[0]} ━━\n", "head")

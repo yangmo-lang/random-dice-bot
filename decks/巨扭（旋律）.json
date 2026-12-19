@@ -1,0 +1,50 @@
+{
+  "name": "巨扭（旋律）",
+  "說明": "合作打法：3 扭曲（格 0/3/10）＋永久留 1 顆旋律（任一非扭曲格）刷藍巨石直到場上剩 ≤4 紅、其餘全藍＋11 巨石。升級巨石與扭曲。W=扭曲 R=紅巨石 B=藍巨石，自己視角。",
+  "strategy": "layout",
+  "dice": [
+    "boulder",
+    "warp",
+    "melody",
+    "joker",
+    "sword"
+  ],
+  "zh": {
+    "boulder": "巨石",
+    "warp": "扭曲",
+    "melody": "旋律",
+    "joker": "小丑",
+    "sword": "魔劍"
+  },
+  "layout": [
+    "W R B W R",
+    "B B R R B",
+    "W B R R R"
+  ],
+  "codes": {
+    "W": "warp",
+    "R": "boulder_red",
+    "B": "boulder_blue"
+  },
+  "settings": {
+    "UPGRADE_ORDER": [
+      0,
+      1
+    ],
+    "BOULDER_TRIGGER": true,
+    "KEEP_TRANSFERS": 0,
+    "KEEP_MELODY": 1,
+    "MELODY_TARGET_REDS": 4,
+    "MELODY_COOLDOWN": 9.0,
+    "SWORD_CLEAR": true,
+    "SWORD_FROM": 0,
+    "SWORD_MID_AT": 8,
+    "SWORD_EVERY": 11.0,
+    "KEEP_SWORDS": 1,
+    "DECOMPOSE": true,
+    "DECOMPOSE_COOLDOWN": 60.0,
+    "PRIORITY_CELLS": [
+      10
+    ]
+  }
+}

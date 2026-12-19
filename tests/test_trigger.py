@@ -899,6 +899,58 @@ def t_anti_keeper_corruption():
         B.white_zones, B.path_zones, B.c.drag_cell = old_wz, old_pz, old_drag
 
 
+def t_melody_deck_and_farm():
+    """驗證「巨扭（旋律）」牌組：永久留 1 顆非扭曲格旋律、多餘／扭曲格旋律當材料清掉、紅 >4 自動刷藍（同點優先、避開錨點紅）、≤4 紅停止、0 紅緊急補紅。"""
+    try:
+        B.apply_deck("巨扭（旋律）")
+        check("巨扭（旋律）載入正確：KEEP_MELODY=1、目標 ≤4 紅、升巨石扭曲",
+              B.KEEP_MELODY == 1 and B.MELODY_TARGET_REDS == 4 and B.UPGRADE_ORDER == [0, 1] and "melody" in B.DICE)
+
+        # 1. 保留規則：扭曲格（格 0）旋律不保留；非扭曲格保留點數最高那 1 顆，第 2 顆當材料
+        b = {i: ("warp", 7, None) if B.WANT[i] == "warp" else ("boulder", 7, "blue") for i in range(15)}
+        b[0] = ("melody", 7, None)   # 扭曲格：不可留
+        b[5] = ("melody", 3, None)   # 非扭曲格低星
+        b[6] = ("melody", 6, None)   # 非扭曲格高星：保留這 1 顆
+        km = B.kept_melodies(b)
+        k, f, need = B.split_board(b)
+        check("kept_melodies 只留非扭曲格最高星那 1 顆旋律（格 6）", km == {6})
+        check("格 6 旋律進 keepers 受保護；格 0 與多餘格 5 旋律在 fodder", 6 in k and 0 in f and 5 in f)
+
+        # 2. 場上無非扭曲格旋律時，非扭曲格同點小丑優先複製扭曲格上的旋律
+        bj = {i: ("warp", 3, None) if B.WANT[i] == "warp" else ("boulder", 3, "red") for i in range(15)}
+        bj[0] = ("melody", 3, None)
+        bj[5] = ("joker", 3, None)
+        _, _, need_j = B.split_board(bj)
+        mv_j = B.plan_joker(bj, {5}, need_j)
+        check("場上缺非扭曲格旋律時，小丑優先複製旋律進非扭曲格", mv_j is not None and mv_j[:2] == (5, 0))
+
+        # 3. 刷藍邏輯：場上 6 紅（>4）時刷紅，優先同點（7↔7 不掉星）且避開單紅錨點紅
+        bf = {i: ("warp", 7, None) if B.WANT[i] == "warp" else ("boulder", 7, "blue") for i in range(15)}
+        bf[5] = ("melody", 7, None)
+        for r in (1, 4, 7, 8, 12, 13):   # 6 顆紅
+            bf[r] = ("boulder", 7, "red")
+        bf[4] = ("boulder", 5, "red")    # 較低星紅
+        mv = B.plan_melody_farm(bf, {5}, avoid_red=1)
+        check("6 紅時旋律刷藍避開錨點紅 1 且優先同點 7↔7（選格 7）", mv is not None and mv[:2] == (5, 7))
+
+        # 4. 場上剩 4 紅（≤4）時停止刷藍
+        bf[12] = ("boulder", 7, "blue")
+        bf[13] = ("boulder", 7, "blue")
+        check("場上剩 4 紅（≤目標）時停止刷藍", B.plan_melody_farm(bf, {5}) is None)
+
+        # 5. 場上 0 紅（極端被暗殺轉全藍）時：unstick_monocolor 不破壞盤面，交給旋律換未充滿藍補紅
+        b0 = {i: ("warp", 7, None) if B.WANT[i] == "warp" else ("boulder", 7, "charged") for i in range(15)}
+        b0[5] = ("melody", 7, None)
+        b0[9] = ("boulder", 7, "blue")   # 未充滿藍
+        k0, f0, _ = B.split_board(b0)
+        check("有旋律時 0 紅不觸發 unstick_monocolor 破壞盤面", not B.unstick_monocolor(b0, k0, f0))
+        mv0 = B.plan_melody_farm(b0, {5})
+        check("0 紅時旋律優先換未充滿藍（格 9）洗回紅巨石", mv0 is not None and mv0[:2] == (5, 9))
+    finally:
+        B.apply_deck("巨扭")
+    check("切回巨扭牌組時 KEEP_MELODY 自動歸零", B.KEEP_MELODY == 0)
+
+
 if __name__ == "__main__":
     for f in (t_two_fails_ban, t_success_resets, t_swap_is_success, t_stale_ignored, t_not_seen_waits,
               t_expired_banned_dict_ignored, t_high_pip_blue_first,
@@ -908,6 +960,7 @@ if __name__ == "__main__":
               t_sword_merge_decompose_rules, t_similar_layout_and_trigger_safeguards,
               t_coop_flow_fixes, t_seven_star_not_misread_as_one,
               t_boss_parallel_burst_and_double_boss_reset,
-              t_anti_keeper_corruption):
+              t_anti_keeper_corruption,
+              t_melody_deck_and_farm):
         f()
     print("全部通過")
