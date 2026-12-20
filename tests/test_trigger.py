@@ -231,7 +231,7 @@ def t_stable_anti_leak_and_red_protection():
     drags = []
     B.c.drag_cell = lambda a, c_, ms=250: drags.append((a, c_))
     try:
-        # 1. 盤面只有 5 藍 7 紅，pre 回合 keep=4 → 動態封頂留 3 顆、仍放 2 顆清怪不鎖死
+        # 1. 盤面只有 5 藍 7 紅，pre 回合 keep=4 → 動態留 4 顆、仍放 1 顆清怪不鎖死（多留 1 顆滿藍給王）
         b = {i: ("warp", 7, None) for i in range(15)}
         for i in (1, 2, 5, 6, 9, 12, 14):
             b[i] = ("boulder", 7, "red")
@@ -239,14 +239,14 @@ def t_stable_anti_leak_and_red_protection():
             b[i] = ("boulder", 7, "charged")
         B.field = lambda im, **k: (True, True, False)
         wb.trigger_boulders(img, b, FRESH, {}, 10.0, hold=True, boss_wave=False, keep=4)
-        check("5 藍留 4 時動態保留 3 顆、仍放 2 顆清怪", len(drags) == 2)
+        check("5 藍留 4 時動態保留 4 顆、仍放 1 顆清怪", len(drags) == 1)
 
-        # 2. 快漏怪（leaking=True）時即使 hold=True 也解除保留全清保命
+        # 2. pre 回合真快漏怪（leaking=True）時單輪放 1 顆破保留清場（7 星紅一發秒 7 隻），絕不把留給王的 5 顆全放光
         drags.clear()
         wb.trig_at.clear()
         B.field = lambda im, **k: (True, True, True)
         wb.trigger_boulders(img, b, FRESH, {}, 20.0, hold=True, boss_wave=False, keep=4)
-        check("快漏怪時無視 hold 保留立刻全清", len(drags) == 5)
+        check("pre 回合快漏怪破保留放 1 顆清場而不放光王波彈藥", len(drags) == 1)
 
         # 3. 唯一紅巨石（格 6）開火粉紅閃光暫時不在 fresh，仍可透過 seen 記憶被其他滿藍連續觸發
         drags.clear()
@@ -425,8 +425,7 @@ def t_wave111_and_boss_warp_reserve():
         wb.update_wave(img, 27.0)
         check("4501 回合（x5 倍率奇數波 +30）立刻切換 boss", wb.wave_state == "boss" and not wb.boss_out)
 
-        # 4. 45+ 雙王零延遲出生秒灌：不等王走進扭曲圈（4500+ 前搖僅 1.0 秒，走進圈前就放技能），
-        #    傳送門一露頭（warp=650）立刻並行連發 BOSS_LATE_BURST_CAP (3) 發秒王！
+        # 4. 45+ 雙王零延遲出生全灌：不等王走進扭曲圈，傳送門一露頭（warp=650）立刻並行全灌所有 4 顆滿藍秒王！
         old_rows = list(B.c.ROWS_Y)
         B.c.force_layout("coop")
         try:
@@ -437,8 +436,8 @@ def t_wave111_and_boss_warp_reserve():
             B.path_zones = lambda im: {"top": 100, "bottom": 2500, "warp": 650, "left": 2600, "band": 100, "exit": 100}
             B.field = lambda im, **k: (True, False, False)
             wb.trigger_boulders(img, b, FRESH, {}, 30.05, hold=False, boss_wave=True, keep=4)
-            check("45+ 王剛露頭（不等進圈）立刻並行連發 BOSS_LATE_BURST_CAP (3) 發秒殺",
-                  len(drags) == B.BOSS_LATE_BURST_CAP)
+            check("45+ 王剛露頭（不等進圈）立刻並行全灌所有 4 顆滿藍秒殺",
+                  B.BOSS_LATE_BURST_CAP == 0 and len(drags) == 4)
         finally:
             B.c.ROWS_Y[:] = old_rows
     finally:
@@ -730,9 +729,9 @@ def t_seven_star_not_misread_as_one():
 
 def t_boss_parallel_burst_and_double_boss_reset():
     """驗證王波多紅並行爆發與 45+ 雙王第 2 隻重置：
-    1. 45+ 雙王進扭曲圈（warp >= BOSS_WARP_PX=950）：單輪並行連發 BOSS_LATE_BURST_CAP (3) 發，保留其餘滿藍給第 2 隻；
-    2. 第 1 隻清完（on_field=False）後自動重置 boss_seen，第 2 隻在圈外出生時同樣保留 BOSS_WARP_RESERVE (3) 顆，
-       一進扭曲圈立刻並行連發 3 發秒殺；
+    1. 45+ 雙王出場（BOSS_LATE_BURST_CAP=0 不截斷）：單輪依不同紅巨石數並行全灌（6 滿藍對 6 紅一次 6 發），
+       確保王在進格 10 扭曲圈前即被灌死，不再因限 3 發害 51 回合騎士殘血轉盤；
+    2. 第 1 隻清完（on_field=False）後自動重置 boss_seen，第 2 隻露頭時立刻並行全灌秒殺；
     3. 前期（<45 回合，如第 15 回合騎士）單王不限發數，所有滿藍單輪並行一次全灌。"""
     import numpy as np
     img = np.zeros((960, 540, 3), np.uint8)
@@ -749,14 +748,14 @@ def t_boss_parallel_burst_and_double_boss_reset():
         for i in range(6, 12):
             b[i] = ("boulder", 7, "red")
 
-        # 1. 45+ 雙王：第 1 隻已進扭曲圈（warp=1000 >= 950）→ 單輪並行連發 3 發（不鎖成單發，也保留 3 顆給第 2 隻）
+        # 1. 45+ 雙王：BOSS_LATE_BURST_CAP=0 不截斷，單輪並行全灌所有不同紅巨石（6 發）
         wb = B.WaveBossTracker()
         wb.is_late, wb.wave_state, wb.boss_out, wb.boss_seen = True, "boss", True, 10.0
         B.field = lambda im, **k: (True, True, False)
         B.path_zones = lambda im: {"top": 100, "bottom": 1800, "warp": 1000, "own_left": 2500, "left": 2600, "band": 100, "exit": 100}
         wb.trigger_boulders(img, b, FRESH, {}, 10.4, hold=False, boss_wave=True, keep=4, single_red=False)
-        check("45+ 雙王進扭曲圈單輪並行連發 BOSS_LATE_BURST_CAP (3) 發", len(drags) == B.BOSS_LATE_BURST_CAP)
-        check("並行連發打在不同紅巨石上（不卡單紅等待）", len({r for _, r in drags}) == B.BOSS_LATE_BURST_CAP)
+        check("45+ 雙王不限發數單輪並行全灌（6 滿藍對 6 紅一次 6 發）", B.BOSS_LATE_BURST_CAP == 0 and len(drags) == 6)
+        check("並行連發打在不同紅巨石上（不卡單紅等待）", len({r for _, r in drags}) == 6)
 
         # 2. 第 1 隻死掉（on_field=False）→ boss_seen 重置為 None
         B.field = lambda im, **k: (False, False, False)
@@ -943,28 +942,50 @@ def t_melody_deck_and_farm():
         mv_j = B.plan_joker(bj, {5}, need_j)
         check("場上缺非扭曲格旋律時，小丑優先複製旋律進非扭曲格", mv_j is not None and mv_j[:2] == (5, 0))
 
-        # 3. 刷藍邏輯：場上 6 紅（>4）時刷紅，優先同點（7↔7 不掉星）且避開單紅錨點紅
+        # 3. 刷藍邏輯：場上 6 紅（>4）時絕不拖同星（7↔7 遊戲無效），改挑最接近旋律星數的不同星高星紅（如紅 6／紅 5）
         bf = {i: ("warp", 7, None) if B.WANT[i] == "warp" else ("boulder", 7, "blue") for i in range(15)}
         bf[5] = ("melody", 7, None)
-        for r in (1, 4, 7, 8, 12, 13):   # 6 顆紅
+        for r in (1, 4, 7, 8, 12, 13):   # 6 顆紅：4 顆 7 星＋格 4 為 5 星＋格 13 為 6 星
             bf[r] = ("boulder", 7, "red")
-        bf[4] = ("boulder", 5, "red")    # 較低星紅
+        bf[4] = ("boulder", 5, "red")
+        bf[13] = ("boulder", 6, "red")
         mv = B.plan_melody_farm(bf, {5}, avoid_red=1)
-        check("6 紅時旋律刷藍避開錨點紅 1 且優先同點 7↔7（選格 7）", mv is not None and mv[:2] == (5, 7))
+        check("6 紅時旋律7 絕不空拖同星紅7，優先挑不同星高星紅6（格 13）", mv is not None and mv[:2] == (5, 13))
+        # 當紅6 是錨點紅且還有紅5 時避開錨點紅
+        mv_av = B.plan_melody_farm(bf, {5}, avoid_red=13)
+        check("6 紅時避開單紅錨點紅 13，改挑不同星紅5（格 4）", mv_av is not None and mv_av[:2] == (5, 4))
+        # 下一輪旋律降成 6 星後，立刻可刷所有 7 星紅（避開錨點紅 1 → 選格 7）
+        bf6 = dict(bf)
+        bf6[5] = ("melody", 6, None)
+        bf6[13] = ("boulder", 7, "blue")
+        mv6 = B.plan_melody_farm(bf6, {5}, avoid_red=1)
+        check("旋律變 6 星後立刻可刷 7 星紅且避開錨點紅 1（選格 7）", mv6 is not None and mv6[:2] == (5, 7))
+
+        # 3b. 全紅都與旋律同星（6 顆全 7 星紅＋旋律7）：若有不同星藍（格 9 為 6 星未充滿藍）則換星破卡；全巨石皆 7 星則回 None 不空拖
+        bf_all7 = {i: ("warp", 7, None) if B.WANT[i] == "warp" else ("boulder", 7, "blue") for i in range(15)}
+        bf_all7[5] = ("melody", 7, None)
+        for r in (1, 4, 7, 8, 12, 13):
+            bf_all7[r] = ("boulder", 7, "red")
+        check("場上全部紅與藍皆 7 星（同旋律7）時回傳 None 不空拖", B.plan_melody_farm(bf_all7, {5}) is None)
+        bf_all7[9] = ("boulder", 6, "blue")
+        mv_br = B.plan_melody_farm(bf_all7, {5})
+        check("全紅同星時旋律7 透過 6 星未充滿藍（格 9）換星破卡兼升星", mv_br is not None and mv_br[:2] == (5, 9))
 
         # 4. 場上剩 4 紅（≤4）時停止刷藍
         bf[12] = ("boulder", 7, "blue")
         bf[13] = ("boulder", 7, "blue")
         check("場上剩 4 紅（≤目標）時停止刷藍", B.plan_melody_farm(bf, {5}) is None)
 
-        # 5. 場上 0 紅（極端被暗殺轉全藍）時：unstick_monocolor 不破壞盤面，交給旋律換未充滿藍補紅
+        # 5. 場上 0 紅（極端被暗殺轉全藍）時：unstick_monocolor 不破壞盤面，交給旋律換不同星未充滿藍補紅
         b0 = {i: ("warp", 7, None) if B.WANT[i] == "warp" else ("boulder", 7, "charged") for i in range(15)}
         b0[5] = ("melody", 7, None)
-        b0[9] = ("boulder", 7, "blue")   # 未充滿藍
+        b0[9] = ("boulder", 7, "blue")   # 同星 7 星藍：不能換
         k0, f0, _ = B.split_board(b0)
         check("有旋律時 0 紅不觸發 unstick_monocolor 破壞盤面", not B.unstick_monocolor(b0, k0, f0))
+        check("0 紅且全藍皆與旋律同星時不空拖", B.plan_melody_farm(b0, {5}) is None)
+        b0[9] = ("boulder", 5, "blue")   # 不同星未充滿藍
         mv0 = B.plan_melody_farm(b0, {5})
-        check("0 紅時旋律優先換未充滿藍（格 9）洗回紅巨石", mv0 is not None and mv0[:2] == (5, 9))
+        check("0 紅時旋律優先換不同星未充滿藍（格 9）洗回紅巨石", mv0 is not None and mv0[:2] == (5, 9))
 
         # 6. 扭曲格上的錯位旋律（格 0）絕不當刷藍來源（以免吸成 7 星卡死扭曲格）
         bw = {i: ("warp", 7, None) if B.WANT[i] == "warp" else ("boulder", 7, "red") for i in range(15)}
@@ -1047,7 +1068,7 @@ def t_melody_deck_and_farm():
             wb_em.trigger_boulders(img_z, b_em, FRESH, {}, 100.05, hold=False, boss_wave=False, keep=2, single_red=True)
             check("單紅維持期出口漏怪立刻破 anchor 等待並多紅並行全灌保命（3 發）", len(drags_em) == 3)
 
-            # 12. 45+ 雙王在傳送門剛露頭（warp=373）就算還沒進圈，也立刻零延遲並行 3 發秒殺（保留其餘滿藍給第 2 隻）
+            # 12. 45+ 雙王在傳送門剛露頭（warp=373）就算還沒進圈，也立刻零延遲並行全灌所有不同紅巨石（3 紅並行 3 發、5 紅並行 5 發）
             drags_em.clear()
             B.field = lambda im, **k: (True, False, False)
             B.path_zones = lambda im: {"top": 3000, "bottom": 3150, "warp": 373, "own_left": 3260, "left": 7000, "band": 400, "exit": 200}
@@ -1059,7 +1080,20 @@ def t_melody_deck_and_farm():
             for i in (7, 12, 14):
                 b_l7[i] = ("boulder", 7, "red")
             wb_l7.trigger_boulders(img_z, b_l7, FRESH, {}, 200.05, hold=False, boss_wave=True, keep=4, single_red=False)
-            check("45+ 雙王傳送門露頭當幀零延遲並行連發 3 發秒殺（保留 4 藍給第 2 隻）", len(drags_em) == 3)
+            check("45+ 雙王傳送門露頭當幀零延遲並行連發 3 發秒殺（3 紅上限）", len(drags_em) == 3)
+            # 模擬 51 回合 6 紅 5 滿藍場景：不再被限成 3 發，首輪直接 5 發全灌
+            drags_w51 = []
+            B.c.drag_cell = lambda a, b_, ms=250: drags_w51.append((a, b_))
+            wb_w51 = B.WaveBossTracker()
+            wb_w51.is_late, wb_w51.wave_state, wb_w51.boss_out, wb_w51.boss_seen = True, "boss", True, 210.0
+            b_w51 = {i: ("warp", 7, None) for i in range(15)}
+            for i in (2, 5, 7, 8, 9):
+                b_w51[i] = ("boulder", 7, "charged")
+            for i in (1, 6, 11, 12, 13, 14):
+                b_w51[i] = ("boulder", 7, "red")
+            wb_w51.trigger_boulders(img_z, b_w51, FRESH, {}, 210.05, hold=False, boss_wave=True, keep=6, single_red=False)
+            check("51 回合 6 紅 5 滿藍場景首輪直接並行全灌 5 發（不截成 3 發）", len(drags_w51) == 5)
+            B.c.drag_cell = lambda a, b_, ms=250: drags_em.append((a, b_))
             # 第 1 隻在 0.33s 秒殺完畢，0.38s (<0.5s) 場上已空：絕不再對空場多灌 3 發浪費第 2 隻彈藥！
             drags_em.clear()
             B.field = lambda im, **k: (False, False, False)
@@ -1127,6 +1161,26 @@ def t_melody_deck_and_farm():
             b8[5] = ("boulder", 7, "charged")    # 8 顆滿藍＋4 顆紅
             wb_44.trigger_boulders(img_z, b8, FRESH, {}, 502.5, hold=True, boss_wave=False, keep=keep44, single_red=False)
             check("45+ 8 藍滿版（巨扭）pre 波動態留 6 顆滿藍、放 2 顆清怪", len(drags_em) == 2)
+            # 17. 5 藍過渡期 pre 波動態留 4 放 1；且 pre 波即使出口 leaking 也單輪只放 1 顆清場，不放光留給王的滿藍
+            drags_em.clear()
+            b5 = {i: ("warp", 7, None) if B.WANT[i] == "warp" else ("boulder", 7, "red") for i in range(15)}
+            b5[4] = ("melody", 7, None)
+            for idx in (2, 5, 7, 8, 9):          # 5 顆滿藍＋6 顆紅
+                b5[idx] = ("boulder", 7, "charged")
+            wb_44.trigger_boulders(img_z, b5, FRESH, {}, 504.0, hold=True, boss_wave=False, keep=keep44, single_red=False)
+            check("45+ 5 藍過渡期 pre 波動態留 4 顆滿藍、放 1 顆清怪", len(drags_em) == 1)
+            drags_em.clear()
+            B.field = lambda im, **k: (True, True, True)   # pre 波真漏怪
+            wb_44.trigger_boulders(img_z, b5, FRESH, {}, 505.5, hold=True, boss_wave=False, keep=keep44, single_red=True)
+            check("pre 波遇出口漏怪單輪只放 1 顆清場（7 星紅一發秒 7 隻），不放光留給王的滿藍", len(drags_em) == 1)
+            # 18. white_zones exit 對齊 x=380..540：x=300（格 3 扭曲圈內）不誤判 exit，x=420 才判 exit
+            im_wz = np.full((960, 540, 3), 120, np.uint8)
+            im_wz[400:412, 295:325] = 250        # x=295..325 在橫路中段扭曲圈內
+            wz_mid = B.white_zones(im_wz)
+            check("white_zones 橫路中段 x=300（扭曲圈內）不誤判 exit", wz_mid["exit"] == 0 and wz_mid["band"] > 30)
+            im_wz[400:412, 410:440] = 250        # x=410..440 真出口段
+            wz_ex = B.white_zones(im_wz)
+            check("white_zones 真出口段 x=420 正確判 exit", wz_ex["exit"] > 30)
             img_noban = np.full((960, 540, 3), 120, np.uint8)
             wb_44.wave_state, wb_44.boss_out, wb_44.boss_since = "boss", False, 510.0
             B.path_zones = lambda im: {"top": 0, "bottom": 0, "warp": 0, "own_left": 0, "left": 0, "band": 100, "exit": 900}

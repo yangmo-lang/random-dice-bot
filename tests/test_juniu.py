@@ -360,20 +360,21 @@ def test_melody_maint_entry_and_farm():
     B.apply_deck("巨扭（旋律）")
     try:
         def f(n, b):
-            # 格 5 放 7 星旋律，格 1/4/7/8/12/13 放 6 顆紅巨石（>4 紅目標），其餘巨石格為藍
+            # 格 5 放 7 星旋律，格 1/4/7/8/12/13 放 6 顆紅巨石（>4 紅目標，其中格 13 為 6 星不同點），其餘巨石格為藍
             b[5] = ("melody", 7, None)
             for i in BOULDERS:
                 if i != 5:
-                    b[i] = ("boulder", 7, "red" if i in (1, 4, 7, 8, 12, 13) else "blue")
+                    pip = 6 if i == 13 else 7
+                    b[i] = ("boulder", pip, "red" if i in (1, 4, 7, 8, 12, 13) else "blue")
         lines, log = run(Script(f), 25)
         assert find(lines, "版面排好，進入維持期"), lines
         assert not find(lines, "版面跑掉"), lines
         farms = find(lines, "旋律刷藍")
         assert len(farms) >= 1, lines
-        # 維持期旋律刷藍冷卻 9 秒，25 秒內最多刷 2–3 次且全部是從格 5 拖向紅巨石
+        # 維持期旋律刷藍冷卻 9 秒，25 秒內最多刷 2–3 次且全部是從格 5 拖向不同星紅巨石（格 13，絕不空拖同星紅7）
         mel_drags = [e for e in log if e[0] == "drag" and e[1][0] == 5]
         assert 1 <= len(mel_drags) <= 3, mel_drags
-        assert all(e[1][1] in (1, 4, 7, 8, 12, 13) for e in mel_drags), mel_drags
+        assert all(e[1][1] == 13 for e in mel_drags), mel_drags
 
         # 0 旋律（3 扭＋12 巨）絕不進入維持期，避免永久卡死沒旋律刷藍
         lines0, _ = run(Script(lambda n, b: None), 10)

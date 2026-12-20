@@ -91,7 +91,9 @@ BOSS_KEEP_KNIGHT = 4    # 第 14 回合（騎士前）留 4 顆充滿藍巨石�
 BOSS_KEEP_LATE = 6      # 45 回合後雙 boss（含第 44 回合）：最多留 6 顆（依 total_blues-2 動態封頂：7 藍留 5、8 藍留 6，讓第 1、2 隻王各有 3 發齊射；快漏怪時解除保留）
 BOSS_WARP_RESERVE = 0   # 零延遲出生秒殺：4500+ 回合王前搖僅 1.0 秒、走進圈前就會放技能，不等進圈直接在傳送門露頭當幀並行連發秒掉
 BOSS_WARP_WAIT = 0.0    # 不等進圈（保留常數供調參）
-BOSS_LATE_BURST_CAP = 3 # 45+ 雙王單輪並行連發上限（3 發 ~0.33 秒直接秒第 1 隻並留彈給第 2 隻；若未死 50ms 後立刻再補 3 發）
+BOSS_LATE_BURST_CAP = 0 # 45+ 雙王單輪不限發數（0=不截斷）：實戰 51 回合證實王在進格 10 扭曲圈（y=711）前就已放招，
+                        # 圈外單發扣當前血量 57.5%（剩 42.5%），限 3 發只剩 405k 害騎士殘血 77k 轉盤；
+                        # 解除限流由 plan_boulders_all 依不同紅巨石數並行全灌（4 紅並行 4 發、下一幀補 3 發，0.6s 內 7 發秒殺，7 星紅同時涵蓋第 2 隻王）
 BOSS_SHOT_SETTLE = 0.0  # 出生全灌模式不等結算緩衝（保留常數供測試／設定相容）
 KNIGHT_WAVES = (15,)    # 騎士在第幾回合（左上「回合 N」讀得到時用這個，比數 boss 準：中途開跑、出錯重來都不會亂）
 KNIGHT_BOSS_NO = (3,)   # 合作第幾隻 boss 是騎士（第 15 回合；2026-12-16 三場都一樣）
@@ -739,14 +741,14 @@ def white_zones(img):
     """怪物底下的純白血量數字（白／淺灰、不偏色；路線的青白光不算），各區有幾個白點。
     合作模式只掃我方打得到的左路（y365–800，省去隊友上方 41% 私人路線掃描）；練習模式掃完整左路（y60–800）。
     warp = 扭曲範圍那段 (左邊 y410–735 ＋ 中間橫路 x95–380)、
-    exit = 警戒防漏段（無橫幅時提前到橫路中段 x280–540，離終點約 4 秒即可清怪；有橫幅時只看 x380–540）。"""
+    exit = 警戒防漏段（與 path_zones 一致看 x380–540，位於格 3 扭曲圈後段、離終點仍有約 2.5–3 秒；避免怪在橫路中段 x280 還在扭曲圈內就誤判 leaking 放光留藍）。"""
     if wave_banner(img):
         band = int(_white_mask(img, 372, 450, 95, 160).sum())
         ex = int(_white_mask(img, 372, 450, 380, 540).sum())
     else:
         mh = _white_mask(img, 372, 450, 95, 540)
         band = int(mh[:, :285].sum())
-        ex = int(mh[:, 185:].sum())     # x = 95 + 185 = 280 到 540：怪過橫路中段就判 leaking 立刻清場
+        ex = int(mh[:, 285:].sum())     # x = 95 + 285 = 380 到 540：對齊 path_zones exit，避免橫路中段仍在格 3 扭曲圈內誤判 leaking
     if c.ROWS_Y == c.ROWS_Y_COOP:
         ml = _white_mask(img, 365, 800, 0, 95)
         own = int(ml.sum())
@@ -1320,14 +1322,18 @@ class WaveBossTracker:
                     return fired, acts
             moves = plan_boulders_all(board, no_src, blue_only=blue_only, dst_ban=no_dst,
                                       ban_pairs=ban_pairs, only_red=only_red, soft_ban=self.tw.soft_banned(now))
-            if hold and not leaking:
-                # boss 前且怪還沒過橫路中段：動態封頂保留數（至少留 1–2 顆藍清小怪，絕不因藍少而鎖死）；
-                # 一旦怪越過橫路中段（leaking=True）立刻解除保留優先保命！
-                total_blues = sum(1 for d in board.values() if d[0] == "boulder" and d[2] in ("blue", "charged"))
-                eff_keep = min(keep, max(1, total_blues - 2)) if total_blues >= 4 else min(keep, max(0, total_blues - 1))
-                charged = sum(1 for i, d in board.items()
-                              if i not in no_src and d[0] == "boulder" and d[2] == "charged")
-                moves = moves[:max(0, charged - eff_keep)]
+            if hold:
+                if leaking:
+                    # boss 前回合怪真的過 x=380 快漏：單輪只放 1 顆清場（7 星紅一發秒 7 隻），絕不一口氣把留給 boss 的 5–7 顆滿藍全放光；
+                    # 若下一幀（0.15s 後）仍有怪在出口會立刻再補 1 顆，保命與留藍兼得
+                    moves = moves[:1]
+                else:
+                    # boss 前且怪還沒過出口警戒段：動態封頂保留數（藍 ≤5 留 total-1、藍 ≥6 留 total-2，最多留 keep 顆，保底留藍清小怪）
+                    total_blues = sum(1 for d in board.values() if d[0] == "boulder" and d[2] in ("blue", "charged"))
+                    eff_keep = min(keep, max(1, total_blues - 2)) if total_blues >= 6 else min(keep, max(0, total_blues - 1))
+                    charged = sum(1 for i, d in board.items()
+                                  if i not in no_src and d[0] == "boulder" and d[2] == "charged")
+                    moves = moves[:max(0, charged - eff_keep)]
             if boss_wave and not self.boss_out:
                 self.out_since = None
                 moves = []              # boss 回合、boss 還沒出來：全部留著，絕不空放
@@ -1626,11 +1632,14 @@ def pick_sword_victim(board, fodder, keepers=None, all_fodder=None):
 
 
 def plan_melody_farm(board, allowed_src, ban_dst=(), target_reds=None, avoid_red=None):
-    """用旋律交換點數刷藍巨石（任何點數含同點都可換，換完巨石重骰紅／藍）：
-    - 場上紅巨石 > target_reds（預設 4）時，把旋律拖到一顆紅巨石上刷藍；
-      優先選同點數紅巨石（0 掉星風險，7↔7 穩刷）、其次低於旋律點數的紅（順便升星）、最後最低點紅；
+    """用旋律交換點數刷藍巨石（遊戲規則限制：只能與「不同點數」骰子交換，同星 7↔7／1↔1 會被遊戲完全無視）：
+    - 場上紅巨石 > target_reds（預設 4）時，把旋律拖到一顆「不同點數」紅巨石上刷藍；
+      優先選最接近旋律點數的高星紅（例如 旋律7↔紅6 → 旋律6↔紅7 互刷，兼顧升星且不砸低高星紅）；
       有其他紅可刷時盡量避開單紅維持期的錨點紅 avoid_red。
-    - 緊急保底：若場上 0 紅巨石且 ≥2 顆藍巨石，換 1 顆未充滿藍巨石洗回紅巨石。"""
+    - 若所有可選紅巨石都與旋律同點數（如 旋律7 對上全 7 星紅）：改找 1 顆不同點數藍巨石（優先未充滿、低於旋律星數，
+      如 旋律7→藍6 順便升藍成 7 星並讓旋律變 6 星解鎖全部 7 星紅；場上滿藍 <3 顆時絕不消耗滿藍破卡）；
+      若場上所有巨石都與旋律同星則回傳 None 不空拖。
+    - 緊急保底：若場上 0 紅巨石且 ≥2 顆藍巨石，換 1 顆不同點數的未充滿藍巨石洗回紅巨石。"""
     if KEEP_MELODY <= 0:
         return None
     target = MELODY_TARGET_REDS if target_reds is None else target_reds
@@ -1644,20 +1653,28 @@ def plan_melody_farm(board, allowed_src, ban_dst=(), target_reds=None, avoid_red
     ban_set = set(ban_dst) | {m}
     # 只統計與交換「真正巨石格」上的紅／藍巨石：絕不拿高星旋律去換扭曲格（0/3/10）上的錯位巨石，以免把扭曲格洗成高星卡死
     reds = [i for i, d in board.items() if WANT.get(i, "").startswith("boulder") and kind(d) == "boulder_red"]
-    if len(reds) > target:
-        cand = [r for r in reds if r not in ban_set]
-        if not cand:
-            return None
-        if avoid_red is not None and len(cand) > 1 and avoid_red in cand:
-            cand = [r for r in cand if r != avoid_red]
-        # 優先選最接近旋律點數的紅巨石：同星（7↔7 不掉星）> 最高星的低於旋律紅（7 換 6 保住高星）> 最低星的高於旋律紅（不拉低 7 星紅）
-        r = min(cand, key=lambda i: (0 if board[i][1] == pm else (1 if board[i][1] < pm else 2),
-                                     -board[i][1] if board[i][1] < pm else board[i][1], i))
-        return (m, r, f"旋律刷藍 {label(board[m])} → {label(board[r])}（紅 {len(reds)}→≤{target}）")
     blues = [i for i, d in board.items()
              if WANT.get(i, "").startswith("boulder") and d[0] == "boulder" and d[2] in ("blue", "charged")]
+    if len(reds) > target:
+        cand = [r for r in reds if r not in ban_set and board[r][1] != pm]
+        if cand:
+            if avoid_red is not None and len(cand) > 1 and avoid_red in cand:
+                cand = [r for r in cand if r != avoid_red]
+            # 只能換不同點數：優先選最接近旋律點數的高星紅（7↔6↔7 互刷兼升星，不把 7 星紅砸成 1 星）
+            r = min(cand, key=lambda i: (abs(board[i][1] - pm), -board[i][1], i))
+            return (m, r, f"旋律刷藍 {label(board[m])} → {label(board[r])}（紅 {len(reds)}→≤{target}）")
+        # 所有可選紅巨石都與旋律同點數（如全 7 星紅＋旋律7）→ 找 1 顆不同星藍巨石換星破卡（滿藍 <3 顆時只用未充滿藍）
+        charged_n = sum(1 for i in blues if board[i][2] == "charged")
+        bridge = [b for b in blues if b not in ban_set and board[b][1] != pm
+                  and (board[b][2] == "blue" or charged_n >= 3)]
+        if bridge:
+            b = min(bridge, key=lambda i: (0 if board[i][2] == "blue" else 1,
+                                           0 if board[i][1] < pm else 1,
+                                           abs(board[i][1] - pm), -board[i][1], i))
+            return (m, b, f"旋律換星破卡 {label(board[m])} → {label(board[b])}（全紅同星）")
+        return None
     if len(reds) == 0 and len(blues) >= 2:
-        cand = [b for b in blues if b not in ban_set]
+        cand = [b for b in blues if b not in ban_set and board[b][1] != pm]
         if not cand:
             return None
         b = min(cand, key=lambda i: (0 if board[i][2] == "blue" else 1, board[i][1], i))
