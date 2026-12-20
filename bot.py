@@ -730,29 +730,30 @@ def _path_zones(img):
     ml = mask(img[0:800, 0:95, :3], *pre[1], 0, 800)
     mb = mask(img[372:452, 95:540, :3], *pre[2], 372, 452)
     # 扭曲範圍：格 10／格 0 蓋到的左路（含 y410 轉角與左下 y735 下緣）＋ 格 0／格 3 蓋到的中間橫路（x95–380, y380–440）
-    # own_left = 我方打得到的左路（共用轉角 y365–450 ＋ 我方下路 y450–800），排除隊友上方私人直路 y0–364
+    # own_left = 我方下路（y435–800），徹底排除隊友上方私人直路 y0–408 的王體與下方血量字（y365–434 還在隊友側、我方打不到）；
+    # 隊友上路王一轉進共用橫路（x>=95）立刻由 band 偵測並在格 0 扭曲圈內一發秒殺
     return {"top": int(ml[0:120].sum()), "bottom": int(ml[720:800].sum()),
             "warp": int(ml[410:735].sum()) + int(mb[8:68, :285].sum()),
-            "own_left": int(ml[365:800].sum()),
+            "own_left": int(ml[435:800].sum()),
             "left": int(ml.sum()), "band": int(mb[:, :285].sum()), "exit": int(mb[:, 285:].sum())}
 
 
 def white_zones(img):
     """怪物底下的純白血量數字（白／淺灰、不偏色；路線的青白光不算），各區有幾個白點。
-    合作模式只掃我方打得到的左路（y365–800，省去隊友上方 41% 私人路線掃描）；練習模式掃完整左路（y60–800）。
-    warp = 扭曲範圍那段 (左邊 y410–735 ＋ 中間橫路 x95–380)、
+    合作模式只掃我方下路（y435–800，避開隊友上路王在轉角前 y365–434 的血量字害我方提前空放）；練習模式掃完整左路（y60–800）。
+    warp = 扭曲範圍那段 (左邊 y435–735 ＋ 中間橫路 x95–380)、
     exit = 警戒防漏段（與 path_zones 一致看 x380–540，位於格 3 扭曲圈後段、離終點仍有約 2.5–3 秒；避免怪在橫路中段 x280 還在扭曲圈內就誤判 leaking 放光留藍）。"""
     if wave_banner(img):
-        band = int(_white_mask(img, 372, 450, 95, 160).sum())
+        band = int(_white_mask(img, 372, 450, 80, 160).sum())
         ex = int(_white_mask(img, 372, 450, 380, 540).sum())
     else:
-        mh = _white_mask(img, 372, 450, 95, 540)
-        band = int(mh[:, :285].sum())
-        ex = int(mh[:, 285:].sum())     # x = 95 + 285 = 380 到 540：對齊 path_zones exit，避免橫路中段仍在格 3 扭曲圈內誤判 leaking
+        mh = _white_mask(img, 372, 450, 80, 540)
+        band = int(mh[:, :300].sum())
+        ex = int(mh[:, 300:].sum())     # x = 80 + 300 = 380 到 540：對齊 path_zones exit，同時涵蓋轉角弧線 x=80..95 且不掃隊友上路 x<80
     if c.ROWS_Y == c.ROWS_Y_COOP:
-        ml = _white_mask(img, 365, 800, 0, 95)
+        ml = _white_mask(img, 435, 800, 0, 95)
         own = int(ml.sum())
-        return {"left": own, "own_left": own, "warp": int(ml[45:370].sum()) + band, "band": band, "exit": ex}
+        return {"left": own, "own_left": own, "warp": int(ml[0:300].sum()) + band, "band": band, "exit": ex}
     ml = _white_mask(img, 60, 800, 0, 95)
     return {"left": int(ml.sum()), "own_left": int(ml[305:].sum()),
             "warp": int(ml[350:675].sum()) + band, "band": band, "exit": ex}

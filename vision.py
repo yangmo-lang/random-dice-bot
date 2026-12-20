@@ -107,8 +107,8 @@ def is_charged(crop):
     4. 換位中的暗色空格（平滑無邊緣，edge_dens < 0.18 且 b > 165 < 5%）。
     同時支援低星（1–3 點）滿電藍巨石（三角形較暗 b > 165 僅 1–4%，但 b > 120 >= 4% 且內部邊緣密度 >= 0.18）。"""
     x = crop[8:-8, 8:-8]
-    # 先用零拷貝 uint8 快速篩除白底未充滿骰與亮青色未充滿水位（套上旋律 5 圓點環時仍為大面積亮青，真滿電 151 模板上限 0.373）
-    if int(((x[:10, :, 0] > 120) & (x[:10, :, 1] > 140)).sum()) >= 0.36 * (10 * x.shape[1]):
+    # 先用零拷貝 uint8 快速篩除白底未充滿骰（0%–55% 水位 top_w >= 0.68；閃白電光真滿電最高 0.37，門檻設 0.46）與亮青色未充滿水位
+    if int(((x[:10, :, 0] > 120) & (x[:10, :, 1] > 140)).sum()) >= 0.46 * (10 * x.shape[1]):
         return False
     if int(((x[:, :, 0] < 100) & (x[:, :, 1] > 135) & (x[:, :, 2] > 150)).sum()) >= 0.48 * (x.shape[0] * x.shape[1]):
         return False
@@ -119,7 +119,7 @@ def is_charged(crop):
         return False
     navy = (r < 55) & (g < 115) & (b > 50) & (b - r > 15) & (b - g > 4)
     navy_frac = int(navy.sum()) / r.size
-    if navy_frac < 0.14:
+    if navy_frac < 0.09:
         return False
     bm = (r < 65) & (g < 120) & (b > 50) & (b - r > 15) & (b - g > 4)
     top_r = int(bm[:6, :].sum()) / (6 * r.shape[1])
@@ -128,9 +128,9 @@ def is_charged(crop):
         int(bm[:5, :].sum()) + int(bm[-5:, :].sum())
         + int(bm[:, :5].sum()) + int(bm[:, -5:].sum())
     ) / (10 * (r.shape[0] + r.shape[1]))
-    if top_r < 0.08 or bot_r < 0.08 or ring < 0.15:
+    if top_r < 0.08 or bot_r < 0.06 or ring < 0.15:
         return False
-    if not (navy_frac >= 0.18 or ring >= 0.22):
+    if not (navy_frac >= 0.14 or ring >= 0.18):
         return False
     if int((b > 165).sum()) >= 0.05 * r.size:
         return True
@@ -303,31 +303,30 @@ class Classifier:
                 return (("blocked", 0) if is_blocked(crop) else ("empty", 0)), mean
         return None, mean
 
-    def _vote_charged_pip(self, crop, fallback):
-        """充電巨石的點排在三角形上，改用充電模板投票。"""
+    def _vote_charged_pip(self, crop, fallback, return_sim=False):
+        """充電巨石的點排在三角形上，改用充電邊緣模板最近鄰（Top-1）判點數：
+        避免舊版無權重 Top-5 因 1/2/5 星模板數較多而把相似度大幅領先的 3/7 星壓過去。"""
         if self._charged_mat is None:
-            return fallback
+            return (fallback, 1.0) if return_sim else fallback
         x = edge_feature(crop)
         mat, ps = self._charged_mat
         sims = mat @ x
-        k = min(5, len(ps))
-        top = np.argpartition(-sims, k - 1)[:k] if len(ps) > k else np.arange(len(ps))
-        top = sorted(top.tolist(), key=lambda idx: -float(sims[idx]))
-        votes = {}
-        for idx in top:
-            p = ps[idx]
-            votes[p] = votes.get(p, 0) + 1
-        return max(votes, key=votes.get)
+        best = int(np.argmax(sims))
+        pip = ps[best]
+        return (pip, float(sims[best])) if return_sim else pip
 
     def _predict_from_scores(self, crop, d, inner_mean=None):
         """由模板相似度向量 d 決定 (name, pip, charged_flag)。"""
         j0 = int(np.argmax(d))
         name = self.y[j0][0]
         if d[j0] < UNKNOWN_SIM:
-            # 滿電藍巨石垂直白閃電脈衝瞬間會把相似度拉到 0.55–0.69，確認符合深海藍滿電特徵時直接救回；
+            # 滿電藍巨石垂直白閃電脈衝瞬間會把相似度拉到 0.55–0.69，確認符合深海藍滿電特徵且充電邊緣相似度 ≥ 0.58 時救回；
+            # 縮小換位中的跳躍動畫格邊緣相似度僅 0.45–0.50，直接留 unknown 絕不誤判成 巨石滿1/滿5 去空拖；
             # 不再把粉紅低分塊救成紅巨石：隊友暗殺準星／升級箭頭蓋在扭曲格上也是粉紅（0.50–0.54），誤救會導致把排好的扭曲合成或分解掉
             if name == "boulder" and d[j0] >= 0.52 and is_charged(crop):
-                return ("boulder", self._vote_charged_pip(crop, self.y[j0][1]), True)
+                cpip, csim = self._vote_charged_pip(crop, self.y[j0][1], return_sim=True)
+                if csim >= 0.58:
+                    return ("boulder", cpip, True)
             # 跟所有模板都不像：王技能的雜訊、暗殺準星、變身中的骰子… 不猜，交給 bot 沿用記憶或跳過
             return ("unknown", 0, None)
         if name in ("sword", "transfer"):
@@ -368,7 +367,10 @@ class Classifier:
             return ("blocked", 0, None)
         charged = is_charged(crop) if name == "boulder" else None
         if charged and self._charged_mat is not None:
-            return (name, self._vote_charged_pip(crop, self.y[j0][1]), True)
+            cpip, csim = self._vote_charged_pip(crop, self.y[j0][1], return_sim=True)
+            if csim < 0.58:
+                return ("unknown", 0, None)   # 縮小換位中的跳躍動畫格不誤判點數、不空拖
+            return (name, cpip, True)
         # 先跑中央邊緣（比 count_pips 快 5 倍）：7 點星星直接短路，維持期全 7 點紅巨石／扭曲免跑 count_pips
         cm = self._center_mat.get(name)
         sims = None

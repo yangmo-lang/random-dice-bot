@@ -1198,8 +1198,12 @@ def t_melody_deck_and_farm():
             B.field = lambda im, **k: (True, True, True)   # pre 波真漏怪
             wb_44.trigger_boulders(img_z, b5, FRESH, {}, 505.5, hold=True, boss_wave=False, keep=keep44, single_red=True)
             check("pre 波遇出口漏怪單輪只放 1 顆清場（7 星紅一發秒 7 隻），不放光留給王的滿藍", len(drags_em) == 1)
-            # 18. white_zones exit 對齊 x=380..540：x=300（格 3 扭曲圈內）不誤判 exit，x=420 才判 exit
+            # 18. white_zones exit 對齊 x=380..540：x=300（格 3 扭曲圈內）不誤判 exit，x=420 才判 exit；
+            #     且合作模式 own_left 改從 y=435 起算，隊友上路 y=370..430 血量白字不誤判我方左路有怪
             im_wz = np.full((960, 540, 3), 120, np.uint8)
+            im_wz[385:405, 25:70] = 250          # 隊友上路轉角前 y=385..405 血量字（我方打不到）
+            wz_up = B.white_zones(im_wz)
+            check("white_zones 隊友上路 y=385..405 血量字不誤判我方 own_left／warp", wz_up["own_left"] == 0 and wz_up["warp"] == 0)
             im_wz[400:412, 295:325] = 250        # x=295..325 在橫路中段扭曲圈內
             wz_mid = B.white_zones(im_wz)
             check("white_zones 橫路中段 x=300（扭曲圈內）不誤判 exit", wz_mid["exit"] == 0 and wz_mid["band"] > 30)
