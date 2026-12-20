@@ -358,6 +358,12 @@ class Classifier:
                 name = self.y[j0][0]
         if name == "empty":
             return ("empty", 0, None)
+        if name in ("warp", "melody", "sword", "transfer"):
+            # 全部乾淨的扭曲／旋律／魔劍／轉換模板皆無純綠優勢像素（green_dom=0）；IX10 嚴重駭入故障條紋瞬間可達 138–294，
+            # 遮住點位害 扭曲3 誤讀成 扭曲2 並重複誤觸發合成 → 僅在嚴重閃爍（>=120）回 unknown，平靜幀（87–101）仍可照常魔劍／分解清掉
+            px_g = crop[6:-6, 6:-6].astype(np.int16)
+            if int(((px_g[:, :, 1] > px_g[:, :, 0] + 25) & (px_g[:, :, 1] > px_g[:, :, 2] + 25)).sum()) >= 120:
+                return ("unknown", 0, None)
         if (inner_mean is None or inner_mean < 70) and is_blocked(crop):
             return ("blocked", 0, None)
         charged = is_charged(crop) if name == "boulder" else None

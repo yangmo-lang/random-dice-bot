@@ -35,7 +35,7 @@
     "KEEP_TRANSFERS": 0,
     "KEEP_MELODY": 1,
     "MELODY_TARGET_REDS": 4,
-    "MELODY_COOLDOWN": 9.0,
+    "MELODY_COOLDOWN": 10.5,
     "SWORD_CLEAR": true,
     "SWORD_FROM": 0,
     "SWORD_MID_AT": 8,

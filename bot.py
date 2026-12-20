@@ -49,7 +49,7 @@ KEEP_TRANSFERS = 0       # 留幾顆轉換調整版面：拖到放錯位置的�
 TRANSFER_RELEASE_AT = 12 # 版面正確格數到這個數就不留轉換，當材料處理掉
 KEEP_MELODY = 0          # 場上永久保留幾顆旋律（任一非扭曲格），用來交換點數刷藍巨石（巨扭（旋律）設 1）
 MELODY_TARGET_REDS = 4   # 旋律刷藍目標：場上紅巨石超過這個數量就用旋律拖紅巨石重骰成藍巨石
-MELODY_COOLDOWN = 9.0    # 旋律交換點數冷卻時間（秒）
+MELODY_COOLDOWN = 10.5   # 旋律交換點數冷卻時間（秒；實戰 LV.1 冷卻 10.0 秒，10.5 秒確保亮白就緒再拖）
 BOULDER_TRIGGER = True   # 藍巨石充滿 → 拖到紅巨石（維持期單紅固定目標）放傷害
 TRIGGER_DRAG_MS = 70      # 巨石觸發拖曳時間（毫秒）：30 FPS 模擬器至少跨 2 幀（45ms 偶爾被吃掉拖曳）
 BOULDER_SAME_PIP_OK = True   # 2026-12-16 實測藍滿2→紅2 不會合成（只觸發＋紅藍換位）
@@ -1196,9 +1196,10 @@ class WaveBossTracker:
                     # 備援：若跳幀錯過左下出生點，或隊友上路王走到共用轉角（0.5s 即可介入，搶在 4500+ 1.0s 前搖前秒王）
                     self.boss_seen = now
                     why = "boss 現身左路"
-                elif (white_zones(img)["exit"] > WHITE_ON
-                      or (z.get("exit", 0) > 600 and not wave_banner(img) and now - self.boss_since >= 2.0)):
-                    # 緊急備援：中途開跑／短暫重連或 300% 高速王已現身出口（血量白字不受淡出橫幅影響；背景差等 2 秒橫幅全消）
+                elif now - self.boss_since >= 2.0 and (
+                        white_zones(img)["exit"] > WHITE_ON
+                        or (z.get("exit", 0) > 600 and not wave_banner(img))):
+                    # 緊急備援：中途開跑／短暫重連或 300% 高速王已現身出口（等滿 2 秒避開開波上波殘怪與橫幅淡出誤觸發）
                     self.boss_seen = now
                     why = "boss 現身出口"
                 elif now - self.boss_since > BOSS_FALLBACK:
@@ -1673,11 +1674,14 @@ def plan_melody_farm(board, allowed_src, ban_dst=(), target_reds=None, avoid_red
                                            abs(board[i][1] - pm), -board[i][1], i))
             return (m, b, f"旋律換星破卡 {label(board[m])} → {label(board[b])}（全紅同星）")
         return None
-    if len(reds) == 0 and len(blues) >= 2:
+    all_reds = [i for i, d in board.items() if kind(d) == "boulder_red"]
+    has_unclear = any(d[0] in ("unknown", "empty", "blocked") for d in board.values())
+    if len(all_reds) == 0 and not has_unclear and len(blues) >= 2:
         cand = [b for b in blues if b not in ban_set and board[b][1] != pm]
         if not cand:
             return None
-        b = min(cand, key=lambda i: (0 if board[i][2] == "blue" else 1, board[i][1], i))
+        b = min(cand, key=lambda i: (0 if board[i][2] == "blue" else 1,
+                                     abs(board[i][1] - pm), -board[i][1], i))
         return (m, b, f"旋律補紅 {label(board[m])} → {label(board[b])}（場上 0 紅）")
     return None
 
@@ -1930,7 +1934,11 @@ class LayoutRunner:
             pending_move = set()
             if self.last_move:
                 la, lb, da, db, lt = self.last_move
-                if (la in fresh and board[la] != da) or (lb in fresh and board[lb] != db):
+                src_changed = la in fresh and board[la] != da
+                dst_changed = lb in fresh and board[lb] != db
+                # 合成／小丑複製成功時來源格 la 必定變化（消失或變身）；不因目標格 lb 短暫閃爍（IX10 跳點數、巨石充能）誤判成功而重複空拖
+                need_src = da[0] == "joker" or (da[0] != "transfer" and kind(da) == kind(db))
+                if src_changed or (not need_src and dst_changed):
                     self.last_move = None
                 elif now - lt > 0.8:
                     # 僅在當幀真的確認至少一格仍未變化才封鎖；若全程被特效遮成 unknown 則直接清掉不誤封

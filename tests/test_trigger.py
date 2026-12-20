@@ -984,8 +984,16 @@ def t_melody_deck_and_farm():
         check("有旋律時 0 紅不觸發 unstick_monocolor 破壞盤面", not B.unstick_monocolor(b0, k0, f0))
         check("0 紅且全藍皆與旋律同星時不空拖", B.plan_melody_farm(b0, {5}) is None)
         b0[9] = ("boulder", 5, "blue")   # 不同星未充滿藍
+        b0[12] = ("boulder", 1, "blue")  # 更低星未充滿藍：應挑最接近 7 星的 5 星藍而非砸成 1 星
         mv0 = B.plan_melody_farm(b0, {5})
-        check("0 紅時旋律優先換不同星未充滿藍（格 9）洗回紅巨石", mv0 is not None and mv0[:2] == (5, 9))
+        check("0 紅時旋律優先換最接近旋律星數的不同星未充滿藍（格 9 勝過 1 星格 12）", mv0 is not None and mv0[:2] == (5, 9))
+        # 5b. 雷射閃光有 unknown 格，或扭曲格（格 10）還有紅巨石時，絕不誤判 0 紅砸毀高星旋律
+        b0_unk = dict(b0)
+        b0_unk[6] = ("unknown", 0, None)
+        check("盤面有 unknown（紅巨石開火閃光）時不誤判 0 紅補紅", B.plan_melody_farm(b0_unk, {5}) is None)
+        b0_wred = dict(b0)
+        b0_wred[10] = ("boulder", 7, "red")
+        check("扭曲格 10 仍有紅巨石時不誤判 0 紅補紅", B.plan_melody_farm(b0_wred, {5}) is None)
 
         # 6. 扭曲格上的錯位旋律（格 0）絕不當刷藍來源（以免吸成 7 星卡死扭曲格）
         bw = {i: ("warp", 7, None) if B.WANT[i] == "warp" else ("boulder", 7, "red") for i in range(15)}
@@ -1187,8 +1195,32 @@ def t_melody_deck_and_farm():
             B.wave_number = lambda im: 45
             wb_44.update_wave(img_noban, 510.8)   # 0.8s 內淡出橫幅不誤觸發
             check("0.8s 內淡出橫幅造成 exit 背景差不誤切 boss_out", not wb_44.boss_out)
+            # 就算白字出口在 0.8s 內有上波殘留小怪（white_zones exit > 30），2 秒前也絕不誤切 boss 現身出口
+            wb_44.update_wave(im_wz, 510.9)
+            check("開波 2 秒內白字 exit（上波殘留小怪）不誤切 boss 現身出口", not wb_44.boss_out)
             wb_44.update_wave(img_noban, 512.1)   # 滿 2.0s 橫幅全消仍為 exit > 600：立刻觸發
-            check("高速王／中途開跑王現身出口（≥2.0s 或白字血量）立刻切 boss_out=True 不空等 15 秒", wb_44.boss_out)
+            check("高速王／中途開跑王現身出口（≥2.0s）立刻切 boss_out=True 不空等 15 秒", wb_44.boss_out)
+
+            # 19. IX10 嚴重綠色故障條紋（>=120）把扭曲判成 unknown 防誤合；輕度駭入（<120）仍維持可辨識讓魔劍／分解清掉
+            import vision
+            w3_tpl = os.path.join(vision.TPL_DIR, "warp_3_0_0.npy")
+            if os.path.exists(w3_tpl):
+                clf_ix = vision.Classifier(names=["boulder", "warp", "melody", "joker", "sword"])
+                cr_ix = np.load(w3_tpl).copy()
+                cr_ix[18:22, 6:46] = [40, 230, 60]   # 4*40 = 160 px 嚴重純綠故障條紋
+                check("IX10 嚴重綠條紋（>=120）使扭曲判成 unknown 防誤判點數亂合成", clf_ix.predict(cr_ix) == ("unknown", 0))
+
+            # 20. 合成失敗但目標格閃爍跳點數（如 IX10 扭曲2↔3）時，因來源格 la 仍未變，last_move 滿 0.8s 正確封鎖目標格不重複空拖
+            lr_m = B.LayoutRunner()
+            lr_m.last_move = (7, 8, ("warp", 2, None), ("warp", 2, None), 600.0)
+            b_m = {i: ("boulder", 7, "red") if B.WANT[i].startswith("boulder") else ("warp", 7, None) for i in range(15)}
+            b_m[7] = ("warp", 2, None)     # 來源格沒變（合成失敗）
+            b_m[8] = ("warp", 3, None)     # 目標格從 2 閃回 3
+            acts_m = []
+            lr_m.step(img_z, None, b_m, set(range(15)), {}, {}, set(), acts_m, 600.9, boss_crit=True,
+                      allow_transfer=False, allow_sword_master=False)
+            check("合成失敗且目標格跳點數時 last_move 不誤判成功，滿 0.8s 正確封鎖目標格 8",
+                  8 in lr_m.banned and lr_m.last_move is None)
         finally:
             B.c.ROWS_Y[:] = old_rows
             B.field, B.path_zones, B.c.drag_cell = old_f, old_pz, old_d
