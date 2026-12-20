@@ -92,10 +92,11 @@ BOSS_KEEP_KNIGHT = 4    # 第 14 回合（騎士前）留 4 顆充滿藍巨石�
 BOSS_KEEP_LATE = 6      # 45 回合後雙 boss（含第 44 回合）：最多留 6 顆（依 total_blues-2 動態封頂：7 藍留 5、8 藍留 6，讓第 1、2 隻王各有 3 發齊射；快漏怪時解除保留）
 BOSS_WARP_RESERVE = 0   # 零延遲出生秒殺：4500+ 回合王前搖僅 1.0 秒、走進圈前就會放技能，不等進圈直接在傳送門露頭當幀並行連發秒掉
 BOSS_WARP_WAIT = 0.0    # 不等進圈（保留常數供調參）
-BOSS_LATE_BURST_CAP = 0 # 45+ 雙王單輪不限發數（0=不截斷）：實戰 51 回合證實王在進格 10 扭曲圈（y=711）前就已放招，
-                        # 圈外單發扣當前血量 57.5%（剩 42.5%），限 3 發只剩 405k 害騎士殘血 77k 轉盤；
-                        # 解除限流由 plan_boulders_all 依不同紅巨石數並行全灌（4 紅並行 4 發、下一幀補 3 發，0.6s 內 7 發秒殺，7 星紅同時涵蓋第 2 隻王）
-BOSS_SHOT_SETTLE = 0.0  # 出生全灌模式不等結算緩衝（保留常數供測試／設定相容）
+BOSS_LATE_BURST_CAP = 2 # 45+ 雙王定頻連射每輪上限 2 發：實戰 103 回合證實高血量王（793m）在格 10 扭曲圈外連吃 6 發仍剩 4.5m，
+                        # 0.3s 梭哈打光全部滿藍會導致進圈時 0 彈斷火 1.7s 被沉默＋騎士翻盤；
+                        # 改每 BOSS_SHOT_SETTLE (0.38s) 射 2 發（0.00/0.38/0.76/1.14/1.52/1.90s），無縫銜接 2.0s 充能，
+                        # 無論 100%–300% 速進扭曲圈（103.5% 秒殺）皆必有 2 發秒掉第 1、2 隻王，且每輪留 2 顆清晰紅不空拖
+BOSS_SHOT_SETTLE = 0.38 # 45+ 雙王兩輪連射間隔（秒）：快漏怪（leaking）與前期（<45 回合）單王不受限制
 KNIGHT_WAVES = (15,)    # 騎士在第幾回合（左上「回合 N」讀得到時用這個，比數 boss 準：中途開跑、出錯重來都不會亂）
 KNIGHT_BOSS_NO = (3,)   # 合作第幾隻 boss 是騎士（第 15 回合；2026-12-16 三場都一樣）
 KNIGHT_HOLD = True      # 騎士 boss（合作第 15 回合）前留著充滿的藍巨石不放，騎士出現再一次全放秒掉
@@ -1189,7 +1190,7 @@ class WaveBossTracker:
                 # 我方左下出生點一露頭就立刻出擊；不因隊友上方私人直路剛出生（我方還打不到）就過早開槍。
                 # 絕不在王還沒出生前只靠扭曲區光圈／橫幅淡出就空放。
                 z = path_zones(img) or {"top": 0, "bottom": 0, "warp": 0, "own_left": 0, "left": 0}
-                if self.boss_seen is None and z.get("bottom", 0) >= BOSS_SPAWN_PX:
+                if self.boss_seen is None and z.get("bottom", 0) >= BOSS_SPAWN_PX and not (self.is_late and wave_banner(img)):
                     self.boss_seen = now
                 why = None
                 if self.boss_seen is not None:
@@ -1291,7 +1292,8 @@ class WaveBossTracker:
         if not on_field:
             self.out_since = None
             if boss_wave and self.boss_out and self.is_late:
-                self.boss_seen = None   # 雙王第 1 隻清掉後重置，讓第 2 隻露頭同樣當幀觸發爆發秒殺
+                self.boss_seen = None       # 雙王第 1 隻清掉後重置，讓第 2 隻露頭同樣當幀觸發
+                self.boss_fired_at = 0.0    # 清場後解除連射節流，隊友王一到轉角立刻零延遲開火
             if single_red and not blue_only and self.anchor_pair is not None:
                 self._resolve_anchor_red(board, fresh, set(), (), (), now, want_wait=False)
         elif boss_wave and self.boss_out and self.boss_seen is None:
@@ -1355,8 +1357,11 @@ class WaveBossTracker:
                         charged = sum(1 for i, d in board.items()
                                       if i not in no_src and d[0] == "boulder" and d[2] == "charged")
                         moves = moves[:min(1, max(0, charged - BOSS_WARP_RESERVE))]
-                if self.is_late and not leaking and BOSS_LATE_BURST_CAP > 0:
-                    moves = moves[:BOSS_LATE_BURST_CAP]
+                if self.is_late and not leaking:
+                    if BOSS_SHOT_SETTLE > 0 and now - self.boss_fired_at < BOSS_SHOT_SETTLE:
+                        moves = []
+                    elif BOSS_LATE_BURST_CAP > 0:
+                        moves = moves[:BOSS_LATE_BURST_CAP]
                 if moves:
                     self.boss_fired_at = now
             elif in_warp or leaking:
