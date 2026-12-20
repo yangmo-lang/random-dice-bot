@@ -83,7 +83,7 @@ MINION_WARP_GAP = 0.5     # 維持期單紅模式：小怪在扭曲內（未快�
 ANCHOR_SETTLE_MAX = 0.45  # 單紅模式觸發後，最多等幾秒讓畫面反映 50% 換位／放電結果（> TRIG_CHECK 0.40）
 BOSS_HOLD_ALL = True    # 每隻 boss 都留：boss 前一回合起留充滿藍巨石，boss 一出生立刻全灌死
 BOSS_LIT_DELTA = 25      # boss 圖示比前一回合亮這麼多 = boss 出場了
-BOSS_SPAWN_PX = 400      # 左下出生區跟背景差這麼多像素 = boss 剛露頭（沒怪 ≤330，剛露頭 ≥840；提前到 400 第一幀搶秒）
+BOSS_SPAWN_PX = 800      # 左下出生區跟背景差這麼多像素 = boss 真正現身可鎖定（傳送門空轉／剛冒頭無敵動畫 330–552 不可提前開火以免前幾發打空，真正現身 ≥864）
 BOSS_WARP_PX = 950       # 扭曲範圍門檻（3 顆 7 星扭曲光圈底噪 ≤667）
 BOSS_GONE_PX = 1500     # boss 出生後左邊路線差異低於這個（加上橫路、出口也沒怪）= boss 沒了
 BOSS_FALLBACK = 15.0     # boss 回合開始幾秒還沒偵測到出場，就當作出來了（練習模式沒有背景圖）
@@ -1324,7 +1324,8 @@ class WaveBossTracker:
                 if waiting:
                     return fired, acts
             moves = plan_boulders_all(board, no_src, blue_only=blue_only, dst_ban=no_dst,
-                                      ban_pairs=ban_pairs, only_red=only_red, soft_ban=self.tw.soft_banned(now))
+                                      ban_pairs=ban_pairs, only_red=only_red, soft_ban=self.tw.soft_banned(now),
+                                      fresh_dst=fresh)
             if hold:
                 if leaking:
                     # boss 前回合怪真的過 x=380 快漏：單輪只放 1 顆清場（7 星紅一發秒 7 隻），絕不一口氣把留給 boss 的 5–7 顆滿藍全放光；
@@ -1403,13 +1404,14 @@ TRIG_FAIL_N = 2      # 連續幾次沒吃到才暫停
 TRIG_BAN = 5.0       # 暫停該配對幾秒（不封整顆紅，縮為 5 秒更快恢復）
 
 
-def plan_boulders_all(board, ban=(), blue_only=False, dst_ban=None, ban_pairs=(), only_red=None, soft_ban=()):
+def plan_boulders_all(board, ban=(), blue_only=False, dst_ban=None, ban_pairs=(), only_red=None, soft_ban=(), fresh_dst=None):
     """所有充滿的藍巨石配對觸發：
     - blue_only=False（標準規則）：各配一顆不同的紅巨石（點數高的紅優先，7 點紅一次打 7 隻）；
       指定 only_red 時只對該單一紅巨石觸發（其餘紅巨石完全不動）。
     - blue_only=True（保留選配）：只配藍巨石。
     ban = 來源封鎖格；dst_ban = 目標封鎖格；ban_pairs = 被暫停的 (來源, 目標) 配對；
-    soft_ban = 最近失敗過 1 次的來源藍格（優先讓其他健康滿藍上陣，快速區分是藍被沉默還是紅被沉默）。"""
+    soft_ban = 最近失敗過 1 次的來源藍格（優先讓其他健康滿藍上陣，快速區分是藍被沉默還是紅被沉默）；
+    fresh_dst = 當幀清晰可見的格子集合（同星數紅巨石優先打確認未換位跳走的紅格，閃光非 fresh 紅格作為次選仍照常連發）。"""
     if dst_ban is None:
         dst_ban = ban
     # 高點數藍巨石充電較快：只放 1 顆時先放高點藍，避免高點藍滿電閒置浪費充能時間；曾失敗 1 次的藍排後
@@ -1439,7 +1441,7 @@ def plan_boulders_all(board, ban=(), blue_only=False, dst_ban=None, ban_pairs=()
         reds = [only_red] if (only_red not in dst_ban and kind(board.get(only_red, ("unknown", 0, None))) == "boulder_red") else []
     else:
         reds = sorted((i for i, d in board.items() if kind(d) == "boulder_red" and i not in dst_ban),
-                      key=lambda i: -board[i][1])
+                      key=lambda i: (-board[i][1], 0 if (fresh_dst is None or i in fresh_dst) else 1, i))
     for b in blues:
         d = board[b]
         ok = [r for r in reds if (b, r) not in ban_pairs and (BOULDER_SAME_PIP_OK or board[r][1] != d[1] or d[1] == 7)]

@@ -118,10 +118,18 @@ def t_boss_instant_burst():
         B.path_zones = lambda im: {"top": 150, "bottom": 100, "warp": 1800, "left": 800, "band": 400, "exit": 200}
         wb.step(img, b, FRESH, {}, now=10.2)
         check("王未出場前不因扭曲區光圈空放", len(drags) == 0 and not wb.boss_out)
-        # 2. 王剛在左下出生點露頭（bottom >= BOSS_SPAWN_PX），不等進扭曲立刻全灌 3 顆
+        # 1b. 左下傳送門剛冒頭無敵／空轉特效（bottom=552 < BOSS_SPAWN_PX=800）→ 不提前把前幾發打空（修 91 回合被獅子吼）
+        B.path_zones = lambda im: {"top": 295, "bottom": 552, "warp": 617, "own_left": 906, "left": 1200, "band": 412, "exit": 176}
+        wb.step(img, b, FRESH, {}, now=10.25)
+        check("傳送門剛冒頭無敵幀（bot=552）不提前把子彈打空", len(drags) == 0 and not wb.boss_out)
+        # 2. 王剛在左下出生點現身（bottom >= BOSS_SPAWN_PX），不等進扭曲立刻全灌 3 顆
         B.path_zones = lambda im: {"top": 180, "bottom": 1300, "warp": 200, "left": 1500, "band": 400, "exit": 200}
         wb.step(img, b, FRESH, {}, now=10.3)
         check("王剛露頭立刻全灌所有充滿巨石", wb.boss_out and [d[0] for d in drags] == [1, 2, 3])
+        # 3. plan_boulders_all 同星紅優先打 fresh（確認未換位跳走）的紅格，非 fresh 閃光紅作為次選
+        b_fr = {0: ("boulder", 7, "red"), 2: ("boulder", 7, "red"), 5: ("boulder", 7, "charged")}
+        m_fr = B.plan_boulders_all(b_fr, fresh_dst={2, 5})
+        check("同星紅巨石優先打當幀清晰（fresh）紅格，避開剛換位格", m_fr and m_fr[0][1] == 2)
     finally:
         B.field, B.c.drag_cell = old_field, old_drag
         B.path_zones, B.card_bonus, B.boss_info, B.wave_banner = old_pz, old_cb, old_bi, old_wb
