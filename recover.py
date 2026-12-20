@@ -80,10 +80,42 @@ class Backend:
         except (OSError, subprocess.SubprocessError):
             return True      # 查不到就當作在跑，免得誤殺
 
+    def _instance_pids(self):
+        """從 ldconsole list2 取得目前 LD_INDEX 對應的 (dnplayer_pid, vbox_pid)。"""
+        pids = []
+        try:
+            out = subprocess.run([c.LDCONSOLE, "list2"], capture_output=True, timeout=10,
+                                 creationflags=c.NOWIN).stdout.decode("utf-8", "replace")
+            for line in out.splitlines():
+                f = line.split(",")
+                if len(f) >= 7 and f[0].strip() == str(c.LD_INDEX):
+                    for col in (5, 6):
+                        s = f[col].strip()
+                        if s.isdigit() and int(s) > 0:
+                            pids.append(int(s))
+        except (OSError, subprocess.SubprocessError):
+            pass
+        return pids
+
     def ld_quit(self):
         self._ld_procs = []
-        subprocess.run([c.LDCONSOLE, "quit", "--index", str(c.LD_INDEX)],
-                       capture_output=True, timeout=60, creationflags=c.NOWIN)
+        pids = self._instance_pids()
+        try:
+            subprocess.run([c.LDCONSOLE, "quit", "--index", str(c.LD_INDEX)],
+                           capture_output=True, timeout=30, creationflags=c.NOWIN)
+        except (OSError, subprocess.SubprocessError):
+            pass
+        # 若 Ld9BoxHeadless 卡在 uCountStall < 100 等強制對話框，ldconsole quit 關不掉 → 補殺該實例殘留 PID
+        if pids:
+            time.sleep(3.0)
+            alive = set(self._instance_pids())
+            for pid in pids:
+                if pid in alive:
+                    try:
+                        subprocess.run(["taskkill", "/F", "/PID", str(pid)],
+                                       capture_output=True, timeout=10, creationflags=c.NOWIN)
+                    except (OSError, subprocess.SubprocessError):
+                        pass
 
     def _fix_ld_window_config(self):
         """雷電 9 透過 ldconsole quit 關機偶爾會把 leidianN.config 的 width/height 寫回 0，導致下次卡在「平板電腦正在啟動...」；
