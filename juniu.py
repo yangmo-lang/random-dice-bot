@@ -420,7 +420,8 @@ def main(argv=None):
                         has_wrong = True
             has_red = any(B.kind(d) == "boulder_red" for d in board.values())
             has_blue = any(d[0] == "boulder" and d[2] in ("blue", "charged") for d in board.values())
-            full = (not has_wrong and has_red and has_blue and len(km) >= B.KEEP_MELODY
+            full = (not has_wrong and has_red and has_blue
+                    and (not B.melody_needed(board) or len(km) >= B.KEEP_MELODY)
                     and all(i in last_ok and now - last_ok[i] <= MAINT_CONFIRM + 2.0 for i in range(15)))
             ok_since = (ok_since or now) if full else None
             if ok_since and now - ok_since >= MAINT_CONFIRM:

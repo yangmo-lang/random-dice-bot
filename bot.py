@@ -47,7 +47,7 @@ TRANSFER_EVERY = 0      # 秒；0 = 不用轉換當增益（會打亂版面）
 KEEP_TRANSFERS = 0       # 留幾顆轉換調整版面：拖到放錯位置的骰子上，把它換到轉換所在的格子
 # 轉換的被動會自己跟較低點數骰子隨機換位，會打亂排好的格子 → 不留，優先合掉或分解
 TRANSFER_RELEASE_AT = 12 # 版面正確格數到這個數就不留轉換，當材料處理掉
-KEEP_MELODY = 0          # 場上永久保留幾顆旋律（任一非扭曲格），用來交換點數刷藍巨石（巨扭（旋律）設 1）
+KEEP_MELODY = 0          # 刷藍途中暫留幾顆旋律（任一非扭曲格），刷到剩 ≤MELODY_TARGET_REDS 紅後自動清掉補成第 12 顆巨石（巨扭（旋律）設 1）
 MELODY_TARGET_REDS = 4   # 旋律刷藍目標：場上紅巨石超過這個數量就用旋律拖紅巨石重骰成藍巨石
 MELODY_COOLDOWN = 10.5   # 旋律交換點數冷卻時間（秒；實戰 LV.1 冷卻 10.0 秒，10.5 秒確保亮白就緒再拖）
 BOULDER_TRIGGER = True   # 藍巨石充滿 → 拖到紅巨石（維持期單紅固定目標）放傷害
@@ -847,9 +847,27 @@ def fits(i, d):
     return kind(d) == want
 
 
-def kept_melodies(board, prefer=()):
-    """永久保留在非扭曲格（不限特定格）的旋律：優先維持已鎖定格（prefer）與高星數（7 星旋律可直接 7↔7 刷紅不掉星）。"""
+def melody_needed(board):
+    """旋律牌組（KEEP_MELODY > 0）目前是否還需要留／找旋律：
+    - 目標：只用旋律把紅巨石刷到 ≤ MELODY_TARGET_REDS（預設 4），一旦 3 扭曲＋至少 11 顆巨石就位、
+      且盤面清晰無 unknown／blocked、紅巨石數為 1..target，就不再留旋律，讓最後 1 格清掉旋律補滿 12 顆巨石。"""
     if KEEP_MELODY <= 0:
+        return False
+    if any(d[0] in ("unknown", "blocked") for d in board.values()):
+        return True
+    want_warps = sum(1 for v in WANT.values() if v == "warp")
+    warps_ok = sum(1 for i, d in board.items() if WANT.get(i) == "warp" and kind(d) == "warp")
+    boulders = [i for i, d in board.items() if WANT.get(i, "").startswith("boulder") and d[0] == "boulder"]
+    reds = [i for i in boulders if kind(board[i]) == "boulder_red"]
+    if warps_ok >= want_warps and len(boulders) >= 11 and 1 <= len(reds) <= MELODY_TARGET_REDS:
+        return False
+    return True
+
+
+def kept_melodies(board, prefer=()):
+    """刷藍期間暫留在非扭曲格（不限特定格）的旋律：優先維持已鎖定格（prefer）與高星數；
+    一旦刷完（melody_needed 為 False）即回傳空集合，交給排版流程清掉旋律並補成第 12 顆巨石。"""
+    if not melody_needed(board):
         return set()
     pref = set(prefer)
     ms = sorted(
@@ -895,9 +913,9 @@ def unstick_monocolor(board, keepers, fodder):
 
 
 def ensure_melody_slot(board, keepers, fodder):
-    """旋律牌組（KEEP_MELODY > 0）防鎖死：15 格全排成 3 扭＋12 巨但場上 0 顆非扭曲格旋律時，
-    釋放 1 顆最低點數多餘紅巨石（紅 ≤2 時才放藍巨石）當材料交給分解重抽，直到抽出旋律為止。"""
-    if KEEP_MELODY <= 0 or fodder or len(keepers) < 15 or len(kept_melodies(board)) >= KEEP_MELODY:
+    """旋律牌組（KEEP_MELODY > 0）防鎖死：15 格全排成 3 扭＋12 巨、紅巨石仍超過目標（melody_needed=True）但場上 0 顆旋律時，
+    釋放 1 顆最低點數多餘紅巨石（紅 ≤2 時才放藍巨石）當材料交給分解重抽；若已達成 1..target 紅則不動盤面。"""
+    if not melody_needed(board) or fodder or len(keepers) < 15 or len(kept_melodies(board)) >= KEEP_MELODY:
         return False
     reds = [i for i, d in board.items() if kind(d) == "boulder_red"]
     blues = [i for i, d in board.items() if d[0] == "boulder" and d[2] in ("blue", "charged")]
@@ -1472,7 +1490,7 @@ def plan_joker(board, fodder, need, ban=(), allow_copy_melody=True):
         key=lambda j: (0 if j in PRIORITY_CELLS else 1, -board[j][1]),
     )
     red_n = sum(1 for d in board.values() if kind(d) == "boulder_red")
-    need_melody = (allow_copy_melody and KEEP_MELODY > 0
+    need_melody = (allow_copy_melody and melody_needed(board)
                    and len(kept_melodies(board)) < KEEP_MELODY
                    and not any(d[0] == "unknown" for d in board.values()))
     for j in jokers:
@@ -2170,7 +2188,7 @@ def main():
         boss_crit = wb.boss_critical()
         if STOP_WHEN_DONE and not args.dry:
             km = kept_melodies(board)
-            full = (len(km) >= KEEP_MELODY
+            full = ((not melody_needed(board) or len(km) >= KEEP_MELODY)
                     and all(i in fresh and (fits(i, board[i]) or i in km) for i in range(15)))
             done_since = (done_since or now) if full else None
             if done_since and now - done_since >= STOP_CONFIRM:

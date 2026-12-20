@@ -1102,9 +1102,37 @@ def t_melody_deck_and_farm():
             bnm[idx] = ("boulder", 7, "red")
         bnm[8] = ("boulder", 2, "red")
         knm, fnm, _ = B.split_board(bnm)
-        check("滿盤 0 旋律時 ensure_melody_slot 釋放最低星紅巨石（格 8）",
+        check("滿盤 0 旋律且紅 >4 時 ensure_melody_slot 釋放最低星紅巨石（格 8）",
               B.ensure_melody_slot(bnm, knm, fnm) and fnm == {8} and len(knm) == 14)
         check("釋放格 8 後 pick_decompose 立即分解以重抽旋律", B.pick_decompose(bnm, fnm, knm, fnm) == 8)
+
+        # 8b. 刷藍達標（3 扭曲＋11 巨石＋1 旋律，紅 ≤4）後不留旋律：清掉旋律補滿 12 巨石（0 旋律）
+        bdone = {i: ("warp", 7, None) if B.WANT[i] == "warp" else ("boulder", 7, "blue") for i in range(15)}
+        for idx in (1, 4, 7, 8):
+            bdone[idx] = ("boulder", 7, "red")
+        bdone[14] = ("melody", 7, None)
+        k_dn, f_dn, _ = B.split_board(bdone)
+        check("紅 ≤4 且 3 扭曲＋11 巨石就位後不再留旋律（melody_needed=False、旋律進 fodder）",
+              not B.melody_needed(bdone) and B.kept_melodies(bdone) == set() and f_dn == {14})
+        check("不再留旋律後 pick_decompose 立即分解旋律補第 12 顆巨石", B.pick_decompose(bdone, f_dn, k_dn, f_dn) == 14)
+        # 盤面有 unknown（例如 5 紅其中 1 紅閃光變 unknown）時保守維持 melody_needed=True，不誤清旋律
+        bdone_u = dict(bdone)
+        bdone_u[2] = ("unknown", 0, None)
+        check("盤面有 unknown 閃光時不提早清掉旋律", B.melody_needed(bdone_u) and B.kept_melodies(bdone_u) == {14})
+        # 補滿 3 扭曲＋12 巨石（4 紅 8 藍、0 旋律）→ melody_needed=False、ensure_melody_slot 不拆盤
+        b12 = dict(bdone)
+        b12[14] = ("boulder", 7, "blue")
+        k12, f12, _ = B.split_board(b12)
+        check("3 扭曲＋12 巨石（4 紅 8 藍、0 旋律）達成最終版面，ensure_melody_slot 不拆盤",
+              not B.melody_needed(b12) and len(k12) == 15 and not B.ensure_melody_slot(b12, k12, f12))
+        # 3 扭曲＋11 巨石（4 紅 7 藍）＋1 小丑（已達 ≤4 紅）→ 小丑直接複製藍巨石、不複製旋律
+        bj_dn = dict(bdone)
+        bj_dn[14] = ("joker", 7, None)
+        bj_dn[0] = ("warp", 7, None)
+        _, _, need_dn = B.split_board(bj_dn)
+        mv_dn = B.plan_joker(bj_dn, {14}, need_dn)
+        check("已達 ≤4 紅時小丑複製藍巨石補第 12 顆巨石（不複製旋律）",
+              mv_dn is not None and B.kind(bj_dn[mv_dn[1]]) == "boulder_blue")
 
         # 9. 45+ 回合偶數 pre 波時 boss_critical() 為 False（不鎖死旋律刷藍／魔劍／分解／Watchdog）；
         #    45+ 雙王波全程（含第 1／2 隻王間隔）保持 True；前期單王波清完後恢復 False
