@@ -72,7 +72,7 @@ def t_boss_gone_zones():
         return
     zb, za = B.path_zones(load(before)), B.path_zones(load(after))
     check("boss 還在時左路高於 BOSS_GONE_PX", zb["left"] >= B.BOSS_GONE_PX, str(zb))
-    check("boss 被打掉後整條路低於門檻", za["left"] < B.BOSS_GONE_PX and za["band"] < 400 and za["exit"] < 600, str(za))
+    check("boss 被打掉後整條路低於門檻", za["left"] < B.BOSS_GONE_PX and za["band"] < B.BAND_ON_PX and za["exit"] < 600, str(za))
 
 
 def t_boss_in_warp_fast():

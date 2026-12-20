@@ -73,6 +73,7 @@ TICK = 0.5
 TRIGGER_COOLDOWN = 1.0  # 同一顆藍巨石觸發後幾秒內不再當來源（誤判充電時防狂拖）
 BOSS_TRIGGER_COOLDOWN = 0.45  # Boss 全灌期間縮短來源冷卻（需 > TRIG_CHECK=0.40，確保沉默偵測不會被覆蓋）
 MINION_WARP_PX = 950     # 扭曲範圍那段路跟背景差這麼多 = 有小怪在範圍內（3 顆 7 星扭曲光圈底噪約 600–670，門檻須高於底噪）
+BAND_ON_PX = 750         # 中間共用橫路跟背景差這麼多 = 有怪（格 0＋格 3 皆為 7 星扭曲時空路光圈底噪 411–429、雷射／傷害浮字殘影最高 590）
 MINION_WAIT_WARP = 5.0   # 有怪但還沒進扭曲範圍：先留著等它進範圍（範圍內 180% 秒殺、範圍外常打不死），
                          # 等這麼久還沒進才每 MINION_TRIGGER_GAP 秒放一顆。2026-12-18 mon4：這種狀態平均 2.3 秒、9 成 ≤5 秒，
                          # 46/55 次接著就進範圍
@@ -764,7 +765,7 @@ WHITE_ON = 30      # 血量數字白點超過這個 = 有怪（2026-12-16 實測
 
 def field(img, need_leaking=True):
     """場上怪物狀況：回傳 (有怪, 有怪在扭曲範圍, 有怪快到出口)。
-    合作模式只看我方打得到的路線（下路＋共用轉角 y365–800＋橫路／出口），不因隊友上方私人直路（y<365）空放巨石；
+    合作模式只看我方打得到的路線（下路＋共用轉角 y410–800＋橫路／出口），不因隊友上方私人直路（y<410）空放巨石；
     背景相減（大隻、boss 準）或 血量白字（小隻小怪也抓得到）任一個有就算。
     need_leaking=False 時，只要白字已確認怪在扭曲範圍或出口段就直接返回，免算 path_zones 省 CPU。
     練習模式沒有背景圖，只看白字。"""
@@ -781,10 +782,10 @@ def field(img, need_leaking=True):
         m = w["own_left"] + w["band"] + w["exit"] > WHITE_ON
         return m, m, False
     own_left = z.get("own_left", z["left"])
-    on = (own_left > 1200 or z.get("bottom", 0) >= BOSS_SPAWN_PX or z["band"] > 400 or z["exit"] > 600
-          or w["own_left"] + w["band"] + w["exit"] > WHITE_ON)
     in_warp = z["warp"] > MINION_WARP_PX or w_warp
     leaking = z["exit"] > 600 or w_exit
+    on = (own_left > 1200 or z.get("bottom", 0) >= BOSS_SPAWN_PX or z["band"] > BAND_ON_PX or leaking
+          or in_warp or w["own_left"] + w["band"] + w["exit"] > WHITE_ON)
     return on, in_warp, leaking
 
 

@@ -626,7 +626,20 @@ def t_coop_flow_fixes():
         B.white_zones = lambda im: {"left": 250, "own_left": 0, "warp": 0, "band": 0, "exit": 0}
         B.path_zones = lambda im: {"top": 4000, "bottom": 100, "warp": 650, "own_left": 700, "left": 5500, "band": 200, "exit": 100}
         check("只有隊友上方路線有怪時 field 不判場上有怪", B.field(img)[0] is False)
+        # 1a-2. 格 0＋格 3 皆為 7 星扭曲時空路光圈底噪（band=423）與雷射／浮字殘影（band=590, warp=943）→ 仍判無怪（修 45 回合對空亂丟）
+        B.white_zones = lambda im: {"left": 7, "own_left": 7, "warp": 0, "band": 0, "exit": 2}
+        B.path_zones = lambda im: {"top": 8007, "bottom": 85, "warp": 628, "own_left": 471, "left": 8500, "band": 423, "exit": 214}
+        check("3 顆 7 星扭曲光圈 band 底噪（423）不誤判場上有怪", B.field(img) == (False, False, False))
+        B.path_zones = lambda im: {"top": 476, "bottom": 313, "warp": 943, "own_left": 679, "left": 1400, "band": 590, "exit": 173}
+        check("王死亡雷射／傷害浮字殘影（band=590, warp=943）不誤判場上有怪", B.field(img) == (False, False, False))
+        # 1a-3. 隊友王剛踏進共用轉角（y=410–434：warp>950，但 own_left 與 band 還沒破門檻）→ 立刻判有怪且在扭曲內
+        B.path_zones = lambda im: {"top": 128, "bottom": 91, "warp": 2287, "own_left": 665, "left": 2400, "band": 442, "exit": 171}
+        check("隊友王剛進共用轉角（warp>MINION_WARP_PX）立刻判有怪不漏秒", B.field(img) == (True, True, False))
+        # 1a-4. 怪真正進入共用橫路（band>BAND_ON_PX 或 band 白字>30）→ 立刻判有怪
+        B.path_zones = lambda im: {"top": 167, "bottom": 57, "warp": 620, "own_left": 450, "left": 600, "band": 1056, "exit": 192}
+        check("怪進入共用橫路（band>BAND_ON_PX）立刻判有怪", B.field(img)[0] is True)
         # 一進共用轉角／下路（own_left > 1200 或 own_left 白字 > 30）→ 立刻判有怪
+        B.path_zones = lambda im: {"top": 4000, "bottom": 100, "warp": 650, "own_left": 700, "left": 5500, "band": 200, "exit": 100}
         B.white_zones = lambda im: {"left": 120, "own_left": 110, "warp": 0, "band": 0, "exit": 0}
         check("怪進共用轉角／我方路線時 field 立刻判有怪", B.field(img)[0] is True)
 
