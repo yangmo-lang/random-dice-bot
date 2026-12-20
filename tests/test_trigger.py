@@ -433,8 +433,7 @@ def t_wave111_and_boss_warp_reserve():
         wb.update_wave(img, 27.0)
         check("4501 回合（x5 倍率奇數波 +30）立刻切換 boss", wb.wave_state == "boss" and not wb.boss_out)
 
-        # 4. 45+ 雙王定頻連射：傳送門一露頭立刻先射 BOSS_LATE_BURST_CAP (2) 發，留彈於 BOSS_SHOT_SETTLE (0.38s) 後續射，
-        # 避免在格 10 扭曲圈外 0.3s 梭哈打光全部滿藍導致進圈時 0 彈斷火（修 103 回合 793m 沉默＋騎士翻盤）
+        # 4. 45+ 雙王永續定頻連射：每 BOSS_SHOT_SETTLE (0.35s) 射 1 發，6 顆藍 × 0.35s = 2.10s > 2.0s 充能，永遠不斷火
         old_rows = list(B.c.ROWS_Y)
         B.c.force_layout("coop")
         try:
@@ -445,14 +444,14 @@ def t_wave111_and_boss_warp_reserve():
             B.path_zones = lambda im: {"top": 100, "bottom": 2500, "warp": 650, "left": 2600, "band": 100, "exit": 100}
             B.field = lambda im, **k: (True, False, False)
             wb.trigger_boulders(img, b, FRESH, {}, 30.05, hold=False, boss_wave=True, keep=4)
-            check("45+ 王剛露頭第 1 輪先射 2 發（保留後續進圈彈藥不斷火）",
-                  B.BOSS_LATE_BURST_CAP == 2 and len(drags) == 2)
+            check("45+ 王剛露頭第 1 輪先射 1 發（永續定頻不斷火）",
+                  B.BOSS_LATE_BURST_CAP == 1 and len(drags) == 1)
             # 0.15s 後仍在 BOSS_SHOT_SETTLE 內：暫停出招留彈
             wb.trigger_boulders(img, b, FRESH, {}, 30.20, hold=False, boss_wave=True, keep=4)
-            check("連射間隔內（0.15s < BOSS_SHOT_SETTLE）暫時保留剩餘滿藍", len(drags) == 2)
-            # 0.40s 後達 BOSS_SHOT_SETTLE：立刻補射下 2 發（進扭曲圈秒王）
-            wb.trigger_boulders(img, b, FRESH, {}, 30.45, hold=False, boss_wave=True, keep=4)
-            check("滿 BOSS_SHOT_SETTLE 後立刻補射第 2 輪 2 發（進圈零斷火）", len(drags) == 4)
+            check("連射間隔內（0.15s < BOSS_SHOT_SETTLE）暫時保留剩餘滿藍", len(drags) == 1)
+            # 0.35s 後達 BOSS_SHOT_SETTLE：立刻補射下 1 發（進扭曲圈秒王）
+            wb.trigger_boulders(img, b, FRESH, {}, 30.41, hold=False, boss_wave=True, keep=4)
+            check("滿 BOSS_SHOT_SETTLE 後立刻補射第 2 輪 1 發（進圈零斷火）", len(drags) == 2)
         finally:
             B.c.ROWS_Y[:] = old_rows
     finally:
@@ -777,34 +776,33 @@ def t_boss_parallel_burst_and_double_boss_reset():
         for i in range(6, 12):
             b[i] = ("boulder", 7, "red")
 
-        # 1. 45+ 雙王：定頻連射每輪 2 發（打在不同紅巨石上），保留 4 顆滿藍於 0.38s 後續射
+        # 1. 45+ 雙王：永續定頻連射每 0.35s 射 1 發，6 顆藍可無縫銜接 2.0s 充能不斷火
         wb = B.WaveBossTracker()
         wb.is_late, wb.wave_state, wb.boss_out, wb.boss_seen = True, "boss", True, 10.0
         B.field = lambda im, **k: (True, True, False)
         B.path_zones = lambda im: {"top": 100, "bottom": 1800, "warp": 1000, "own_left": 2500, "left": 2600, "band": 100, "exit": 100}
         wb.trigger_boulders(img, b, FRESH, {}, 10.4, hold=False, boss_wave=True, keep=4, single_red=False)
-        check("45+ 雙王定頻連射第 1 輪射 2 發（不一次打光全部滿藍）", B.BOSS_LATE_BURST_CAP == 2 and len(drags) == 2)
-        check("並行連發打在不同紅巨石上（不卡單紅等待）", len({r for _, r in drags}) == 2)
-        # 0.2s 後未滿 BOSS_SHOT_SETTLE → 暫留彈；0.4s 後滿 BOSS_SHOT_SETTLE → 續射下 2 發
+        check("45+ 雙王永續定頻第 1 輪射 1 發（6 藍可連續打滿 2.1s 不斷火）", B.BOSS_LATE_BURST_CAP == 1 and len(drags) == 1)
+        # 0.2s 後未滿 BOSS_SHOT_SETTLE → 暫留彈；0.36s 後滿 BOSS_SHOT_SETTLE → 續射下 1 發
         wb.trigger_boulders(img, b, FRESH, {}, 10.6, hold=False, boss_wave=True, keep=4, single_red=False)
-        check("未滿 BOSS_SHOT_SETTLE 不續射（留彈等王進扭曲圈）", len(drags) == 2)
-        wb.trigger_boulders(img, b, FRESH, {}, 10.8, hold=False, boss_wave=True, keep=4, single_red=False)
-        check("滿 BOSS_SHOT_SETTLE 立刻續射下 2 發", len(drags) == 4)
+        check("未滿 BOSS_SHOT_SETTLE 不續射（留彈等王進扭曲圈）", len(drags) == 1)
+        wb.trigger_boulders(img, b, FRESH, {}, 10.76, hold=False, boss_wave=True, keep=4, single_red=False)
+        check("滿 BOSS_SHOT_SETTLE 立刻續射下 1 發", len(drags) == 2)
 
         # 2. 第 1 隻死掉（on_field=False）→ boss_seen 與 boss_fired_at 皆重置
         B.field = lambda im, **k: (False, False, False)
         wb.trigger_boulders(img, b, FRESH, {}, 10.9, hold=False, boss_wave=True, keep=4, single_red=False)
         check("雙王清場後重置 boss_seen 與 boss_fired_at", wb.boss_seen is None and wb.boss_fired_at == 0.0)
 
-        # 第 2 隻／隊友王一露頭（即使距上次開火僅 0.2s），因清場已重置 boss_fired_at → 零延遲立刻連發 2 發
+        # 第 2 隻／隊友王一露頭（即使距上次開火僅 0.24s），因清場已重置 boss_fired_at → 零延遲立刻開火
         drags.clear()
         for i in range(3):
             b[i] = ("boulder", 7, "blue")
         B.field = lambda im, **k: (True, False, False)
         B.path_zones = lambda im: {"top": 100, "bottom": 1200, "warp": 650, "own_left": 1400, "left": 1500, "band": 100, "exit": 100}
         wb.trigger_boulders(img, b, FRESH, {}, 11.0, hold=False, boss_wave=True, keep=4, single_red=False)
-        check("清場後第 2 隻／隊友王一露頭立刻零延遲射 2 發",
-              wb.boss_seen == 11.0 and len(drags) == 2 and {src for src, _ in drags}.issubset({3, 4, 5}))
+        check("清場後第 2 隻／隊友王一露頭立刻零延遲射 1 發",
+              wb.boss_seen == 11.0 and len(drags) == 1 and drags[0][0] in {3, 4, 5})
 
         # 2b. 快漏怪（leaking=True）時突破 2 發上限與 0.38s 間隔，立刻全灌保命
         drags.clear()
@@ -1155,8 +1153,8 @@ def t_melody_deck_and_farm():
             wb_em.trigger_boulders(img_z, b_em, FRESH, {}, 100.05, hold=False, boss_wave=False, keep=2, single_red=True)
             check("單紅維持期出口漏怪立刻破 anchor 等待並多紅並行全灌保命（3 發）", len(drags_em) == 3)
 
-            # 12. 45+ 雙王在傳送門剛露頭（warp=373）改採定頻 2 發連射（0.00/0.38/0.76s）：
-            # 確保 103 回合 5 紅 6 滿藍場景絕不在圈外 0.3s 梭哈打光，留彈在王進格 10 扭曲圈時一發秒殺
+            # 12. 45+ 雙王改採永續定頻 1 發連射（每 0.35s 1 發）：
+            # 103 回合 5 紅 6 藍從 0.05s→1.85s 連續 6 發不斷火，2.10s 時第 1 顆藍已充完電無縫接續
             drags_em.clear()
             B.field = lambda im, **k: (True, False, False)
             B.path_zones = lambda im: {"top": 3000, "bottom": 3150, "warp": 373, "own_left": 3260, "left": 7000, "band": 400, "exit": 200}
@@ -1168,8 +1166,8 @@ def t_melody_deck_and_farm():
             for i in (7, 12, 14):
                 b_l7[i] = ("boulder", 7, "red")
             wb_l7.trigger_boulders(img_z, b_l7, FRESH, {}, 200.05, hold=False, boss_wave=True, keep=4, single_red=False)
-            check("45+ 雙王傳送門露頭當幀先射 2 發（保留後續進圈彈藥）", len(drags_em) == 2)
-            # 模擬 103 回合 5 紅 6 滿藍場景：0.05s 射 2 發 → 0.45s 射 2 發 → 0.85s（進圈）仍有最後 2 發秒王不斷火
+            check("45+ 雙王傳送門露頭當幀先射 1 發（永續定頻不斷火）", len(drags_em) == 1)
+            # 模擬 103 回合 5 紅 6 滿藍場景：每 0.36s 射 1 發，連續覆蓋 0.05–1.85s（接上 2.0s 充能零斷火）
             drags_w103 = []
             B.c.drag_cell = lambda a, b_, ms=250: drags_w103.append((a, b_))
             wb_w103 = B.WaveBossTracker()
@@ -1179,14 +1177,13 @@ def t_melody_deck_and_farm():
                 b_w103[i] = ("boulder", 7, "charged")
             for i in (4, 5, 8, 11, 12):
                 b_w103[i] = ("boulder", 7, "red")
-            wb_w103.trigger_boulders(img_z, b_w103, FRESH, {}, 210.05, hold=False, boss_wave=True, keep=6, single_red=False)
-            for s, _ in drags_w103:
-                b_w103[s] = ("boulder", 7, "blue")
-            wb_w103.trigger_boulders(img_z, b_w103, FRESH, {}, 210.45, hold=False, boss_wave=True, keep=6, single_red=False)
-            for s, _ in drags_w103[2:]:
-                b_w103[s] = ("boulder", 7, "blue")
-            wb_w103.trigger_boulders(img_z, b_w103, FRESH, {}, 210.85, hold=False, boss_wave=True, keep=6, single_red=False)
-            check("103 回合 5 紅 6 滿藍定頻 3 輪各 2 發（0.85s 進圈時仍有滿藍秒王不斷火）", len(drags_w103) == 6)
+            for k in range(6):
+                t_k = 210.05 + k * 0.36
+                prev_n = len(drags_w103)
+                wb_w103.trigger_boulders(img_z, b_w103, FRESH, {}, t_k, hold=False, boss_wave=True, keep=6, single_red=False)
+                for s, _ in drags_w103[prev_n:]:
+                    b_w103[s] = ("boulder", 7, "blue")
+            check("103 回合 5 紅 6 滿藍每 0.36s 射 1 發連續覆蓋 1.85s（銜接 2.0s 充能零斷火）", len(drags_w103) == 6)
             B.c.drag_cell = lambda a, b_, ms=250: drags_em.append((a, b_))
             # 第 1 隻在 0.33s 秒殺完畢，0.38s (<0.5s) 場上已空：絕不再對空場多灌 3 發浪費第 2 隻彈藥！
             drags_em.clear()
