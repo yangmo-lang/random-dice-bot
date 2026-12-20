@@ -356,18 +356,21 @@ def test_sword_menu_false_positive_no_infinite_loop():
 
 
 def test_melody_maint_entry_and_farm():
-    """巨扭（旋律）牌組：3 扭＋1 旋律＋11 巨石（6 紅 5 藍）能順利進入維持期，並在維持期內自動用旋律把紅巨石刷成藍巨石。"""
+    """巨扭（旋律）牌組：
+    1. 3 扭＋1 旋律＋11 巨石（7 紅 4 藍，紅 >6）能進維持期並自動用旋律刷藍；
+    2. 0 旋律且紅 >6（7 紅 5 藍）不進維持期（須先清紅抽旋律）；
+    3. 0 旋律且達標 6 紅 6 藍（≤6 紅）直接進維持期（刷完不留旋律）。"""
     B.apply_deck("巨扭（旋律）")
     old_det = B.detect_juniu_deck
     B.detect_juniu_deck = lambda img: None   # 測試畫面借用 mon4（轉換圖示），停用自動切換以免切回巨扭
     try:
         def f(n, b):
-            # 格 5 放 7 星旋律，格 1/4/7/8/12/13 放 6 顆紅巨石（>4 紅目標，其中格 13 為 6 星不同點），其餘巨石格為藍
+            # 格 5 放 7 星旋律，格 1/2/4/7/8/12/13 放 7 顆紅巨石（>6 紅目標，其中格 13 為 6 星不同點），其餘巨石格為藍
             b[5] = ("melody", 7, None)
             for i in BOULDERS:
                 if i != 5:
                     pip = 6 if i == 13 else 7
-                    b[i] = ("boulder", pip, "red" if i in (1, 4, 7, 8, 12, 13) else "blue")
+                    b[i] = ("boulder", pip, "red" if i in (1, 2, 4, 7, 8, 12, 13) else "blue")
         lines, log = run(Script(f), 25)
         assert find(lines, "版面排好，進入維持期"), lines
         assert not find(lines, "版面跑掉"), lines
@@ -378,9 +381,19 @@ def test_melody_maint_entry_and_farm():
         assert 1 <= len(mel_drags) <= 3, mel_drags
         assert all(e[1][1] == 13 for e in mel_drags), mel_drags
 
-        # 0 旋律（3 扭＋12 巨）絕不進入維持期，避免永久卡死沒旋律刷藍
-        lines0, _ = run(Script(lambda n, b: None), 10)
-        assert not find(lines0, "版面排好，進入維持期"), lines0
+        # 0 旋律且紅 >6（7 紅 5 藍）不進維持期
+        def f_7r(n, b):
+            for i in BOULDERS:
+                b[i] = ("boulder", 7, "red" if i in (1, 2, 4, 7, 8, 12, 13) else "blue")
+        lines7, _ = run(Script(f_7r), 10)
+        assert not find(lines7, "版面排好，進入維持期"), lines7
+
+        # 0 旋律且達標 6 紅 6 藍（≤6 紅）直接進入維持期
+        def f_66(n, b):
+            for i in BOULDERS:
+                b[i] = ("boulder", 7, "red" if i in (1, 2, 4, 7, 8, 12) else "blue")
+        lines66, _ = run(Script(f_66), 10)
+        assert find(lines66, "版面排好，進入維持期"), lines66
     finally:
         B.detect_juniu_deck = old_det
         B.apply_deck("巨扭")
