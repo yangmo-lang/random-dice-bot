@@ -1454,16 +1454,19 @@ def plan_boulders_all(board, ban=(), blue_only=False, dst_ban=None, ban_pairs=()
     return moves
 
 
-def plan_joker(board, fodder, need, ban=()):
+def plan_joker(board, fodder, need, ban=(), allow_copy_melody=True):
     """小丑複製成「自己這格」要的骰子（同點數才複製得到）；優先處理 PRIORITY_CELLS 與高點數小丑。
     只從傳入的 fodder 挑小丑（配合外層連續 ≥2 幀＋當幀清晰可見防護，避免單幀誤讀把排好骰子拖去誤合成）。
-    巨石格自動平衡紅藍：場上紅巨石 <2 顆時先補紅，已有 ≥2 顆紅時優先複製藍巨石（加速充能與輸出）。"""
+    巨石格自動平衡紅藍：場上紅巨石 <2 顆時先補紅，已有 ≥2 顆紅時優先複製藍巨石（加速充能與輸出）。
+    旋律冷卻期（allow_copy_melody=False）或盤面有 unknown 時不補複製旋律，避免既有旋律暗灰冷卻暫變 unknown 被誤判 0 旋律而重複複製。"""
     jokers = sorted(
         (j for j in fodder if board[j][0] == "joker" and j in need and j not in ban),
         key=lambda j: (0 if j in PRIORITY_CELLS else 1, -board[j][1]),
     )
     red_n = sum(1 for d in board.values() if kind(d) == "boulder_red")
-    need_melody = KEEP_MELODY > 0 and len(kept_melodies(board)) < KEEP_MELODY
+    need_melody = (allow_copy_melody and KEEP_MELODY > 0
+                   and len(kept_melodies(board)) < KEEP_MELODY
+                   and not any(d[0] == "unknown" for d in board.values()))
     for j in jokers:
         dj = board[j]
         want = need[j]
@@ -1765,6 +1768,26 @@ def show(board):
         " ".join(label(board[r * 5 + col]).ljust(4, "　") for col in range(5)) for r in range(3))
 
 
+def detect_juniu_deck(img):
+    """從下方牌組欄第 3 格（UPGRADE_X[2]）自動辨識遊戲實際帶的是「巨扭（旋律）」還是「巨扭（轉換）」。
+    實測：轉換按鈕（亮／暗）warm=1281–2102、pink=372–1114；旋律按鈕為銀白五線譜 warm≤100、pink≤28。
+    畫面過暗或無法確定時回傳 None（維持原牌組）。"""
+    if img is None or getattr(img, "ndim", 0) < 3 or img.shape[0] < 920 or img.shape[1] < 310:
+        return None
+    x2 = c.UPGRADE_X[2]
+    patch = img[840:915, x2 - 32:x2 + 32, :3].astype(np.int16)
+    if float(patch.mean()) < 60:
+        return None
+    r, g, b = patch[:, :, 0], patch[:, :, 1], patch[:, :, 2]
+    warm = int((r > g + 25).sum())
+    pink = int(((r > g + 35) & (r > 150)).sum())
+    if warm >= 700 and pink >= 200:
+        return "巨扭"
+    if warm <= 250 and pink <= 80 and abs(float(r.mean() - g.mean())) <= 18 and float(b.mean() - r.mean()) >= -10:
+        return "巨扭（旋律）"
+    return None
+
+
 def sync_coop_layout(img, wb):
     """非鎖定合作模式下依畫面更新盤面座標，有切換時回傳 True。"""
     mode_before = list(c.ROWS_Y)
@@ -1969,7 +1992,7 @@ class LayoutRunner:
             merge_skip = kept_swords(board, keepers, fodder) | (kept_transfers(board, keepers) if allow_transfer else set())
             move = (move
                     or (plan_transfer_layout(board, sure_usable, keepers) if allow_transfer else None)
-                    or plan_joker(board, sure_usable, need, joker_ban)
+                    or plan_joker(board, sure_usable, need, joker_ban, allow_copy_melody=(now >= self.melody_wait))
                     or (plan_merge(board, sure_usable - merge_skip) if (not has_empty or can_summon) else None))
             if (not move or move[2].startswith("巨石觸發")) and not has_empty:
                 move = plan_unstuck(board, keepers, sure_usable, fodder) or move
@@ -2065,6 +2088,12 @@ def main():
             layout_init = True
             c.force_layout("practice" if restart_practice.screen_state(img) == "practice" else "coop")
             print(f"盤面座標：{'練習' if c.ROWS_Y == c.ROWS_Y_PRACTICE else '合作'} {c.ROWS_Y}", flush=True)
+            if DECK_NAME in ("巨扭", "巨扭（旋律）"):
+                det = detect_juniu_deck(img)
+                if det and det != DECK_NAME:
+                    apply_deck(det)
+                    clf = Classifier(names=DICE)
+                    print(f"偵測到下方牌組為「{DECK_NAME}」，自動切換牌組與模板", flush=True)
         if battle_now:
             sword_close_n = 0
         else:

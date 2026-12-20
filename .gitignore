@@ -13,3 +13,4 @@ templates/.cache_*.npz
 __pycache__/
 *.pyc
 .claude/
+.launcher_state.json

@@ -934,13 +934,30 @@ def t_melody_deck_and_farm():
               B.kept_melodies({**b, 14: ("melody", 7, None)}, prefer={14}) == {14})
         check("格 6 旋律進 keepers 受保護；格 0 與多餘格 5 旋律在 fodder", 6 in k and 0 in f and 5 in f)
 
-        # 2. 場上無非扭曲格旋律時，非扭曲格同點小丑優先複製扭曲格上的旋律
+        # 2. 場上無非扭曲格旋律時，非扭曲格同點小丑優先複製扭曲格上的旋律；冷卻期或盤面有 unknown 時不重複複製
         bj = {i: ("warp", 3, None) if B.WANT[i] == "warp" else ("boulder", 3, "red") for i in range(15)}
         bj[0] = ("melody", 3, None)
         bj[5] = ("joker", 3, None)
         _, _, need_j = B.split_board(bj)
         mv_j = B.plan_joker(bj, {5}, need_j)
         check("場上缺非扭曲格旋律時，小丑優先複製旋律進非扭曲格", mv_j is not None and mv_j[:2] == (5, 0))
+        mv_j_cd = B.plan_joker(bj, {5}, need_j, allow_copy_melody=False)
+        check("旋律冷卻期（allow_copy_melody=False）小丑不額外複製旋律（改複製巨石）", mv_j_cd is not None and mv_j_cd[1] != 0)
+        bj_unk = dict(bj)
+        bj_unk[4] = ("unknown", 0, None)
+        mv_j_unk = B.plan_joker(bj_unk, {5}, need_j)
+        check("盤面有 unknown（可能是冷卻中的既有旋律）時小丑不額外複製旋律", mv_j_unk is not None and mv_j_unk[1] != 0)
+
+        # 2b. detect_juniu_deck 自動辨識下方第 3 格圖示：黑圖 None、銀白旋律、桃紅轉換
+        import numpy as np
+        im_blk = np.zeros((960, 540, 3), np.uint8)
+        check("detect_juniu_deck 全黑畫面安全回傳 None", B.detect_juniu_deck(im_blk) is None)
+        im_mel = np.zeros((960, 540, 3), np.uint8)
+        im_mel[840:915, 238:302] = [185, 193, 198]
+        check("detect_juniu_deck 銀白旋律按鈕正確判成「巨扭（旋律）」", B.detect_juniu_deck(im_mel) == "巨扭（旋律）")
+        im_trf = np.zeros((960, 540, 3), np.uint8)
+        im_trf[840:915, 238:302] = [200, 120, 195]
+        check("detect_juniu_deck 桃紅轉換按鈕正確判成「巨扭」", B.detect_juniu_deck(im_trf) == "巨扭")
 
         # 3. 刷藍邏輯：場上 6 紅（>4）時絕不拖同星（7↔7 遊戲無效），改挑最接近旋律星數的不同星高星紅（如紅 6／紅 5）
         bf = {i: ("warp", 7, None) if B.WANT[i] == "warp" else ("boulder", 7, "blue") for i in range(15)}

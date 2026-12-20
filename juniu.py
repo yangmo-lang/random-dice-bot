@@ -260,6 +260,13 @@ def main(argv=None):
             layout_init = True
             c.force_layout("practice" if restart_practice.screen_state(img) == "practice" else "coop")
             print(f"盤面座標：{'練習' if c.ROWS_Y == c.ROWS_Y_PRACTICE else '合作'} {c.ROWS_Y}", flush=True)
+            if B.DECK_NAME in ("巨扭", "巨扭（旋律）"):
+                det = B.detect_juniu_deck(img)
+                if det and det != B.DECK_NAME:
+                    B.apply_deck(det)
+                    clf = Classifier(names=B.DICE)
+                    boulder_cells = [i for i in range(15) if B.WANT[i].startswith("boulder")]
+                    print(f"偵測到下方牌組為「{B.DECK_NAME}」，自動切換牌組與模板", flush=True)
         if inb or args.dry:
             sword_close_n = 0
         else:
@@ -311,6 +318,13 @@ def main(argv=None):
                 wb.reset_match()           # 停很久 = 換了一場
                 lr.reset_match()
                 c.force_layout("practice" if restart_practice.screen_state(img) == "practice" else "coop")
+                if B.DECK_NAME in ("巨扭", "巨扭（旋律）"):
+                    det = B.detect_juniu_deck(img)
+                    if det and det != B.DECK_NAME:
+                        B.apply_deck(det)
+                        clf = Classifier(names=B.DICE)
+                        boulder_cells = [i for i in range(15) if B.WANT[i].startswith("boulder")]
+                        print(f"偵測到下方牌組為「{B.DECK_NAME}」，自動切換牌組與模板", flush=True)
             else:
                 lr.reset_transient()
             seen.clear()

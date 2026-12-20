@@ -21,6 +21,7 @@ import tkinter.font as tkfont
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 DECK_DIR = os.path.join(HERE, "decks")
+STATE_FILE = os.path.join(HERE, ".launcher_state.json")
 ADB = r"C:\LDPlayer\LDPlayer9\adb.exe"
 DEVICE = "127.0.0.1:5555"
 NOWIN = subprocess.CREATE_NO_WINDOW if hasattr(subprocess, "CREATE_NO_WINDOW") else 0
@@ -238,6 +239,7 @@ class App:
             self.log.tag_config(tag, foreground=color)
 
         self.decks = list_decks()
+        self._load_state()
         self.build_deck_tiles()
         self.pick_mode(self.mode_i)
         self.stop_btn.set_enabled(False)
@@ -279,6 +281,34 @@ class App:
             self.deck_tiles.append(t)
         self.pick_deck(self.deck_i)
 
+    def _load_state(self):
+        try:
+            with open(STATE_FILE, encoding="utf-8") as f:
+                st = json.load(f)
+            dname = st.get("deck")
+            if dname:
+                for i, (nm, _, _) in enumerate(self.decks):
+                    if nm == dname:
+                        self.deck_i = i
+                        break
+            mtitle = st.get("mode")
+            if mtitle:
+                for i, (t, _, _, _, _) in enumerate(MODES):
+                    if t == mtitle:
+                        self.mode_i = i
+                        break
+        except (OSError, ValueError):
+            pass
+
+    def _save_state(self):
+        try:
+            d = self.current_deck()
+            payload = {"deck": d[0] if d else None, "mode": MODES[self.mode_i][0]}
+            with open(STATE_FILE, "w", encoding="utf-8") as f:
+                json.dump(payload, f, ensure_ascii=False, indent=2)
+        except OSError:
+            pass
+
     def pick_deck(self, i):
         self.deck_i = i
         for j, t in enumerate(self.deck_tiles):
@@ -296,6 +326,7 @@ class App:
                 x, y = 2 + c * 22, 2 + r * 22
                 cv.create_rectangle(x, y, x + 19, y + 19, fill=CELL_COLOR.get(codes.get(ch), DIM), outline="")
                 cv.create_text(x + 10, y + 10, text=ch, fill="#12141a", font=self.f["s"])
+        self._save_state()
 
     def reload_decks(self):
         self.decks = list_decks()
@@ -313,6 +344,7 @@ class App:
         self.secs_entry.config(state="normal" if need else "disabled")
         for b in self.secs_btns:
             b.set_enabled(need, bg=CARD, fg=TEXT)
+        self._save_state()
 
     # ---- ADB ----
     def check_adb(self):
@@ -364,7 +396,7 @@ class App:
         self.proc = subprocess.Popen(args, cwd=HERE, env=env, stdout=subprocess.PIPE,
                                      stderr=subprocess.STDOUT, creationflags=flags)
         threading.Thread(target=self.reader, args=(self.proc,), daemon=True).start()
-        self.status.config(text=f"● 執行中：{title}", fg=OK)
+        self.status.config(text=f"● 執行中：{title}｜{d[0]}", fg=OK)
         self.start_btn.set_enabled(False)
         self.stop_btn.set_enabled(True, fg=BAD)
 
