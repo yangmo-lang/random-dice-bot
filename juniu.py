@@ -39,7 +39,7 @@ from vision import Classifier
 if not B.DECK_NAME.startswith("巨扭"):
     B.apply_deck("巨扭")
 
-HERE = os.path.dirname(os.path.abspath(__file__))
+HERE = c.app_dir()
 
 # ===== 維持期設定 =====
 MAINT_CONFIRM = 3.0        # 15 格都這張圖真的讀到、位置正確，要連續幾秒才進維持期
@@ -481,7 +481,7 @@ def main(argv=None):
         B.loop_sleep(wb, critical, acts, idle)
 
 
-if __name__ == "__main__":
+def run_forever():
     import traceback
     crashes = []
     while True:
@@ -506,3 +506,7 @@ if __name__ == "__main__":
             print(stamp(), f"出錯（5 分鐘內第 {len(crashes)} 次），{wait} 秒後重新開始"
                   + ("：系統記憶體不足" if mem else ""), flush=True)
             time.sleep(wait)
+
+
+if __name__ == "__main__":
+    run_forever()

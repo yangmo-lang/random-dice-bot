@@ -4,10 +4,29 @@ import os
 import socket
 import struct
 import subprocess
+import sys
 import time
 
 import numpy as np
 from PIL import Image
+
+
+def app_dir():
+    """可寫入的工作目錄：打包成 exe 時是 exe 所在資料夾，開發時是專案目錄。"""
+    if getattr(sys, "frozen", False):
+        return os.path.dirname(os.path.abspath(sys.executable))
+    return os.path.dirname(os.path.abspath(__file__))
+
+
+def res_dir(sub=""):
+    """唯讀資源目錄（templates / templates_boss / decks）：優先用 exe 旁同名資料夾，否則用打包內建。"""
+    base = app_dir()
+    if sub:
+        ext = os.path.join(base, sub)
+        if os.path.isdir(ext):
+            return ext
+    root = getattr(sys, "_MEIPASS", base)
+    return os.path.join(root, sub) if sub else root
 
 ADB = r"C:\LDPlayer\LDPlayer9\adb.exe"
 # 背景跑時（pythonw / 啟動器）每次開 adb 不要閃黑色視窗

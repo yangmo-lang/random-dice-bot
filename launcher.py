@@ -19,8 +19,24 @@ import threading
 import tkinter as tk
 import tkinter.font as tkfont
 
-HERE = os.path.dirname(os.path.abspath(__file__))
-DECK_DIR = os.path.join(HERE, "decks")
+def _app_dir():
+    if getattr(sys, "frozen", False):
+        return os.path.dirname(os.path.abspath(sys.executable))
+    return os.path.dirname(os.path.abspath(__file__))
+
+
+def _res_dir(sub=""):
+    base = _app_dir()
+    if sub:
+        ext = os.path.join(base, sub)
+        if os.path.isdir(ext):
+            return ext
+    root = getattr(sys, "_MEIPASS", base)
+    return os.path.join(root, sub) if sub else root
+
+
+HERE = _app_dir()
+DECK_DIR = _res_dir("decks")
 STATE_FILE = os.path.join(HERE, ".launcher_state.json")
 ADB = r"C:\LDPlayer\LDPlayer9\adb.exe"
 DEVICE = "127.0.0.1:5555"
@@ -62,7 +78,7 @@ DICE_ZH = {
 
 def list_decks():
     decks = []
-    for p in sorted(glob.glob(os.path.join(DECK_DIR, "*.json"))):
+    for p in sorted(glob.glob(os.path.join(_res_dir("decks"), "*.json"))):
         try:
             with open(p, encoding="utf-8") as f:
                 d = json.load(f)
@@ -389,8 +405,16 @@ class App:
         script = make(int(secs) if secs.is_integer() else secs)
         if script[0] == "bot.py" and d[0].startswith("巨扭"):
             script[0] = "juniu.py"      # 巨扭／巨扭（旋律）用專用主程式（維持期、斷線恢復），參數照傳
-        args = [sys.executable, "-X", "utf8", "-u"] + script
-        env = dict(os.environ, RDBOT_DECK=d[1], PYTHONIOENCODING="utf-8")
+        if getattr(sys, "frozen", False):
+            args = [sys.executable, "--run"] + script
+            meipass = getattr(sys, "_MEIPASS", None)
+            deck_env = (os.path.splitext(os.path.basename(d[1]))[0]
+                        if meipass and os.path.abspath(d[1]).startswith(os.path.abspath(meipass))
+                        else d[1])
+            env = dict(os.environ, RDBOT_DECK=deck_env, PYTHONIOENCODING="utf-8", PYTHONUNBUFFERED="1")
+        else:
+            args = [sys.executable, "-X", "utf8", "-u"] + script
+            env = dict(os.environ, RDBOT_DECK=d[1], PYTHONIOENCODING="utf-8")
         self.write(f"\n━━ {title}｜牌組 {d[0]} ━━\n", "head")
         flags = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
         self.proc = subprocess.Popen(args, cwd=HERE, env=env, stdout=subprocess.PIPE,
@@ -484,7 +508,47 @@ class App:
         self.root.destroy()
 
 
+def _dispatch_subcommand(argv):
+    """打包成 exe 時，啟動器／trial.py 用 `exe --run <script.py> [args...]` 呼叫子腳本。"""
+    if len(argv) < 2 or argv[0] != "--run":
+        return False
+    for stream in (sys.stdout, sys.stderr):
+        if stream is not None and hasattr(stream, "reconfigure"):
+            try:
+                stream.reconfigure(encoding="utf-8", errors="replace", line_buffering=True)
+            except (OSError, ValueError):
+                pass
+    target = os.path.basename(argv[1])
+    sys.argv = [target] + argv[2:]
+    if target == "juniu.py":
+        import juniu
+        juniu.run_forever()
+    elif target == "bot.py":
+        import bot
+        bot.run_forever()
+    elif target == "trial.py":
+        import trial
+        trial.main()
+    elif target == "setup_layout.py":
+        import setup_layout
+        setup_layout.main()
+    elif target == "restart_practice.py":
+        import restart_practice
+        if "--enter" in sys.argv:
+            restart_practice.enter()
+        elif "--fresh" in sys.argv:
+            sys.exit(0 if restart_practice.fresh() else 1)
+        else:
+            restart_practice.main()
+    else:
+        print(f"未知子腳本：{target}", file=sys.stderr)
+        sys.exit(2)
+    return True
+
+
 if __name__ == "__main__":
+    if _dispatch_subcommand(sys.argv[1:]):
+        sys.exit(0)
     try:   # 高 DPI 螢幕字不要糊
         import ctypes
         ctypes.windll.shcore.SetProcessDpiAwareness(1)

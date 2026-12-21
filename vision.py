@@ -4,6 +4,7 @@ import glob
 import hashlib
 import math
 import os
+import sys
 
 import numpy as np
 from PIL import Image
@@ -11,7 +12,7 @@ from PIL import Image
 import core as c
 import pips
 
-TPL_DIR = os.path.join(os.path.dirname(__file__), "templates")
+TPL_DIR = c.res_dir("templates")
 FEAT = 24
 STAR_SIM = 0.42     # 中央最像 7 點模板、而且相似度到這個值才算 ★（合作實測 ★ 0.45–1.0，非 ★ ≤0.3）
 CACHE_TOL = 12      # read_board 快取：格子畫面每個取樣點差都在這以內就沿用上次結果
@@ -173,7 +174,7 @@ def deck_dice():
     if not path:
         return None
     if not path.endswith(".json"):
-        path = os.path.join(os.path.dirname(__file__), "decks", path + ".json")
+        path = os.path.join(c.res_dir("decks"), path + ".json")
     with open(path, encoding="utf-8") as f:
         return json.load(f).get("dice")
 
@@ -193,9 +194,11 @@ class Classifier:
             st = os.stat(f)
             sig.update(f"|{base}:{st.st_size}:{st.st_mtime_ns}".encode())
             files.append((f, base, name, int(pip)))
-        cache_path = os.path.join(tpl_dir, f".cache_{sig.hexdigest()[:12]}.npz")
+        meipass = getattr(sys, "_MEIPASS", None)
+        in_meipass = bool(meipass and os.path.abspath(tpl_dir).startswith(os.path.abspath(meipass)))
+        cache_path = None if in_meipass else os.path.join(tpl_dir, f".cache_{sig.hexdigest()[:12]}.npz")
         loaded = False
-        if files and os.path.exists(cache_path):
+        if files and cache_path and os.path.exists(cache_path):
             try:
                 with np.load(cache_path, allow_pickle=False) as z:
                     self.X = np.ascontiguousarray(z["X"])
@@ -255,35 +258,36 @@ class Classifier:
                 if charged else None
             )
             del feats, center, star, charged
-            try:
-                payload = {
-                    "X": self.X,
-                    "y_names": np.array([n for n, _ in labels]),
-                    "y_pips": np.array([p for _, p in labels], dtype=np.int32),
-                    "c_keys": np.array(list(self._center_mat.keys())),
-                    "s_keys": np.array(list(self._star_mat.keys())),
-                }
-                for nm, (mat, sl) in self._center_mat.items():
-                    payload[f"c_{nm}"] = mat
-                    payload[f"cs_{nm}"] = np.array(sl, dtype=np.int32)
-                for nm, (mat, sl) in self._star_mat.items():
-                    payload[f"s_{nm}"] = mat
-                    payload[f"ss_{nm}"] = np.array(sl, dtype=np.int32)
-                if self._charged_mat is not None:
-                    payload["chg_X"] = self._charged_mat[0]
-                    payload["chg_p"] = np.array(self._charged_mat[1], dtype=np.int32)
-                tmp = f"{cache_path}.{os.getpid()}.tmp.npz"
-                np.savez(tmp, **payload)
-                os.replace(tmp, cache_path)
-                # 只保留最新 4 份牌組快取，避免殘留舊檔
-                old_caches = sorted(glob.glob(os.path.join(tpl_dir, ".cache_*.npz")), key=os.path.getmtime)
-                for old in old_caches[:-4]:
-                    try:
-                        os.remove(old)
-                    except OSError:
-                        pass
-            except OSError:
-                pass
+            if cache_path:
+                try:
+                    payload = {
+                        "X": self.X,
+                        "y_names": np.array([n for n, _ in labels]),
+                        "y_pips": np.array([p for _, p in labels], dtype=np.int32),
+                        "c_keys": np.array(list(self._center_mat.keys())),
+                        "s_keys": np.array(list(self._star_mat.keys())),
+                    }
+                    for nm, (mat, sl) in self._center_mat.items():
+                        payload[f"c_{nm}"] = mat
+                        payload[f"cs_{nm}"] = np.array(sl, dtype=np.int32)
+                    for nm, (mat, sl) in self._star_mat.items():
+                        payload[f"s_{nm}"] = mat
+                        payload[f"ss_{nm}"] = np.array(sl, dtype=np.int32)
+                    if self._charged_mat is not None:
+                        payload["chg_X"] = self._charged_mat[0]
+                        payload["chg_p"] = np.array(self._charged_mat[1], dtype=np.int32)
+                    tmp = f"{cache_path}.{os.getpid()}.tmp.npz"
+                    np.savez(tmp, **payload)
+                    os.replace(tmp, cache_path)
+                    # 只保留最新 4 份牌組快取，避免殘留舊檔
+                    old_caches = sorted(glob.glob(os.path.join(tpl_dir, ".cache_*.npz")), key=os.path.getmtime)
+                    for old in old_caches[:-4]:
+                        try:
+                            os.remove(old)
+                        except OSError:
+                            pass
+                except OSError:
+                    pass
         self._non_st_mask = np.array([yn[0] not in ("sword", "transfer") for yn in self.y], dtype=bool)
         self._non_mel_mask = np.array([yn[0] != "melody" for yn in self.y], dtype=bool)
         self._diff_pip_mask = {

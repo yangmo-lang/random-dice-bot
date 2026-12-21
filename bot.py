@@ -110,7 +110,7 @@ DECK_NAME = "巨扭"
 # 上面是預設值（巨扭）。牌組設定檔 decks/<名稱>.json 會蓋掉這些值：
 # 用 --deck 名稱，或環境變數 RDBOT_DECK（啟動器 launcher.py 會設）。
 
-DECK_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "decks")
+DECK_DIR = c.res_dir("decks")
 STRATEGIES = {"layout"}   # 目前只有「照版面排」這種打法
 
 
@@ -173,7 +173,7 @@ class _Tee:
 def _prune_files():
     """除錯檔只留最新的一批（每次啟動清一次），免得越堆越多。"""
     import glob
-    here = os.path.dirname(os.path.abspath(__file__))
+    here = c.app_dir()
     for pattern, keep in (("logs/bot_*.log", 30), ("logs/decomp_*.png", 200)):
         fs = sorted(glob.glob(os.path.join(here, pattern)), key=os.path.getmtime)
         for f in fs[:-keep]:
@@ -188,7 +188,7 @@ def _tee_log():
     import sys
     if isinstance(sys.stdout, _Tee):     # 出錯重來時不要再開一份
         return
-    d = os.path.join(os.path.dirname(os.path.abspath(__file__)), "logs")
+    d = os.path.join(c.app_dir(), "logs")
     os.makedirs(d, exist_ok=True)
     f = open(os.path.join(d, time.strftime("bot_%Y%m%d_%H%M%S.log")), "a", encoding="utf-8")
     sys.stdout = _Tee(sys.stdout, f)
@@ -445,7 +445,7 @@ def in_battle(img):
             and abs(int(s[2]) - 204 * n) < 25 * n)
 
 
-BOSS_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "templates_boss")
+BOSS_DIR = c.res_dir("templates_boss")
 _BOSS = {}
 
 
@@ -2034,7 +2034,7 @@ class LayoutRunner:
                             from PIL import Image
                             cx, cy = c.COLS_X[i % 5], c.ROWS_Y[i // 5]
                             Image.fromarray(img[cy - 40:cy + 40, cx - 40:cx + 40, :3]).resize((160, 160)).save(
-                                os.path.join(os.path.dirname(os.path.abspath(__file__)), "logs",
+                                os.path.join(c.app_dir(), "logs",
                                              time.strftime("decomp_%H%M%S_") + f"{i}.png"))
                         except (OSError, ValueError):
                             pass
@@ -2208,7 +2208,7 @@ def main():
         loop_sleep(wb, critical, acts, idle)
 
 
-if __name__ == "__main__":
+def run_forever():
     import sys
     import traceback
     crashes = []
@@ -2225,12 +2225,7 @@ if __name__ == "__main__":
             # 長時間跑偶爾會遇到 ADB 斷線之類的例外：記下來、等幾秒重來，別整個停掉
             traceback.print_exc(file=sys.stdout)
             crashes = [t for t in crashes if time.time() - t < 300] + [time.time()]
-            try:
-                _mod = sys.modules.get("__main__")
-                if _mod is not None and hasattr(_mod, "ERRORS"):
-                    _mod.ERRORS[0] += 1
-            except Exception:
-                pass
+            ERRORS[0] += 1
             if "--dry" in sys.argv or "--seconds" in sys.argv:
                 raise          # 測試模式（trial.py 自己會重啟）→ 真的停
             mem = "MemoryError" in traceback.format_exc()
@@ -2239,3 +2234,7 @@ if __name__ == "__main__":
             print(time.strftime("%H:%M:%S"), f"出錯（5 分鐘內第 {len(crashes)} 次），{wait} 秒後重新開始"
                   + ("：系統記憶體不足" if mem else ""), flush=True)
             time.sleep(wait)
+
+
+if __name__ == "__main__":
+    run_forever()

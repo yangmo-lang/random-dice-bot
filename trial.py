@@ -15,10 +15,13 @@ from vision import Classifier
 
 
 def _spawn(script, secs, extra, log_path, mode):
+    if getattr(sys, "frozen", False):
+        cmd = [sys.executable, "--run", script, "--seconds", str(secs)] + extra
+    else:
+        cmd = [sys.executable, "-X", "utf8", script, "--seconds", str(secs)] + extra
     with open(log_path, mode, encoding="utf-8") as log_f:
-        return subprocess.Popen([sys.executable, "-X", "utf8", script, "--seconds", str(secs)] + extra,
-                                stdout=log_f, stderr=subprocess.STDOUT,
-                                cwd=os.path.dirname(__file__) or ".", creationflags=c.NOWIN)
+        return subprocess.Popen(cmd, stdout=log_f, stderr=subprocess.STDOUT,
+                                cwd=c.app_dir(), creationflags=c.NOWIN)
 
 
 def main():
@@ -30,7 +33,7 @@ def main():
         # 點擊逾時後退回慢的 input（每下約 300 ms）
         c._MONKEY.close()
 
-    OUT = os.path.join(os.path.dirname(__file__), "trial")
+    OUT = os.path.join(c.app_dir(), "trial")
     os.makedirs(OUT, exist_ok=True)
     nums = [a for a in sys.argv[1:] if not a.startswith("--")]
     secs = float(nums[0]) if nums else 300
