@@ -1344,6 +1344,85 @@ def t_melody_deck_and_farm():
     check("切回巨扭牌組時 KEEP_MELODY 自動歸零", B.KEEP_MELODY == 0)
 
 
+def t_wave843_ocr_and_card18():
+    import numpy as np
+    from PIL import Image
+
+    img_z = np.zeros((960, 540, 3), np.uint8)
+    # 1. card_18 模板能直接被 card_bonus 辨識為 18
+    p18 = os.path.join(B.BOSS_DIR, "card_18.npy")
+    check("templates_boss/card_18.npy 存在", os.path.exists(p18))
+    im18 = img_z.copy()
+    im18[21:34, 457:470] = np.load(p18)[:, :, None].astype(np.uint8) * 255
+    check("card_bonus 正確辨識 +18", B.card_bonus(im18) == 18)
+
+    # 2. 501–1000 回合即使 wave_number=None（被特效遮住），靠 cb=18 仍單幀從 pre 切進 boss 且不誤重置
+    old_cb, old_bi, old_wn, old_lm = B.card_bonus, B.boss_info, B.wave_number, B.late_mode
+    old_pz = B.path_zones
+    try:
+        B.boss_info = lambda im, **k: (1, False, False)
+        B.late_mode = lambda im: True
+        B.path_zones = lambda im: {"top": 0, "bottom": 0, "warp": 0, "own_left": 0, "left": 0, "band": 0, "exit": 0}
+        wb = B.WaveBossTracker()
+        wb.is_late, wb.max_wave, wb.wave_state, wb.wave_raw = True, 842, "pre", "pre"
+        B.wave_number = lambda im: None
+        B.card_bonus = lambda im: 18
+        acts, hold, boss_wave, _ = wb.update_wave(img_z, 100.0)
+        check("501–1000 回合 wave_number=None 時 cb=18 單幀從 pre 切進 boss",
+              boss_wave and not hold and wb.wave_state == "boss")
+        # cb=18 且單幀誤讀 wave=1 時絕不誤重置
+        B.wave_number = lambda im: 1
+        wb.update_wave(img_z, 100.5)
+        check("cb=18 時單幀誤讀 wave=1 絕不觸發 reset_match", wb.is_late and wb.max_wave == 842)
+    finally:
+        B.card_bonus, B.boss_info, B.wave_number, B.late_mode = old_cb, old_bi, old_wn, old_lm
+        B.path_zones = old_pz
+
+    # 3. 緊鄰同群數字有讀不懂的字元框時，wave_number 拒絕回傳殘缺數字（防 843→43）
+    T = np.load(os.path.join(B.BOSS_DIR, "wave_digits.npy"))
+    im_trunc = img_z.copy()
+    # 在 x=201..213 放一個實心雜訊方塊（會因距離過高被判讀不懂），右邊緊鄰清晰的「4」「3」
+    im_trunc[25:41, 201:213] = 255
+    for idx, x0 in ((4, 216), (3, 231)):
+        arr = np.asarray(Image.fromarray((T[idx] * 255).astype(np.uint8)).resize((11, 16), Image.BILINEAR))
+        im_trunc[25:41, x0:x0 + 11] = (arr > 128)[:, :, None].astype(np.uint8) * 255
+    check("緊鄰不可辨識數字框時 wave_number 回 None（不回傳殘缺 43）", B.wave_number(im_trunc) is None)
+
+    # 4. 若本機有今天實戰 843 回合截圖，驗證直接讀成 843 且 card_bonus == 18
+    p843 = os.path.join(ROOT, "dist", "logs", "late", "late_20261221_161036_48_pre.jpg")
+    if os.path.exists(p843):
+        im843 = np.asarray(Image.open(p843))
+        check("實戰第 843 回合截圖正確讀成 843 且 +18",
+              B.wave_number(im843) == 843 and B.card_bonus(im843) == 18)
+
+    # 5. 全黑／載入畫面絕不誤判成 card_bonus == 1（防誤觸 reset_match）
+    check("全黑畫面 card_bonus 回 None（不誤配 10 像素的 card_1_deg0）", B.card_bonus(img_z) is None)
+
+    # 6. 5 位數回合（10000）時「回」字左移到 x=124..144 不被 x=140 切半冒出假「1」，能正確讀成 10000
+    im_10k = img_z.copy()
+    # 畫一個完整「回」字框在 x=124..144, y=22..43（舊版 x=140 起切會把它切出 w=4, h=19 假 1）
+    im_10k[22:43, 124:144] = 255
+    im_10k[25:40, 128:140] = 0
+    im_10k[28:37, 131:137] = 255
+    x = 177
+    for d in (1, 0, 0, 0, 0):
+        patch = (np.asarray(Image.fromarray((T[d] * 255).astype(np.uint8)).resize((10, 16), Image.BILINEAR)) > 127)
+        im_10k[25:41, x:x + 10][patch] = 255
+        x += 13
+    B._WAVE_LAST[:] = [None, None, None]
+    check("5 位數回合 10000 不因「回」字左移到 x=124..144 被切半誤判成 1", B.wave_number(im_10k) == 10000)
+
+    # 7. 合作模式魔劍選單（亮紫框 B≈205）正確偵測為 sword_menu_open=True；載入畫面為 False
+    pm008 = os.path.join(ROOT, "mon3", "m008.png")
+    pm121 = os.path.join(ROOT, "mon3", "m121.png")
+    if os.path.exists(pm008) and os.path.exists(pm121):
+        check("合作模式魔劍選單（mon3/m008）正確判為 sword_menu_open=True",
+              B.sword_menu_open(np.asarray(Image.open(pm008))))
+        check("載入畫面（mon3/m121）不誤判魔劍選單且 card_bonus=None",
+              not B.sword_menu_open(np.asarray(Image.open(pm121)))
+              and B.card_bonus(np.asarray(Image.open(pm121))) is None)
+
+
 if __name__ == "__main__":
     for f in (t_two_fails_ban, t_success_resets, t_swap_is_success, t_stale_ignored, t_not_seen_waits,
               t_expired_banned_dict_ignored, t_high_pip_blue_first,
@@ -1354,6 +1433,7 @@ if __name__ == "__main__":
               t_coop_flow_fixes, t_seven_star_not_misread_as_one,
               t_boss_parallel_burst_and_double_boss_reset,
               t_anti_keeper_corruption,
-              t_melody_deck_and_farm):
+              t_melody_deck_and_farm,
+              t_wave843_ocr_and_card18):
         f()
     print("全部通過")

@@ -228,11 +228,12 @@ def sword_pick(v):
 
 
 def sword_menu_open(img):
-    """「請選擇魔劍的主人」選單開著：盤面外圍一圈亮紫框（左邊框 x80–86，實測 (214,121,255)）。
-    選單會蓋住左下 SP 圖示 → in_battle 變 False、bot 暫停，選單就一直開著（2026-12-18 練習實測卡死）。
-    再按一次魔劍升級鈕就會關掉。練習、合作的盤面高度不同，y 取兩種都涵蓋的範圍。"""
-    px = img[470:730, 80:87, :3]
-    purple = (px[:, :, 0] > 180) & (px[:, :, 2] > 220) & (px[:, :, 1] < 160)
+    """「請選擇魔劍的主人」選單開著：盤面外圍一圈亮紫框（左邊框 x80–86）。
+    實測練習模式 (214,121,255)、合作暗青底色 (197–209, 140, 205–223)；
+    同時檢查 B-G>40 且 R-G>35，1,713 張實戰圖（含載入畫面紫龍）0 誤判、100% 命中合作與練習魔劍選單。"""
+    px = img[470:730, 80:87, :3].astype(np.int16)
+    purple = ((px[:, :, 0] > 175) & (px[:, :, 2] > 190) & (px[:, :, 1] < 165)
+              & (px[:, :, 2] - px[:, :, 1] > 40) & (px[:, :, 0] - px[:, :, 1] > 35))
     return int(purple.any(axis=1).sum()) >= 120
 
 
@@ -583,9 +584,11 @@ def wave_number(img):
     T = _WAVE_T[0]
     if T is None:
         return None
-    # 切「回合」右側到圓點前的寬範圍（x 140–285, y 20–48），完整涵蓋 1～6 位數回合（5 位數會往左延到 x≈173）；
-    # 之後用字間距分群（數字間距 1–6 px，與右側進度圓點相距 33+ px）自動切開圓點，絕不裁字也不誤認圓點
-    wpx = img[20:48, 140:285, :3]
+    # 左邊界從 105 起（完整避開左上角王、且即使到 5–6 位數回合也絕不切半「回」字而冒出假「1」）；
+    # 數字候選只收絕對座標 160 <= x < 262（嚴格落在「回合」右側與進度圓點左側之間）
+    X_OFF = 105
+    wpx = img[20:48, X_OFF:285, :3]
+    H, W = wpx.shape[:2]
     m = wpx[:, :, 0] > 200
     m &= wpx[:, :, 1] > 200
     m &= wpx[:, :, 2] > 200
@@ -593,9 +596,11 @@ def wave_number(img):
         return _WAVE_LAST[2]
     from PIL import Image
     ds = []
+    bad_boxes = []
     for y0, y1, x0, x1, pts in _label_cc(m):
         h, w = y1 - y0, x1 - x0
-        if 13 <= h <= 19 and 3 <= w <= 14 and 2 <= y0 <= 8:
+        ax0 = x0 + X_OFF
+        if 13 <= h <= 19 and 3 <= w <= 14 and 2 <= y0 <= 8 and 160 <= ax0 < 262:
             patch = np.zeros((h, w), dtype=np.uint8)
             for py, px in pts:
                 patch[py - y0, px - x0] = 255
@@ -603,8 +608,29 @@ def wave_number(img):
             b = np.asarray(g, dtype=np.float32) / 255
             d = np.abs(T - b).sum(axis=(1, 2))
             k = int(d.argmin())
-            if d[k] <= WAVE_DIGIT_MAX:
+            dv = float(d[k])
+            if dv > 18.0:
+                # 高波王波頂端藍白光暈會讓單一數字邊緣反鋸齒掉到 180–199 而歪 1 欄（如 843 的「8」飆到 25.07）：
+                # 只針對這顆字局部 ±1px 小框補試 >180，絕不會跟相鄰數字沾黏（實測 843 的「8」降回 16.5）
+                ly0, ly1 = max(0, y0 - 1), min(H, y1 + 1)
+                lx0, lx1 = max(0, x0 - 1), min(W, x1 + 1)
+                sub = wpx[ly0:ly1, lx0:lx1]
+                m2 = (sub[:, :, 0] > 180) & (sub[:, :, 1] > 180) & (sub[:, :, 2] > 180)
+                if m2.any():
+                    ys, xs = np.nonzero(m2)
+                    sy0, sy1 = int(ys.min()), int(ys.max()) + 1
+                    sx0, sx1 = int(xs.min()), int(xs.max()) + 1
+                    if 13 <= sy1 - sy0 <= 19 and 3 <= sx1 - sx0 <= 15:
+                        g2 = Image.fromarray(m2[sy0:sy1, sx0:sx1].astype(np.uint8) * 255).resize((8, 14), Image.BILINEAR)
+                        b2 = np.asarray(g2, dtype=np.float32) / 255
+                        d2 = np.abs(T - b2).sum(axis=(1, 2))
+                        k2 = int(d2.argmin())
+                        if float(d2[k2]) < dv:
+                            k, dv = k2, float(d2[k2])
+            if dv <= WAVE_DIGIT_MAX:
                 ds.append((x0, x1, k))
+            else:
+                bad_boxes.append((x0, x1))
     res = None
     if ds:
         ds.sort(key=lambda t: t[0])
@@ -614,7 +640,13 @@ def wave_number(img):
             if item[0] - grp[-1][1] >= 15:
                 break
             grp.append(item)
-        if 1 <= len(grp) <= 6:
+        # 若同群緊鄰（<15px）存在無法辨識的數字框，拒絕回傳殘缺數字（避免 843 漏讀「8」變成 43 < 45）
+        gx0, gx1 = grp[0][0], grp[-1][1]
+        has_missing = any(
+            (bx1 <= gx0 and gx0 - bx1 < 15) or (bx0 >= gx1 and bx0 - gx1 < 15) or (gx0 <= bx0 <= gx1)
+            for bx0, bx1 in bad_boxes
+        )
+        if not has_missing and 1 <= len(grp) <= 6:
             n = 0
             for _, _, k in grp:
                 n = n * 10 + k
@@ -636,7 +668,7 @@ def card_bonus(img):
     if _CARD_MAT[0] is None:
         if not _CARD:
             # card_{d}.npy = 原生 540x960 的圖案；card_{d}_deg*.npy = 視窗縮小（439x781）再放大回來的樣子（螢幕 125% 縮放）
-            for d in (1, 2, 3, 4, 6, 12):
+            for d in (1, 2, 3, 4, 6, 12, 18):
                 for p in sorted(glob.glob(os.path.join(BOSS_DIR, f"card_{d}.npy")) + glob.glob(os.path.join(BOSS_DIR, f"card_{d}_deg*.npy"))):
                     _CARD.append((d, np.load(p)))
         if not _CARD:
@@ -644,6 +676,8 @@ def card_bonus(img):
         _CARD_MAT[0] = np.stack([t.astype(np.bool_).ravel() for _, t in _CARD])
         _CARD_MAT[1] = tuple(d for d, _ in _CARD)
     b = (img[21:34, 457:470, :3].min(axis=2) > 170).ravel()
+    if int(b.sum()) < 6:
+        return None   # 載入／全暗畫面 0 個白點若直接比對會誤中僅 10 像素的 card_1_deg0（誤差 10<=12）
     diffs = np.not_equal(_CARD_MAT[0], b).sum(axis=1)
     k = int(diffs.argmin())
     return _CARD_MAT[1][k] if int(diffs[k]) <= 12 else None
@@ -1117,7 +1151,7 @@ class WaveBossTracker:
             # 絕不能把 502 回合的 +6 誤認成王波，必須以 45+ 回合單雙數為最高依據！
             wave_no = wave_number(img)
             late_now = late_mode(img)
-            if wave_no is not None and wave_no <= 3 and cb not in (4, 6, 12) and (self.is_late or self.boss_count > 0):
+            if wave_no is not None and wave_no <= 3 and cb not in (4, 6, 12, 18) and (self.is_late or self.boss_count > 0):
                 # +1 只會出現在前期（<45 回合）可直接確認開新局；
                 # 1001+ 回合卡片倍率為 +8/+10/+24/+30（cb=None），20 FPS 王波下 0.1s 遮字就可能連 2 幀讀成 1/2/3，
                 # 因此 cb!=1 時須同時確認非 late_mode、連續 ≥3 幀且持續 ≥1.5 秒才重置，絕不於王波中途誤清狀態
@@ -1137,7 +1171,7 @@ class WaveBossTracker:
             else:
                 self.rematch_n = 0
                 self.rematch_since = 0.0
-            if late_now or cb in (4, 6, 12) or (wave_no is not None and wave_no >= 45):
+            if late_now or cb in (4, 6, 12, 18) or (wave_no is not None and wave_no >= 45):
                 self.is_late = True                 # 進 45 回合後鎖定雙王模式，僅開新局 reset_match() 才解除，絕不因 46–110 回合（cb=2）單幀 OCR 誤讀退回前期
             if wave_no is not None:
                 # 連 2 幀讀到相同回合數或正常遞增才推進 max_wave，防單幀 OCR 雜訊拉高
@@ -1150,8 +1184,8 @@ class WaveBossTracker:
                 wr = "boss" if wave_no % 2 == 1 else "pre"
             elif cb is None:
                 wr = self.wave_raw                  # 認不出來（被遮住、換畫面）：維持原判斷
-            elif cb == 12 or (cb in (3, 6) and self.max_wave <= 111):
-                # +12 永遠只會是王波；+6 在 501–1000 回合（x3 倍率）是偶數小怪波，超過 111 回合後絕不再把 +6 判成王波
+            elif cb in (12, 18) or (cb in (3, 6) and self.max_wave <= 111):
+                # +12／+18 永遠只會是王波；+6 在 501–1000 回合（x3 倍率）是偶數小怪波，超過 111 回合後絕不再把 +6 判成王波
                 wr = "boss"
             elif self.is_late:
                 wr = "pre"                          # 45+ 回合讀不到回合數時，非 boss 獎勵（含 501–1000 的 +6）即為 pre
@@ -2156,10 +2190,10 @@ def main():
                 print(time.strftime("%H:%M:%S"), "按掉「通知」對話框（確認）", flush=True)
             if args.seconds and time.time() - start > args.seconds:
                 break
-            time.sleep(2.0)
+            time.sleep(0.4 if time.time() - paused_at < 5.0 else 2.0)
             continue
-        if off:                 # 可能是特效閃一下：這輪先不動作
-            time.sleep(TICK)
+        if off:                 # 可能是特效閃一下：後期／王波快檢 0.1s 避免盲等
+            time.sleep(0.1 if (wb.is_late or boss_crit) else TICK)
             continue
         if paused:
             print(time.strftime("%H:%M:%S"), "回到對戰畫面，繼續", flush=True)

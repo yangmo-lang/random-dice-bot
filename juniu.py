@@ -306,10 +306,10 @@ def main(argv=None):
                 print(stamp(), "按掉「通知」對話框（確認）", flush=True)
             if args.seconds and time.time() - start > args.seconds:
                 break
-            time.sleep(2.0)
+            time.sleep(0.4 if time.time() - paused_at < 5.0 else 2.0)
             continue
-        if off:                 # 可能是特效閃一下：這輪先不動作
-            time.sleep(B.TICK)
+        if off:                 # 可能是特效閃一下：後期／王波快檢 0.1s 避免左下王遮住 SP 圖示盲等
+            time.sleep(0.1 if (wb.is_late or boss_crit) else B.TICK)
             continue
         if paused:
             print(stamp(), "回到對戰畫面，繼續", flush=True)
@@ -325,16 +325,16 @@ def main(argv=None):
                         clf = Classifier(names=B.DICE)
                         boulder_cells = [i for i in range(15) if B.WANT[i].startswith("boulder")]
                         print(f"偵測到下方牌組為「{B.DECK_NAME}」，自動切換牌組與模板", flush=True)
+                maint, ok_since, last_board = False, None, None   # 換場／重開後重新排版
+                maint_melody.clear()
+                last_ok.clear()
+                last_fired.clear()
+                wrong_n.clear()
+                wrong_since.clear()
             else:
-                lr.reset_transient()
+                lr.reset_transient()       # 短暫遮擋（≤15 秒）：保留維持期，避免戰中瞬間閃爍把維持期洗掉
             seen.clear()
             stable.clear()                 # 連續讀數也作廢（換場後同一格可能剛好同樣讀數）
-            maint, ok_since, last_board = False, None, None   # 換場／重開後重新排版
-            maint_melody.clear()
-            last_ok.clear()
-            last_fired.clear()
-            wrong_n.clear()
-            wrong_since.clear()
         if not maint and B.sync_coop_layout(img, wb):
             print(f"盤面座標切換 → {c.ROWS_Y}", flush=True)
             seen.clear()

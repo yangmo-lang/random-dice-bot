@@ -18,7 +18,7 @@ import time
 import core as c
 
 LD_AUTO_RESTART = True
-FREEZE_SEC = 30.0        # 對戰中畫面完全不變幾秒算凍結
+FREEZE_SEC = 20.0        # 對戰中畫面完全不變幾秒算凍結（縮短為 20 秒更早發現模擬器當機）
 PROBE_EVERY = 60.0       # adb 探測間隔
 PROBE_TIMEOUT = 5.0
 PROBE_FAILS = 3          # 連續幾次失敗就重開雷電
@@ -76,7 +76,12 @@ class Backend:
         try:
             out = subprocess.run([c.LDCONSOLE, "isrunning", "--index", str(c.LD_INDEX)],
                                  capture_output=True, timeout=15, creationflags=c.NOWIN)
-            return out.stdout.decode("utf-8", "replace").strip().lower() == "running"
+            s = out.stdout.decode("utf-8", "replace").strip().lower()
+            if out.returncode != 0 or s not in ("running", "stop"):
+                return True      # ldconsole 偶爾回空／錯誤碼：視為仍在跑，絕不戰中誤觸 25 秒重連流程
+            if s == "stop" and self.adb_alive(timeout=2):
+                return True      # ADB 仍活著代表模擬器其實還在跑（避免 ldconsole 誤報 stop 觸發 25 秒阻塞）
+            return s == "running"
         except (OSError, subprocess.SubprocessError):
             return True      # 查不到就當作在跑，免得誤殺
 

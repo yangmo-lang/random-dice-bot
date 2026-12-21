@@ -259,10 +259,37 @@ def t_strict_game_in_front():
         c._service = old_svc
 
 
+def t_ld_running_glitch_guard():
+    import subprocess
+    be = recover.Backend()
+    old_run = subprocess.run
+    old_alive = be.adb_alive
+    try:
+        class R:
+            def __init__(self, rc, out):
+                self.returncode, self.stdout = rc, out
+        # 1. ldconsole 回空字串或非 0 exit code → 當作仍在跑，不誤重開
+        subprocess.run = lambda *a, **k: R(0, b"")
+        be.adb_alive = lambda timeout=2: False
+        check("ldconsole isrunning 回空字串時不誤判停機", be.ld_running() is True)
+        subprocess.run = lambda *a, **k: R(1, b"stop")
+        check("ldconsole isrunning 回非 0 代碼時不誤判停機", be.ld_running() is True)
+        # 2. ldconsole 誤報 stop 但 ADB 仍活著 → 當作仍在跑，不阻塞 25 秒
+        subprocess.run = lambda *a, **k: R(0, b"stop\r\n")
+        be.adb_alive = lambda timeout=2: True
+        check("ldconsole 誤報 stop 但 ADB 仍活著時不誤觸重開", be.ld_running() is True)
+        # 3. 真的關機（returncode=0, stop 且 ADB 也斷線）→ 正確回 False
+        be.adb_alive = lambda timeout=2: False
+        check("ldconsole 回 stop 且 ADB 斷線時正確判未執行", be.ld_running() is False)
+    finally:
+        subprocess.run = old_run
+        be.adb_alive = old_alive
+
+
 if __name__ == "__main__":
     for f in (t_freeze_adb_alive, t_freeze_adb_dead, t_adb_three_fails, t_ld_not_running, t_limit,
               t_away, t_no_false_freeze, t_freeze_capture_stuck, t_freeze_adb_moving_none, t_launch_retry,
               t_mem_restart_outside_battle, t_mem_below_limit, t_mem_no_base_before_battle,
-              t_defer_slow_in_critical, t_strict_game_in_front):
+              t_defer_slow_in_critical, t_strict_game_in_front, t_ld_running_glitch_guard):
         f()
     print("全部通過")
