@@ -607,6 +607,29 @@ def t_priority():
         me.nice(old)
 
 
+def t_claim():
+    """一台模擬器同時只能有一支腳本。用 97 這個不存在的編號，不影響正在跑的 bot。"""
+    import subprocess
+    root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    env = dict(os.environ, RDBOT_LD_INDEX="97", PYTHONIOENCODING="utf-8")
+
+    def run_py(code, env=env, wait=True):
+        p = subprocess.Popen([sys.executable, "-X", "utf8", "-c", "import core as c; " + code], cwd=root, env=env,
+                             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+        return (p, p.communicate(timeout=30)[0].decode("utf-8", "replace")) if wait else (p, p.stdout.readline())
+    first, _ = run_py("c.claim(); c.claim(); print('ok', flush=True); input()", wait=False)      # 同一支再占一次（出錯重來）沒關係
+    try:
+        p, out = run_py("c.claim(); print('搶到了')")
+        check("第二支腳本不能操作同一台：說明原因、代碼 3", p.returncode == 3 and "另一支腳本" in out and "搶到了" not in out)
+        check("只檢查也一樣會擋", run_py("c.claim(keep=False)")[0].returncode == 3)
+        check("另一台不受影響", run_py("c.claim()", dict(env, RDBOT_LD_INDEX="98"))[0].returncode == 0)
+    finally:
+        first.communicate(b"\n", timeout=30)
+    p, out = run_py("c.claim(keep=False); import subprocess, sys; "
+                    "print(subprocess.run([sys.executable, '-c', 'import core as c; c.claim()']).returncode)")
+    check("前一支結束就放掉；只檢查不占著，子程式照樣能占", p.returncode == 0 and out.strip().endswith("0"))
+
+
 def t_loop_gap():
     import contextlib
     import io
@@ -619,7 +642,7 @@ def t_loop_gap():
 
 
 if __name__ == "__main__":
-    for f in (t_priority, t_loop_gap, t_monkey_leftover, t_freeze_adb_alive, t_freeze_adb_dead, t_adb_three_fails, t_ld_not_running, t_limit,
+    for f in (t_priority, t_loop_gap, t_claim, t_monkey_leftover, t_freeze_adb_alive, t_freeze_adb_dead, t_adb_three_fails, t_ld_not_running, t_limit,
               t_away, t_no_false_freeze, t_freeze_capture_stuck, t_freeze_adb_moving_none, t_launch_retry, t_boot_stuck,
               t_mem_restart_outside_battle, t_mem_below_limit, t_mem_no_base_before_battle,
               t_defer_slow_in_critical, t_strict_game_in_front, t_ld_running_glitch_guard,

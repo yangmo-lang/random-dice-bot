@@ -33,6 +33,29 @@ ADB = r"C:\LDPlayer\LDPlayer9\adb.exe"
 NOWIN = subprocess.CREATE_NO_WINDOW if hasattr(subprocess, "CREATE_NO_WINDOW") else 0
 LD_INDEX = int(os.environ.get("RDBOT_LD_INDEX", "0"))   # 雷電模擬器編號（0=本 5555、1=非本 5557）
 DEVICE = os.environ.get("RDBOT_DEVICE", f"127.0.0.1:{5555 + LD_INDEX * 2}")
+_CLAIM = None
+
+
+def claim(keep=True):
+    """一台模擬器同時只讓一支腳本操作，第二支說明原因後結束（代碼 3）；程式結束時系統自動放掉。
+    2026-12-23 開了兩個啟動器，兩支腳本都在點第一台。keep=False：只檢查，不占著（trial.py 會再開子程式去占）。"""
+    global _CLAIM
+    if _CLAIM or os.name != "nt" or "--dry" in sys.argv:
+        return
+    import ctypes
+    from ctypes import wintypes as W
+    k = ctypes.WinDLL("kernel32", use_last_error=True)
+    k.CreateMutexW.restype, k.CreateMutexW.argtypes = W.HANDLE, (W.LPVOID, W.BOOL, W.LPCWSTR)
+    k.CloseHandle.argtypes = (W.HANDLE,)
+    h = k.CreateMutexW(None, False, f"RDBOT_LD_{LD_INDEX}")
+    taken = ctypes.get_last_error() == 183              # ERROR_ALREADY_EXISTS
+    if h and (taken or not keep):
+        k.CloseHandle(h)
+        h = None
+    if taken:
+        print(f"第 {LD_INDEX + 1} 台模擬器已經有另一支腳本在操作，先停掉那支再開", flush=True)
+        raise SystemExit(3)
+    _CLAIM = h
 
 # 棋盤 5 欄 x 3 列，格子中心座標
 COLS_X = [146, 209, 271, 334, 396]

@@ -550,6 +550,7 @@ def _bb_flush():
 
 
 def run_forever():
+    c.claim()
     try:
         _run_forever()
     finally:

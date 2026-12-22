@@ -17,7 +17,7 @@
 | `tests/` | 離線測試（`test_recover.py`、`test_juniu.py`、`test_trigger.py`、`test_rules.py`、`test_wave_infer.py`、`test_layout.py`、`test_daozhuan.py`、`test_launcher.py`）與規則模擬（`sim_layout.py` 巨扭排版收尾、`sim_rewind.py` 倒轉殺），不碰模擬器 |
 | `core.py` | ADB、點擊（常駐 `monkey`，2 ms）、截圖（直接擷取雷電視窗，13 ms、不漏記憶體） |
 | `vision.py`、`pips.py` | 模板比對辨識骰子種類與點數（含磁碟快取加速啟動） |
-| `launcher.py`、`啟動器.bat` | 圖形啟動器（選牌組、模式） |
+| `launcher.py`、`啟動器.bat` | 圖形啟動器：選模擬器、牌組、模式；兩台模擬器各選各的，可以同時跑兩支腳本 |
 | `optimize_ld.py` | 雷電模擬器 9 省資源最佳化（停用背景冗餘套件、調整記憶體上限／鎖視窗，支援 `--restore` 一鍵還原） |
 | `restart_practice.py`、`collect*.py`、`setup_layout.py`、`boulder_test.py` | 練習模式工具、模板收集、巨石實驗 |
 | `decks/*.json` | 牌組設定：骰子、目標版面、參數 |
@@ -41,7 +41,13 @@ python -X utf8 juniu.py             # 巨扭專用主程式（直接跑）
 python -X utf8 bot.py --deck 月劍魂  # 其他牌組用通用主程式
 python -X utf8 sim.py compare mon4  # 離線模擬：用錄影比較 juniu 與 bot 的 boss 判斷
 ```
-需求：雷電 9、ADB 偵錯開啟本地連線（`127.0.0.1:5555`）、**雷電視窗保持 100% 大小**（畫面 540×960，不要最小化），否則截圖退回 ADB，雷電主機端會慢慢漏記憶體。
+**兩台一起跑**：啟動器最上面選模擬器，每台記住自己的牌組、模式、秒數；按「▶ 一起開始」兩台同時跑，「▶ 開始」「■ 停止」只管目前選的那台。不用啟動器時，用環境變數指定第幾台：
+```powershell
+$env:RDBOT_LD_INDEX = "1"; $env:RDBOT_DECK = "倒轉殺（第二台）"; python -X utf8 daozhuan.py   # 0 = 第一台（預設）、1 = 第二台
+```
+一台模擬器同時只能有一支腳本，第二支會說明原因後直接結束（以前開兩個啟動器，兩支都在點第一台）。
+
+需求：雷電 9、ADB 偵錯開啟本地連線（第一台 `127.0.0.1:5555`、第二台 `127.0.0.1:5557`）、**雷電視窗保持 100% 大小**（畫面 540×960，不要最小化），否則截圖退回 ADB，雷電主機端會慢慢漏記憶體。
 
 ## 重點實測（2026-12）
 - 雷電每次 Android `screencap` 漏約 2.3 MB 記憶體 → 改擷取視窗。

@@ -2516,6 +2516,7 @@ def main():
 def run_forever():
     import sys
     import traceback
+    c.claim()
     crashes = []
     while True:
         try:

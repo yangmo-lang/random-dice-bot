@@ -26,6 +26,7 @@ def _spawn(script, secs, extra, log_path, mode):
 
 def main():
     import restart_practice
+    c.claim(keep=False)
     if "--fresh" in sys.argv:          # 先重開成空盤練習（啟動器「練習測試」用）
         if not restart_practice.fresh():
             sys.exit(1)
@@ -33,7 +34,7 @@ def main():
         # 點擊逾時後退回慢的 input（每下約 300 ms）
         c._MONKEY.close()
 
-    OUT = os.path.join(c.app_dir(), "trial")
+    OUT = os.path.join(c.app_dir(), "trial", f"ld{c.LD_INDEX}" if c.LD_INDEX else "")    # 兩台同時測，輸出分開放
     os.makedirs(OUT, exist_ok=True)
     nums = [a for a in sys.argv[1:] if not a.startswith("--")]
     secs = float(nums[0]) if nums else 300
@@ -50,7 +51,7 @@ def main():
         while True:
             if p.poll() is not None:
                 left = secs - (time.time() - t0)
-                if p.returncode != 0 and left > 30 and restarts < 5:
+                if p.returncode not in (0, 3) and left > 30 and restarts < 5:      # 3 = 這台已經有別支腳本
                     restarts += 1
                     print(f"[{int(time.time() - t0)}s] {script} 意外結束（代碼 {p.returncode}），重開第 {restarts} 次", flush=True)
                     p = _spawn(script, int(left), extra, log_path, "a")

@@ -1951,6 +1951,7 @@ def main(argv=None):
 
 
 def run_forever():
+    c.claim()
     try:
         _run_forever()
     finally:
