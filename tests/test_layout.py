@@ -36,13 +36,14 @@ def perfect(**cells):
     return b
 
 
-def play(board_at, secs, every=0.3):
-    """每 every 秒跑一輪排版期；board_at(t) 給那一刻的盤面。回傳 [(秒, 訊息)]。"""
+def play(board_at, secs, every=0.3, helps=B.HELP_MIN):
+    """每 every 秒跑一輪排版期；board_at(t) 給那一刻的盤面。回傳 [(秒, 訊息)]。helps = 之前看過隊友打高幾次。"""
     clock, out = Clock(), []
     nop = lambda *a: None
     with S.patched(B_time=clock, B_summon_ready=lambda im: False, B_decompose_ready=lambda im: True,
                    B_upgrade_ok=lambda im, k: False, c_drag_cell=nop, c_swipe=nop, c_tap=nop):
         lr, seen, stable, t0 = B.LayoutRunner(), {}, {}, clock.now
+        lr.helps = helps
         while clock.now - t0 < secs:
             clock.now += every
             board, fresh = B.merge_board_reads(board_at(clock.now - t0), seen, stable, clock.now)
@@ -67,7 +68,32 @@ def t_joker_waits_for_partner():
 
 def t_joker_gives_up():
     cut = [t for t, a in play(lambda t: perfect(c13=("joker", 2, None)), 90) if "分解 小丑2（第3行第4列）" in a]
-    check(f"沒人幫忙打高：等 {B.JOKER_HOLD:.0f} 秒後照樣分解", cut and B.JOKER_HOLD < cut[0] < B.JOKER_HOLD + 3, str(cut[:2]))
+    check(f"隊友沒來打高這顆小丑：等 {B.JOKER_HOLD:.0f} 秒後照樣分解", cut and B.JOKER_HOLD < cut[0] < B.JOKER_HOLD + 3, str(cut[:2]))
+    cut = [t for t, a in play(lambda t: perfect(c13=("joker", 2 if t % 10 < 1.5 else 3, None)), 90) if "分解 小丑" in a]
+    check("點數讀數在 2、3 之間跳：不會一直重新計時", cut and cut[0] < B.JOKER_HOLD + 6, str(cut[:2]))
+    cut = [t for t, a in play(lambda t: perfect(c13=("joker", 2, None)), 10, helps=0) if "分解 小丑2（第3行第4列）" in a]
+    check("整場沒看過隊友打高（隊友不是倒轉殺）：不等，馬上分解", cut and cut[0] < 3, str(cut[:2]))
+
+
+def t_note_help():
+    """隊友打高的次數：別格自己升點才算；我們動過的格子、換了種類、只閃一下都不算。"""
+    def count(board_at, secs=12.0, fired_at=lambda t: set()):
+        lr, seen, stable, t = B.LayoutRunner(), {}, {}, 0.0
+        while t < secs:
+            t += 0.3
+            board, fresh = B.merge_board_reads(board_at(t), seen, stable, 100 + t)
+            fired = fired_at(t)
+            lr.note_help(board, fresh, stable, fired, 100 + t)
+            for i in fired:
+                seen.pop(i, None)
+                stable.pop(i, None)
+        return lr.helps
+    low = perfect(c3=("boulder", 4, "blue"))
+    check("隊友把一格打高兩次：算 2 次", count(lambda t: perfect(c3=("boulder", 4 + (t > 4) + (t > 8), "blue"))) == 2)
+    check("點數只閃 0.6 秒：不算", count(lambda t: perfect(c3=("boulder", 6, "blue")) if 4 < t < 4.6 else low) == 0)
+    check("我們自己合成的那格升點：不算", count(lambda t: perfect(c3=("boulder", 5, "blue")) if t > 4.2 else low,
+                                       fired_at=lambda t: {3} if 3.9 < t < 4.5 else set()) == 0)
+    check("換成別種、點數比較高：不算", count(lambda t: perfect(c3=("joker", 5, None)) if t > 4 else low) == 0)
 
 
 def t_joker_early_game():
@@ -94,7 +120,7 @@ def t_random_games():
     """隨機模擬整段收尾（tests/sim_layout.py）：不能有永遠卡住的局；有隊友打高小丑時要比較快。"""
     B.apply_deck("巨扭（旋律）")
     try:
-        t = [S.game(s, right=10)[0] for s in range(110)]       # 種子 2、31、58、87、102 以前會永遠卡住
+        t = [S.game(s, right=10)[0] for s in range(110)]       # 種子 54、99 以前會永遠卡住
         check("排好 10 格開始 110 局：沒有一局卡超過 30 分鐘", max(t) < 1800, str([s for s, x in enumerate(t) if x >= 1800]))
         new, old = ([S.game(s, right=13, help_gap=12.0, **k)[0] for s in range(100)] for k in ({}, dict(JOKER_HOLD_AT=99)))
         check(f"隊友會打高小丑：保留小丑平均 {sum(new) / 100:.0f} 秒排好、不保留 {sum(old) / 100:.0f} 秒", sum(new) < 0.8 * sum(old))
@@ -162,7 +188,7 @@ def t_held_guard():
 
 
 if __name__ == "__main__":
-    for t in (t_joker_waits_for_partner, t_joker_gives_up, t_joker_early_game, t_full_of_singles, t_random_games,
+    for t in (t_joker_waits_for_partner, t_joker_gives_up, t_joker_early_game, t_note_help, t_full_of_singles, t_random_games,
               t_done_watch, t_misread_boulder, t_held_guard):
         t()
     print("全部通過")

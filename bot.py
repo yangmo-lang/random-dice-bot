@@ -69,6 +69,7 @@ DECOMPOSE_CONFIRM = 3    # 分解前同一格要連續幾張讀到同一顆骰�
 DECOMPOSE_RETRY = 5.0    # 分解沒成功（冷卻計算有誤差）就等幾秒再試
 JOKER_HOLD_AT = 10       # 排好幾格以後，錯位的小丑先留著等隊友（倒轉殺）打高，升到同點就能複製
 JOKER_HOLD = 45.0        # 小丑剛出現、或剛升過點之後最多等幾秒；都沒再升才分解
+HELP_MIN = 3             # 這場看過隊友打高幾次才等小丑；隊友不是倒轉殺就不等，白等會讓收尾慢一成
 STUCK_SEC = 12.0         # 盤面滿、什麼都合不了幾秒（比魔劍冷卻久）→ 1 點雜物也拿去分解，不然會永遠卡住
 UNKNOWN_HOLD = 6.0       # 認不出來的格子沿用幾秒內的舊讀數
 SUMMON_TAPS = 2
@@ -2075,17 +2076,35 @@ class LayoutRunner:
         self.decomp_wait = 0.0
         self.last_sp = 0.0
         self.joker_up = {}      # 小丑格 → (讀穩的點數, 從什麼時候開始是這個點數)
+        self.pips = {}          # 格 → (種類, 點數)，讀穩的；用來看隊友有沒有幫忙打高
+        self.helps = 0          # 這場看到隊友打高幾次
         self.stuck_since = None  # 從什麼時候開始盤面滿、什麼都做不了
 
     def reset_transient(self):
         self.last_move = self.decomp = self.sword_victim = self.stuck_since = None
+        self.pips.clear()
 
     def reset_match(self):
         self.banned.clear()
         self.joker_up.clear()
+        self.helps = 0
         self.decomp_wait = 0.0
         self.melody_wait = 0.0
         self.reset_transient()
+
+    def note_help(self, board, fresh, stable, fired, now):
+        """數隊友幫忙打高的次數：不是我們這輪動過的格子、同一種骰子、點數變高。"""
+        rose = False
+        for i in fired:
+            self.pips.pop(i, None)
+            self.joker_up.pop(i, None)
+        for i in fresh - fired:
+            if is_stable(stable, board, fresh, i, now, 3, 0.8):
+                (k, p), old = board[i][:2], self.pips.get(i)
+                same = old is not None and old[0] == k
+                rose = rose or (same and p > old[1])
+                self.pips[i] = (k, max(p, old[1]) if same else p)      # 記最高點數：讀數來回跳不算
+        self.helps += rose
 
     def waiting_jokers(self, board, fresh, stable, keepers, need, now):
         """快排完時值得留著等隊友打高的錯位小丑：不分解、不拿去複製雜物。
@@ -2097,9 +2116,9 @@ class LayoutRunner:
         out = set()
         for i, d in board.items():
             if d[0] == "joker" and is_stable(stable, board, fresh, i, now, 2, 0.4):
-                p, t = self.joker_up.get(i, (None, now))
-                self.joker_up[i] = (d[1], t if d[1] == p else now)
-        if len(keepers) < JOKER_HOLD_AT:
+                p, t = self.joker_up.get(i, (0, now))
+                self.joker_up[i] = (max(p, d[1]), now if d[1] > p else t)      # 只有真的升點才重新計時
+        if len(keepers) < JOKER_HOLD_AT or self.helps < HELP_MIN:
             return out
         for i, (p, t) in self.joker_up.items():
             want = need.get(i)
@@ -2176,6 +2195,7 @@ class LayoutRunner:
                         or (cur_sv[0] != "unknown" and (cur_sv[0] != sv_dice[0] or fits(sv, cur_sv) or sv in km))):
                     self.sword_victim = None
             sword_lock = {self.sword_victim[0]} if self.sword_victim else set()
+            self.note_help(board, fresh, stable, fired, now)
             wait_j = self.waiting_jokers(board, fresh, stable, keepers, need, now)
             early = len(keepers) < SWORD_MID_AT
             decomp_ready = DECOMPOSE and now >= self.decomp_wait and not self.decomp and decompose_ready(img)

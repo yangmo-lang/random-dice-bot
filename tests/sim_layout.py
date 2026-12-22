@@ -1,8 +1,10 @@
-"""巨扭排版收尾的隨機模擬：從「已排好幾格（7 點）＋其餘亂的」開始，看多久 15 格全對。
-只模擬規則（召喚、合成、小丑複製、分解 60 秒冷卻、隊友倒轉殺每隔幾秒 +1），不碰畫面；跑的是真正的 bot.LayoutRunner。
+"""排版收尾的隨機模擬：從「已排好幾格（7 點）＋其餘亂的」開始，看多久 15 格全對。
+只模擬規則（召喚、合成、小丑複製、分解 60 秒冷卻、巨石觸發一半機會紅藍換位、隊友倒轉殺每隔幾秒 +1），不碰畫面；
+跑的是真正的 bot.LayoutRunner。
 魔劍、旋律的特殊能力沒有模擬（關掉），所以比實際慢；拿來比較改前改後，以及找會永遠卡住的盤面。
 
 跑法：OPENBLAS_NUM_THREADS=1 python -X utf8 tests/sim_layout.py --games 300 --right 13 --help-gap 12
+      月劍系：加 --deck 月劍魂（沒有小丑，兩行結果會一樣）
 """
 import argparse
 import contextlib
@@ -23,7 +25,6 @@ import bot as B
 import core as c
 
 IMG = np.zeros((960, 540, 3), np.uint8)
-KINDS = ("boulder", "warp", "melody", "joker", "sword")
 EMPTY = ("empty", 0, None)
 
 
@@ -59,13 +60,13 @@ def patched(**names):
 
 
 def game(seed, right=13, help_gap=0.0, cap=1800.0, **settings):
-    """跑一局，回傳 (秒數（到 cap 還沒排好就是 cap）, 最後盤面)。
+    """用目前的牌組跑一局，回傳 (秒數（到 cap 還沒排好就是 cap）, 最後盤面)。
     help_gap：隊友平均每幾秒打一發 +1（0 = 不幫忙）；settings：暫時改 bot 的參數，例如 JOKER_HOLD_AT=99。"""
     rnd, clock = random.Random(seed), Clock()
     want = {i: w.split("_")[0] for i, w in B.WANT.items()}
 
     def die(pip):
-        k = rnd.choice(KINDS)
+        k = rnd.choice(B.DICE)
         return (k, pip, rnd.choice(("red", "blue")) if k == "boulder" else None)
 
     cells = list(range(15))
@@ -78,7 +79,7 @@ def game(seed, right=13, help_gap=0.0, cap=1800.0, **settings):
             b[i] = die(rnd.choice((1, 1, 1, 2, 2, 3)))
             while b[i][0] == want[i]:
                 b[i] = die(b[i][1])
-    ok_at = dict(summon=0.0, decompose=0.0, help=0.0)
+    ok_at = dict(summon=0.0, decompose=0.0, help=0.0, trigger=0.0)
 
     def tap(x, y):
         free = [i for i in b if b[i] == EMPTY]
@@ -113,15 +114,25 @@ def game(seed, right=13, help_gap=0.0, cap=1800.0, **settings):
             b[i] = (b[i][0], b[i][1] + 1, b[i][2])
             ok_at["help"] = clock.now + help_gap * rnd.uniform(0.5, 1.5)
 
+    def trigger():                                      # 藍巨石打紅巨石：一半機會兩顆換位
+        blue, red = ([i for i in b if b[i][2] == k] for k in ("blue", "red"))
+        ok_at["trigger"] = clock.now + 3.0
+        if blue and red and rnd.random() < 0.5:
+            i, j = rnd.choice(blue), rnd.choice(red)
+            b[i], b[j] = b[j], b[i]
+
     fakes = dict(B_time=clock, B_SAVE_DECOMP=False, B_SWORD_CLEAR=False, B_KEEP_MELODY=0, B_USE_SWORD_MASTER=False,
                  B_summon_ready=lambda im: clock.now >= ok_at["summon"], B_upgrade_ok=lambda im, k: False,
                  B_decompose_ready=lambda im: clock.now >= ok_at["decompose"], c_tap=tap, c_drag_cell=drag, c_swipe=swipe)
     with patched(**fakes, **{"B_" + k: v for k, v in settings.items()}):
         lr, seen, stable, t0 = B.LayoutRunner(), {}, {}, clock.now
+        lr.helps = B.HELP_MIN if help_gap else 0        # 前面排好的那幾格就是隊友打高的
         while clock.now - t0 < cap:
             clock.now += 0.35
             if help_gap and clock.now >= ok_at["help"]:
                 partner()
+            if clock.now >= ok_at["trigger"]:
+                trigger()
             board, fresh = B.merge_board_reads(dict(b), seen, stable, clock.now)
             lr.expire_banned(clock.now)
             fired = set()
@@ -135,7 +146,7 @@ def game(seed, right=13, help_gap=0.0, cap=1800.0, **settings):
 
 
 def _job(a):
-    B.apply_deck("巨扭（旋律）")
+    B.apply_deck(a[4])
     return game(a[0], a[1], a[2], **a[3])[0]
 
 
@@ -144,10 +155,11 @@ def main():
     ap.add_argument("--games", type=int, default=300)
     ap.add_argument("--right", type=int, default=13, help="開始時已排好幾格")
     ap.add_argument("--help-gap", type=float, default=0.0, help="隊友平均每幾秒打一發 +1；0 = 不幫忙")
+    ap.add_argument("--deck", default="巨扭（旋律）")
     a = ap.parse_args()
     with mp.Pool(min(6, os.cpu_count() or 1)) as pool:
         for name, st in (("小丑不保留", dict(JOKER_HOLD_AT=99)), ("小丑保留（現在的設定）", {})):
-            t = sorted(pool.map(_job, [(s, a.right, a.help_gap, st) for s in range(a.games)]))
+            t = sorted(pool.map(_job, [(s, a.right, a.help_gap, st, a.deck) for s in range(a.games)]))
             print(f"{name}：中位 {statistics.median(t):.0f} 秒｜平均 {statistics.mean(t):.0f}｜第 90 百分位 "
                   f"{t[int(len(t) * 0.9)]:.0f}｜超過 30 分鐘 {sum(x >= 1800 for x in t)} 局")
 

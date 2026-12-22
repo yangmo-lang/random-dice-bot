@@ -113,6 +113,25 @@ def joker_star(crop):
     return float((ext * np.cos(5 * _RAY_A)).sum() / ext.sum() * 2)
 
 
+_JOKER_SPOTS = [(k, pips._SPOT_IDX[k][0]) for k in pips.SPOTS]
+
+
+def joker_dots(crop):
+    """小丑用彩度數點：每一刻所有圓點都是同一個鮮豔顏色，骰面是白底淡彩圈（彩度最多到圓點的 0.45）。
+    用對比度數的話，青綠色的中央點常被漏掉（3 點讀成 2 點），錄影裡 7% 讀錯。
+    取包含所有亮點位的最小點數（白球蓋住其中一顆也數得對）；太暗、或排法不合理回 None。"""
+    flat = crop[:, :, :3].reshape(-1, 3)
+    s = {}
+    for k, idx in _JOKER_SPOTS:
+        m = flat[idx].astype(np.float32).mean(axis=0)
+        s[k] = float(m.max() - m.min())
+    top = max(s.values())
+    if top < 60:
+        return None
+    on = {k for k, v in s.items() if v > 0.65 * top}
+    return min((n for n, spots in pips.LAYOUT.items() if on <= spots), default=None)
+
+
 def joker_pip(crop, n):
     """小丑判成 1 或 7 點時用中央形狀覆核（其他點數、量不出來就維持原判）。"""
     v = joker_star(crop) if n in (1, 7) else None
@@ -437,6 +456,7 @@ class Classifier:
                 return ("unknown", 0, None)   # 縮小換位中的跳躍動畫格不誤判點數、不空拖
             return (name, cpip, True)
         # 先跑中央邊緣（比 count_pips 快 5 倍）：7 點星星直接短路，維持期全 7 點紅巨石／扭曲免跑 count_pips
+        dots = joker_dots(crop) if name == "joker" else None
         cm = self._center_mat.get(name)
         sims = None
         top = None
@@ -447,7 +467,8 @@ class Classifier:
             sims = {p: float(scores[a:b].max()) for p, a, b in slices}
             if sims:
                 top = max(sims, key=sims.get)
-                if top == 7 and (sims[7] >= STAR_SIM or (
+                # 小丑數出別的點數、中央又不是星形 → 不是 7 點（爆開的光點會讓星星旁邊多一個亮點位）
+                if top == 7 and (dots in (None, 1) or (joker_star(crop) or 0) >= JOKER_STAR_MIN) and (sims[7] >= STAR_SIM or (
                         self.y[j0][1] == 7 and sims[7] >= 0.36 and sims[7] - sims.get(1, 0.0) >= 0.06)):
                     return (name, joker_pip(crop, 7) if name == "joker" else 7, charged)
         # 跟某個非 7 點模板幾乎一模一樣（>0.96）且明顯比別的點數像 → 直接信模板點數，也省掉 count_pips
@@ -457,10 +478,10 @@ class Classifier:
             if mask is None or not mask.any() or float(d[j0] - d[mask].max()) > 0.03:
                 n = self.y[j0][1]
         if n is None:
-            n = pips.count_pips(crop)
+            n = dots or pips.count_pips(crop)
         if name == "metastasis" and float(crop[12:40, 12:40].astype(np.float32).mean()) < 135:
             n = metastasis_pips(crop)      # 深色首領外觀的菱形／中央圓點，count_pips 會多算
-        if sims and top == 1 and n != 1 and sims[1] - sims.get(n, -1.0) > 0.15:
+        if sims and top == 1 and n != 1 and not dots and sims[1] - sims.get(n, -1.0) > 0.15:
             n = 1
         # 判成 1 點時，用 14x14 正中央緊密邊緣覆核：藍巨石水位線常干擾 24x24 造成 7 星誤判為 1 星
         if n == 1:
