@@ -308,6 +308,70 @@ def t_stable_anti_leak_and_red_protection():
         B.card_bonus, B.boss_info, B.wave_number, B.late_mode = old_cb, old_bi, old_wn, old_lm
 
 
+def t_no_shot_at_just_swapped_red():
+    """剛打過的紅巨石可能已經換成同點數的藍，畫面還沒換過來時不拿同點數的滿藍再打（會變成合成，2026-12-23 實戰）。"""
+    import numpy as np
+    img = np.zeros((960, 540, 3), np.uint8)
+    old_field, old_drag = B.field, B.c.drag_cell
+    drags = []
+    B.c.drag_cell = lambda a, c_, ms=250: drags.append((a, c_))
+    B.field = lambda im, **k: (True, True, False)
+
+    def second(dt, src, other, fresh=FRESH, single_red=False):
+        """第 0 格（2 點滿藍）打第 14 格（唯一的紅），dt 秒後第 0 格讀成 src、另一顆藍（第 1 格）讀成 other：回傳有沒有再打。"""
+        wb = B.WaveBossTracker()
+        b = {i: ("warp", 1, None) for i in range(15)}
+        b[0], b[1], b[14] = ("boulder", 2, "charged"), ("boulder", other[1], "blue"), ("boulder", 1, "red")
+        drags.clear()
+        wb.trigger_boulders(img, b, FRESH, {}, 10.0, hold=False, boss_wave=False, keep=2, single_red=single_red)
+        assert drags == [(0, 14)], drags
+        t = wb.last_trig
+        b[0], b[1] = src, other
+        drags.clear()
+        wb.trigger_boulders(img, b, fresh, {}, t + dt, hold=False, boss_wave=False, keep=2, single_red=single_red)
+        return drags == [(1, 14)]
+
+    full, used, two, three = ("boulder", 2, "charged"), ("boulder", 2, "blue"), ("boulder", 2, "charged"), ("boulder", 3, "charged")
+    try:
+        check("剛打過的紅、來源還看不出結果：同點數的滿藍先不打（可能已換位，會合掉）", not second(0.25, full, two))
+        check("來源變空格／看不懂（正在換位）也先不打", not second(0.25, ("empty", 0, None), two) and not second(0.25, used, two, FRESH - {0}))
+        check("看到來源已經放電（沒換位）：立刻接著打", second(0.25, used, two))
+        check("點數不同不會合成：立刻接著打", second(0.25, full, three))
+        check("過了 0.6 秒還看不出來就照打，不卡住", second(0.65, full, two))
+    finally:
+        B.field, B.c.drag_cell = old_field, old_drag
+
+
+def t_knight_keeps_five():
+    """第 14 回合：6 顆滿藍只放 1 顆清小怪、留 5 顆等騎士；其他 boss 前、45 回合後照舊。"""
+    import numpy as np
+    img = np.zeros((960, 540, 3), np.uint8)
+    old_field, old_drag = B.field, B.c.drag_cell
+    drags = []
+    B.c.drag_cell = lambda a, c_, ms=250: drags.append((a, c_))
+    B.field = lambda im, **k: (True, True, False)
+
+    def shots(blues, keep, **state):
+        wb = B.WaveBossTracker()
+        for k, v in state.items():
+            setattr(wb, k, v)
+        b = {i: ("warp", 1, None) for i in range(15)}
+        b.update({i: ("boulder", 1, "red") for i in range(5)})
+        b.update({i: ("boulder", 3, "charged") for i in range(5, 5 + blues)})
+        drags.clear()
+        wb.trigger_boulders(img, b, FRESH, {}, 10.0, hold=True, boss_wave=False, keep=keep)
+        return len(drags)
+
+    try:
+        check("騎士前 6 顆滿藍：留 5 放 1", shots(6, B.BOSS_KEEP_KNIGHT, knight_next=True) == 1)
+        check("騎士前 5 顆滿藍：留 4 放 1", shots(5, B.BOSS_KEEP_KNIGHT, knight_next=True) == 1)
+        check("騎士前 8 顆滿藍：留 5 放 3", shots(8, B.BOSS_KEEP_KNIGHT, knight_next=True) == 3)
+        check("一般 boss 前 6 顆滿藍：留 2 放 4（照舊）", shots(6, B.BOSS_KEEP_CHARGED) == 4)
+        check("45 回合後 6 顆滿藍：至少放 2 顆清小怪（照舊）", shots(6, B.BOSS_KEEP_LATE, knight_next=True, is_late=True) == 2)
+    finally:
+        B.field, B.c.drag_cell = old_field, old_drag
+
+
 def t_single_red_anchor_tracking():
     """驗證維持期單紅固定目標：
     1. 多紅多藍時每輪只打同一顆紅，其餘紅巨石完全不動；
@@ -573,7 +637,7 @@ def t_sword_merge_decompose_rules():
     keepers3, fodder3, _ = B.split_board(b3)
     check("同時有 轉換2 與 扭曲3 時，分解優先清會亂換位的 轉換2", B.pick_decompose(b3, fodder3, keepers3, fodder3) == 5)
 
-    # 4. 騎士前一回合（回合 14）留藍拉高至 BOSS_KEEP_KNIGHT (4)
+    # 4. 騎士前一回合（回合 14）留藍拉高至 BOSS_KEEP_KNIGHT (5)：2026-12-23 階級低的帳號打 4 發騎士還剩 9% 血，照樣被轉盤
     wb = B.WaveBossTracker()
     img = np.zeros((960, 540, 3), np.uint8)
     old_cb, old_bi, old_wn, old_lm = B.card_bonus, B.boss_info, B.wave_number, B.late_mode
@@ -584,7 +648,7 @@ def t_sword_merge_decompose_rules():
     try:
         wb.update_wave(img, 10.0)
         _, hold, _, keep = wb.update_wave(img, 10.2)
-        check("第 14 回合（騎士前）留藍自動提高至 BOSS_KEEP_KNIGHT (4)", hold and wb.knight_next and keep == B.BOSS_KEEP_KNIGHT == 4)
+        check("第 14 回合（騎士前）留藍自動提高至 BOSS_KEEP_KNIGHT (5)", hold and wb.knight_next and keep == B.BOSS_KEEP_KNIGHT == 5)
     finally:
         B.card_bonus, B.boss_info, B.wave_number, B.late_mode = old_cb, old_bi, old_wn, old_lm
 
@@ -650,7 +714,7 @@ def t_coop_flow_fixes():
     1. 不因隊友上方私人直路（y<365）空放巨石或過早判出王；
     2. 維持期單紅被沉默時，不同藍巨石連撞同一紅 2 次即快速換紅（但唯一紅永不封死）；
     3. 全單色 15/15（0 藍或 0 紅）時 unstick_monocolor 釋放 1 格解鎖；
-    4. 第 14 回合（騎士前）切換瞬間日誌即正確印出留 4 顆。"""
+    4. 第 14 回合（騎士前）切換瞬間日誌即正確印出留 BOSS_KEEP_KNIGHT 顆。"""
     import numpy as np
     B.apply_deck("巨扭")
     img = np.zeros((960, 540, 3), np.uint8)
@@ -696,14 +760,15 @@ def t_coop_flow_fixes():
         wb.update_wave(img, 12.2)
         check("隊友上路王走到共用轉角（own_left>=2200）時立刻判 boss_out", wb.boss_out)
 
-        # 4. 第 14 回合進 pre 瞬間日誌即正確印出留 4 顆
+        # 4. 第 14 回合進 pre 瞬間日誌即正確印出留 BOSS_KEEP_KNIGHT 顆
         wb14 = B.WaveBossTracker()
         B.card_bonus = lambda im: 1
         B.boss_info = lambda im, **k: (3, True, False)
         B.wave_number = lambda im: 14
         wb14.update_wave(img, 10.0)
         acts14, hold14, _, keep14 = wb14.update_wave(img, 10.2)
-        check("第 14 回合切換瞬間日誌與實際都留 4 顆藍", hold14 and keep14 == 4 and any("留 4 顆" in a for a in acts14))
+        check("第 14 回合切換瞬間日誌與實際都留 5 顆藍",
+              hold14 and keep14 == B.BOSS_KEEP_KNIGHT and any(f"留 {B.BOSS_KEEP_KNIGHT} 顆" in a for a in acts14))
     finally:
         B.c.ROWS_Y[:] = old_rows
         B.path_zones, B.white_zones, B.card_bonus, B.boss_info, B.wave_number, B.late_mode, B.wave_banner = (
@@ -1111,7 +1176,7 @@ def t_juniu_deck_detect_and_late_waves():
             B.late_mode = lambda im: False
             wb_w4.update_wave(img_z, 300.0)
             _, hold14, _, keep14 = wb_w4.update_wave(img_z, 300.2)
-            check("第 14 回合圓點閃爍變 2 時仍穩判 pre 並留 4 藍", hold14 and keep14 == 4)
+            check("第 14 回合圓點閃爍變 2 時仍穩判 pre 並留 5 藍", hold14 and keep14 == B.BOSS_KEEP_KNIGHT)
 
             # 14. 46–110 回合（cb=2）單幀 OCR 誤讀成 wave=5 時，is_late 不退回 False
             wb_50 = B.WaveBossTracker()
@@ -1307,7 +1372,8 @@ if __name__ == "__main__":
     for f in (t_two_fails_ban, t_success_resets, t_swap_is_success, t_stale_ignored, t_not_seen_waits,
               t_expired_banned_dict_ignored, t_high_pip_blue_first,
               t_boss_instant_burst, t_layout_logic_fixes, t_blue_only_maintenance,
-              t_stable_anti_leak_and_red_protection, t_single_red_anchor_tracking,
+              t_stable_anti_leak_and_red_protection, t_no_shot_at_just_swapped_red, t_knight_keeps_five,
+              t_single_red_anchor_tracking,
               t_wave111_and_boss_warp_reserve, t_five_digit_wave_support,
               t_sword_merge_decompose_rules, t_similar_layout_and_trigger_safeguards,
               t_coop_flow_fixes, t_seven_star_not_misread_as_one,

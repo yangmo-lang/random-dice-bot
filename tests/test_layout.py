@@ -137,6 +137,25 @@ def t_random_games():
         B.apply_deck("巨扭")
 
 
+def t_summon_after_drag():
+    """同一輪又要召喚又要拖曳：一定先拖。按完召喚 0.1 秒內就拖，連線對局有三成遊戲不收，那格白等 15 秒。"""
+    log, clock = [], Clock()
+    b = perfect(c13=("empty", 0, None), c6=("warp", 1, None), c12=("warp", 1, None))
+    with S.patched(B_time=clock, B_summon_ready=lambda im: True, B_decompose_ready=lambda im: False,
+                   B_upgrade_ok=lambda im, k: False, B_sword_pick=lambda v: "not_open", c_swipe=lambda *a: None,
+                   c_drag_cell=lambda *a: log.append("拖"), c_tap=lambda *a: log.append("召喚") if a == c.SUMMON else None):
+        lr, seen, stable = B.LayoutRunner(), {}, {}
+        lr.last_sword = clock.now + 999            # 魔劍冷卻中，這輪只有合成跟召喚
+        for _ in range(4):
+            clock.now += 0.4
+            board, fresh = B.merge_board_reads(dict(b), seen, stable, clock.now)
+            log.clear()
+            lr.step(IMG, None, board, fresh, seen, stable, set(), [], clock.now, False)
+            if "拖" in log:
+                break
+    check("同一輪有合成也有召喚：先拖完才按召喚", "拖" in log and "召喚" in log and log.index("拖") < log.index("召喚"), str(log))
+
+
 def t_done_watch():
     """月劍系排完自動停：有格子常被特效遮住也要停得下來；有一格是錯的就不能停。"""
     B.apply_deck("月劍魂")
@@ -216,7 +235,7 @@ def t_joker_star_covered():
 
 
 if __name__ == "__main__":
-    for t in (t_joker_waits_for_partner, t_joker_gives_up, t_joker_early_game, t_note_help, t_full_of_singles, t_random_games,
+    for t in (t_joker_waits_for_partner, t_joker_gives_up, t_joker_early_game, t_note_help, t_full_of_singles, t_summon_after_drag, t_random_games,
               t_done_watch, t_misread_boulder, t_held_guard, t_joker_star_covered):
         t()
     print("全部通過")

@@ -426,10 +426,21 @@ def test_knight_replay():
     J._bb_knight(None, None, None, 0.0, False)      # 黑盒子關掉：什麼都不做
 
 
+def test_popup_join_room():
+    """「通知」對話框自動按確認；合作「加入」視窗（要輸入房間編號）確認鈕在同一個位置，不能按。顏色照實際畫面。"""
+    img = np.full((960, 540, 3), (20, 22, 45), np.uint8)
+    assert not B.popup_ok(img)
+    img[237:662, 26:514] = (231, 235, 239)      # 面板
+    img[559:629, 178:362] = (253, 167, 20)      # 確認鈕
+    assert B.popup_ok(img)
+    img[425:471, 98:442] = (199, 207, 223)      # 編號輸入框
+    assert not B.popup_ok(img)
+
+
 def main():
     if first_frame() is None:
         print("沒有 mon4 錄影，略過需要畫面的測試")
-        tests = [test_helpers, test_record_late, test_prune_files_keeps_late, test_knight_replay]
+        tests = [test_helpers, test_record_late, test_prune_files_keeps_late, test_knight_replay, test_popup_join_room]
     else:
         tests = [v for k, v in sorted(globals().items()) if k.startswith("test_")]
     for t in tests:

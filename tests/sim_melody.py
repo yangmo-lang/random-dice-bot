@@ -274,7 +274,7 @@ def game(seed, o, trace=None, ally=None):
         blues, reds = ready_blues(), [i for i, d in enumerate(b) if d is not None and d.k == "boulder" and d.col == "red" and not d.lock]
         if kn and kn - HOLD_SEC <= clock.now - t0 < kn:
             n = sum(d is not None and d.k == "boulder" and d.col == "blue" for d in b)
-            if len(blues) <= min(B.BOSS_KEEP_KNIGHT, n - 2 if n >= 6 else n - 1):
+            if len(blues) <= min(B.BOSS_KEEP_KNIGHT, n - 1):
                 return
         if not blues or not reds:
             return
@@ -325,7 +325,10 @@ def game(seed, o, trace=None, ally=None):
             elif d is None:
                 out[i] = ("empty", 0, None)
             elif d.k == "boulder":
-                out[i] = ("boulder", d.p, "red" if d.col == "red" else ("charged" if clock.now >= d.charge else "blue"))
+                full_blue, p = d.col != "red" and clock.now >= d.charge, d.p
+                if full_blue and p == 1 and o.get("misread") and rnd.random() < o["misread"]:
+                    p = rnd.choices((7, 3, 5), (52, 8, 1))[0]      # 補模板前，充滿的 1 點有六成讀錯
+                out[i] = ("boulder", p, "red" if d.col == "red" else ("charged" if full_blue else "blue"))
             elif d.k == "melody" and d.ready > clock.now:
                 prog = 1.0 - (d.ready - clock.now) / MELODY_CD
                 if o["see"]:
@@ -455,18 +458,19 @@ def main():
     ap.add_argument("--knight-kill", type=int, choices=(0, 1), default=0,
                     help="1 = 騎士出生時滿藍夠多（4 顆以上）就不換盤，時間一律從開局算")
     ap.add_argument("--miss", type=float, default=0, help="每次拖曳遊戲沒收到的機率（實戰約 0.07）；0 = 都收得到")
+    ap.add_argument("--misread", type=float, default=0, help="充滿的 1 點巨石讀錯點數的機率（2026-12-23 補模板前實測 0.61，補之後約 0.03）")
     ap.add_argument("--jobs", type=int, default=6)
     ap.add_argument("--json", default=None, help="每局原始數字存這個檔")
     a = ap.parse_args()
     o = dict(start=a.start, wrong=a.wrong, help_gap=a.help_gap, see=a.see, keep_source=a.keep_source,
-             late_summons=a.late_summons, knight=a.knight, knight_kill=a.knight_kill, miss=a.miss)
+             late_summons=a.late_summons, knight=a.knight, knight_kill=a.knight_kill, miss=a.miss, misread=a.misread)
     init_worker(a.set)                            # 先在主行程驗一次：打錯名字直接報錯（放進 Pool 初始化會無限重生子行程）
     t_wall = time.time()
     with mp.Pool(max(1, a.jobs), initializer=init_worker, initargs=(a.set,)) as pool:
         rows = pool.map(_job, [(a.seed0 + s, o) for s in range(a.games)], chunksize=2)
     wall = time.time() - t_wall
     print(f"程式碼：{CODE_DIR}｜start={a.start} wrong={a.wrong} help-gap={a.help_gap} see={a.see} "
-          f"keep-source={a.keep_source} knight={a.knight} miss={a.miss} set={a.set or '無'}｜{a.games} 局，牆鐘 {wall:.0f} 秒")
+          f"keep-source={a.keep_source} knight={a.knight} miss={a.miss} misread={a.misread} set={a.set or '無'}｜{a.games} 局，牆鐘 {wall:.0f} 秒")
     print(f"{'指標':<12}{'平均':>9}{'中位':>9}{'P90':>9}{'標準誤':>8}  備註")
     names = [("t14", "t14 秒"), ("t15", "t15 秒"), ("goal", "goal 秒"), ("right5", "前300秒放對格"),
              ("summon1", "第1分鐘召喚"), ("summon2", "第2分鐘召喚"), ("merge", "合成"), ("joker", "小丑複製"),

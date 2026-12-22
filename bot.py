@@ -86,6 +86,7 @@ MINION_WAIT_WARP = 5.0   # 有怪但還沒進扭曲範圍：先留著等它進�
 MINION_TRIGGER_GAP = 2.0  # 小怪回合巨石一次只放一顆，間隔幾秒（使用者 2026-12-16：小怪層慢慢放；
                           # 2026-12-18 使用者改「打有效傷害為主」→ 先等 MINION_WAIT_WARP 秒讓怪進扭曲範圍）
 MINION_WARP_GAP = 0.5     # 維持期單紅模式：小怪在扭曲內（未快漏怪、非王波）至少間隔幾秒放一顆，減少無謂換位
+HIT_SETTLE = 0.6          # 剛打過的紅巨石，幾秒內不再拿同點數的滿藍打它（換位了就會變成合成，見 _unsettled_pairs）
 ANCHOR_SETTLE_MAX = 0.45  # 單紅模式觸發後，最多等幾秒讓畫面反映 50% 換位／放電結果（> TRIG_CHECK 0.40）
 LEAK_GAP = 0.6            # 45 回合前、boss 前一回合：漏怪急救打一發之後，等幾秒看打死了沒才補下一發。拖完約 0.4 秒畫面才看得到結果，
                           # 每輪（約 0.25 秒）都補的話第二發一定是瞎打；出口警戒段走完要 2.5–3 秒，等得起。
@@ -97,7 +98,7 @@ BOSS_WARP_PX = 950       # 扭曲範圍門檻（3 顆 7 星扭曲光圈底噪 �
 BOSS_GONE_PX = 1500     # boss 出生後左邊路線差異低於這個（加上橫路、出口也沒怪）= boss 沒了
 BOSS_FALLBACK = 15.0     # boss 回合開始幾秒還沒偵測到出場，就當作出來了（練習模式沒有背景圖）
 BOSS_KEEP_CHARGED = 2   # 前期一般單王前一回合留幾顆充滿的藍巨石（依場上藍總數動態封頂，至少留藍清小怪）
-BOSS_KEEP_KNIGHT = 4    # 第 14 回合（騎士前）留 4 顆充滿藍巨石避免被轉盤
+BOSS_KEEP_KNIGHT = 5    # 第 14 回合（騎士前）留 5 顆充滿藍巨石避免被轉盤（一發剩 42～53% 血、出生 2 秒就轉盤，階級低的帳號 4 發不夠）
 BOSS_KEEP_LATE = 6      # 45 回合後雙 boss（含第 44 回合）：最多留 6 顆（依 total_blues-2 動態封頂：7 藍留 5、8 藍留 6，讓第 1、2 隻王各有 3 發齊射；快漏怪時解除保留）
 BOSS_WARP_RESERVE = 0   # 零延遲出生秒殺：4500+ 回合王前搖僅 1.0 秒、走進圈前就會放技能，不等進圈直接在傳送門露頭當幀並行連發秒掉
 BOSS_WARP_WAIT = 0.0    # 不等進圈（保留常數供調參）
@@ -208,8 +209,13 @@ POPUP_OK = (270, 592)   # 「通知」對話框的黃色確認鈕
 
 def popup_ok(img):
     """遊戲的「通知」對話框（例如網路斷線時的「網路連線不穩定，遊戲將重新連線」）：
-    中間淺灰面板 + 下方黃色確認鈕。位置從 2026-12-16 使用者截圖換算。"""
+    中間淺灰面板 + 下方黃色確認鈕。位置從 2026-12-16 使用者截圖換算。
+    合作的「加入」視窗（輸入房間編號）確認鈕在同一個位置：有輸入框就不是通知。以前每 2 秒按一次確認，
+    鍵盤一直被關掉，腳本先開著的話第二台打不進編號（2026-12-23 兩台測試發現）。"""
     if img.shape[0] < 960:
+        return False
+    box = img[438:458, [112, 124, 416, 428], :3].astype(int)      # 輸入框的左右兩端，灰藍色
+    if abs(box - (199, 207, 223)).max() < 14:
         return False
     px = img[565:620, 200:340, :3]
     yellow = ((px[:, :, 0] > 230) & (px[:, :, 1] > 150) & (px[:, :, 1] < 200) & (px[:, :, 2] < 80)).mean()
@@ -1252,6 +1258,7 @@ class WaveBossTracker:
         self.last_trig = 0.0
         self.out_since = None
         self.trig_at = {}
+        self.hit_at = {}            # 目標紅格 → (來源藍格, 來源點數, 打的時間)
         self.anchor_red = None
         self.anchor_pair = None
         self.anchor_fired_at = 0.0
@@ -1419,7 +1426,7 @@ class WaveBossTracker:
                 self.knight_next = (self.knight_next or bool(k_gray)   # boss 前一回合只要有一張認出騎士圖示就記住
                                     or (wave_no is not None and boss_kind(wave_no + 1) == KNIGHT_KIND))
                 if self.knight_next and not late and wave_no != 44:
-                    keep = max(keep, BOSS_KEEP_KNIGHT)                 # 騎士前一回合（如第 14 回合）提高留藍至 4 顆避免被轉盤
+                    keep = max(keep, BOSS_KEEP_KNIGHT)                 # 騎士前一回合（如第 14 回合）多留幾顆避免被轉盤
             if boss_wave_flag_lit(self.wave_state, k_lit):
                 self.knight_next = True                                # boss 回合圖示亮起是亮的騎士
             if self.is_late:
@@ -1516,6 +1523,19 @@ class WaveBossTracker:
         self.anchor_red = cands[0]
         return self.anchor_red, False
 
+    def _unsettled_pairs(self, board, fresh, now):
+        """剛打過、畫面還看不出有沒有換位的紅巨石：一半機會那格已經換成同點數的藍，再拿同點數的滿藍打過去，
+        遊戲會當成合成，兩顆藍變成一顆隨機骰子（2026-12-23 實戰加練習約 1650 發有 5 次，一次少 2～3 格）。
+        回傳這時不能配的 (藍, 紅)；看到來源那格已經放電（＝沒換位）或過了 HIT_SETTLE 秒就解禁。"""
+        out = set()
+        for r, (b, p, t) in list(self.hit_at.items()):
+            d = board.get(b, ("unknown", 0, None))
+            if now - t >= HIT_SETTLE or (b in fresh and d == ("boulder", p, "blue")):
+                del self.hit_at[r]
+            elif p < 7:
+                out |= {(i, r) for i, e in board.items() if e[0] == "boulder" and e[1] == p}
+        return out
+
     def trigger_boulders(self, img, board, fresh, banned, now, hold, boss_wave, keep,
                          allow_trigger=True, blue_only=False, single_red=False):
         """依場上怪物與 boss 狀態決定並執行巨石觸發，回傳 (fired, acts)。"""
@@ -1565,6 +1585,8 @@ class WaveBossTracker:
                 only_red, waiting = self._resolve_anchor_red(board, fresh, no_dst, blues, ban_pairs, now)
                 if waiting:
                     return fired, acts
+            if only_red is None:
+                ban_pairs = ban_pairs | self._unsettled_pairs(board, fresh, now)
             moves = plan_boulders_all(board, no_src, blue_only=blue_only, dst_ban=no_dst,
                                       ban_pairs=ban_pairs, only_red=only_red, soft_ban=self.tw.soft_banned(now),
                                       fresh_dst=fresh)
@@ -1574,9 +1596,11 @@ class WaveBossTracker:
                     # 若下一幀（0.15s 後）仍有怪在出口會立刻再補 1 顆，保命與留藍兼得（45 回合前等 LEAK_GAP 秒看到結果再補）
                     moves = moves[:1] if self.is_late or now - self.last_trig >= LEAK_GAP else []
                 else:
-                    # boss 前且怪還沒過出口警戒段：動態封頂保留數（藍 ≤5 留 total-1、藍 ≥6 留 total-2，最多留 keep 顆，保底留藍清小怪）
+                    # boss 前且怪還沒過出口警戒段：動態封頂保留數（藍 ≤5 留 total-1、藍 ≥6 留 total-2，最多留 keep 顆，保底留藍清小怪；
+                    # 45 回合前的騎士一律 total-1：第 14 回合小怪弱，盤面被轉掉要多花四分鐘重排）
                     total_blues = sum(1 for d in board.values() if d[0] == "boulder" and d[2] in ("blue", "charged"))
-                    eff_keep = min(keep, max(1, total_blues - 2)) if total_blues >= 6 else min(keep, max(0, total_blues - 1))
+                    spare = 2 if total_blues >= 6 and (self.is_late or not self.knight_next) else 1
+                    eff_keep = min(keep, max(0, total_blues - spare))
                     charged = sum(1 for i, d in board.items()
                                   if i not in no_src and d[0] == "boulder" and d[2] == "charged")
                     moves = moves[:max(0, charged - eff_keep)]
@@ -1625,6 +1649,7 @@ class WaveBossTracker:
                 acts.append(msg)
                 fired |= {b, r}
                 self.trig_at[b] = t_done
+                self.hit_at[r] = (b, board[b][1], t_done)
                 self.tw.record(b, r, t_done, both_charged=(board[r][0] == "boulder" and board[r][2] == "charged"))
                 if use_single_red and not blue_only:
                     self.anchor_red = r
@@ -2161,7 +2186,7 @@ class LayoutRunner:
 
     def step(self, img, clf, board, fresh, seen, stable, fired, acts, now, boss_crit,
              practice_sp=False, basic=False, allow_transfer=True, allow_sword_master=True):
-        """執行一輪排版期決策與操作（召喚→魔劍→小丑／旋律／合成／卡盤→分解→升級→拖曳）。
+        """執行一輪排版期決策與操作（魔劍→小丑／旋律／合成／卡盤→分解→升級→拖曳→召喚）。
         回傳更新後的 (img, board, fresh, now)。"""
         def split():
             keepers, fodder, need = split_board(board)
@@ -2180,10 +2205,9 @@ class LayoutRunner:
             c.sleep(0.3)
             img = c.screencap()
             can_summon = summon_ready(img)
-        if has_empty and can_summon:
-            for _ in range(SUMMON_TAPS):
-                c.tap(*c.SUMMON)
-            acts.append("召喚")
+        # 召喚排在這輪最後才按：按完 0.1 秒內就拖，遊戲常不理那一手，那格白等 15 秒。
+        # 2026-12-23 連線對局：先召喚再拖 30 次漏 9 次，只拖 90 次漏 0 次
+        summon = has_empty and can_summon
 
         keepers, fodder, need = split()
         move = None
@@ -2350,6 +2374,10 @@ class LayoutRunner:
                 self.melody_wait = time.time() + MELODY_SETTLE
             acts.append(msg)
             fired |= {a, b}
+        if summon:
+            for _ in range(SUMMON_TAPS):
+                c.tap(*c.SUMMON)
+            acts.append("召喚")
         return img, board, fresh, now
 
 
