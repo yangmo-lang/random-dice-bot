@@ -1,0 +1,34 @@
+{
+  "name": "倒轉殺（有特性）",
+  "說明": "合作倒轉殺：暗殺有 10 階「目標瞄準」特性（落點 = 合併目的格在對方盤面同行同列那格）。自己五顆：暗殺、回音、小丑、時光、轉移；用時光存檔、爆發、召回還原。主程式 daozhuan.py。",
+  "strategy": "rewind",
+  "dice": [
+    "assassin",
+    "echo",
+    "joker",
+    "timewinder",
+    "metastasis"
+  ],
+  "layout": [
+    "X X X X X",
+    "X X X X X",
+    "X X X X X"
+  ],
+  "codes": {
+    "X": "assassin"
+  },
+  "settings": {},
+  "rewind": {
+    "TRAIT": true,
+    "PARTNER_DECK": "巨扭",
+    "SAVE_MIN_SHOTS": 4,
+    "SAVE_PATIENCE": 20.0,
+    "KEEP_ASSASSIN": 5,
+    "KEEP_TIME": 2,
+    "UPGRADE": [
+      "timewinder",
+      "echo"
+    ],
+    "DRAG_MS": 80
+  }
+}

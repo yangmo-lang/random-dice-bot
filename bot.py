@@ -111,7 +111,7 @@ DECK_NAME = "巨扭"
 # 用 --deck 名稱，或環境變數 RDBOT_DECK（啟動器 launcher.py 會設）。
 
 DECK_DIR = c.res_dir("decks")
-STRATEGIES = {"layout"}   # 目前只有「照版面排」這種打法
+STRATEGIES = {"layout", "rewind"}   # layout = 照版面排；rewind = 倒轉殺（daozhuan.py，參數在牌組檔的 "rewind" 區塊，由 daozhuan 讀）
 
 
 def apply_deck(name_or_path):
@@ -138,7 +138,8 @@ def apply_deck(name_or_path):
 
 
 ZH = {"boulder": "巨石", "warp": "扭曲", "transfer": "轉換", "melody": "旋律", "joker": "小丑",
-      "sword": "魔劍", "empty": "空", "blocked": "擋"}
+      "sword": "魔劍", "empty": "空", "blocked": "擋",
+      "assassin": "暗殺", "echo": "回音", "timewinder": "時光", "metastasis": "轉移"}   # 後四個是倒轉殺的骰子（metastasis 轉移 ≠ transfer 轉換）
 COLOR_ZH = {"red": "紅", "blue": "藍", "charged": "滿"}
 
 if os.environ.get("RDBOT_DECK"):      # 要放在 ZH 定義之後

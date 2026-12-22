@@ -167,6 +167,31 @@ def degrade(crop):
     return np.asarray(im)
 
 
+_META_OUT = ("TL", "TR", "ML", "MR", "BL", "BR")
+_META_LAYOUTS = ((0, ()), (2, ("TR", "BL")), (4, ("TL", "TR", "BL", "BR")), (6, _META_OUT))
+
+
+def metastasis_pips(crop):
+    """轉移（metastasis）的點數。淺色版直接用 pips.count_pips；深色「首領骰子」外觀（中央亮度 < 135）
+    中央可能是粉紅菱形（裝飾，不算點）或白圈圓點（算 1 點），count_pips 會把菱形多算成中央點 →
+    只用 TL/TR/ML/MR/BL/BR 六個點位判外圈（0/2/4/6 顆），中央有圓點（沒有粉紅菱形）才再加 1；全無 = 1 點（只有中央）。"""
+    if float(crop[12:40, 12:40].astype(np.float32).mean()) >= 135:
+        return pips.count_pips(crop)
+    s = pips.spot_scores(crop)
+    best, bv = 0, -1e9
+    for n, on in _META_LAYOUTS:
+        if on:
+            off = [k for k in _META_OUT if k not in on]
+            v = sum(s[k] for k in on) / len(on) - (sum(s[k] for k in off) / len(off) if off else 0.0)
+        else:
+            v = -sum(s[k] for k in _META_OUT) / len(_META_OUT)
+        if v > bv:
+            best, bv = n, v
+    ctr = crop[17:35, 17:35].astype(np.int16)
+    diamond = int(((ctr[:, :, 0] > 190) & (ctr[:, :, 1] < 120) & (ctr[:, :, 2] > 90)).sum()) >= 10
+    return max(1, best + (0 if diamond else 1))
+
+
 def deck_dice():
     """目前牌組的骰子（環境變數 RDBOT_DECK）；沒設就回傳 None = 全部模板都用。"""
     import json
@@ -397,6 +422,8 @@ class Classifier:
                 n = self.y[j0][1]
         if n is None:
             n = pips.count_pips(crop)
+        if name == "metastasis" and float(crop[12:40, 12:40].astype(np.float32).mean()) < 135:
+            n = metastasis_pips(crop)      # 深色首領外觀的菱形／中央圓點，count_pips 會多算
         if sims and top == 1 and n != 1 and sims[1] - sims.get(n, -1.0) > 0.15:
             n = 1
         # 判成 1 點時，用 14x14 正中央緊密邊緣覆核：藍巨石水位線常干擾 24x24 造成 7 星誤判為 1 星

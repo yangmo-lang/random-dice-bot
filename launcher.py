@@ -405,6 +405,8 @@ class App:
         script = make(int(secs) if secs.is_integer() else secs)
         if script[0] == "bot.py" and d[0].startswith("巨扭"):
             script[0] = "juniu.py"      # 巨扭／巨扭（旋律）用專用主程式（維持期、斷線恢復），參數照傳
+        elif script[0] == "bot.py" and d[2].get("strategy") == "rewind":
+            script[0] = "daozhuan.py"   # 倒轉殺（有／無特性）用專用主程式（存檔爆發、召回），參數照傳
         if getattr(sys, "frozen", False):
             args = [sys.executable, "--run"] + script
             meipass = getattr(sys, "_MEIPASS", None)
@@ -523,6 +525,9 @@ def _dispatch_subcommand(argv):
     if target == "juniu.py":
         import juniu
         juniu.run_forever()
+    elif target == "daozhuan.py":
+        import daozhuan
+        daozhuan.run_forever()
     elif target == "bot.py":
         import bot
         bot.run_forever()

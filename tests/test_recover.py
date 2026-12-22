@@ -119,6 +119,16 @@ def t_freeze_adb_dead():
           < be.calls.index("reset_capture") < be.calls.index("shell:LAUNCH"))
 
 
+def t_boot_stuck():
+    clk, be, logs, wd = make()
+    real = be.booted
+    be.booted = lambda: be.calls.count("launch") >= 2 and real()      # 第 1 次開機卡死
+    wd.restart_ld("測試")
+    k = [i for i, x in enumerate(be.calls) if x in ("quit", "launch")]
+    check("開機卡死：關掉再開一次就好", [be.calls[i] for i in k] == ["quit", "launch", "quit", "launch"]
+          and any("卡死" in x for x in logs) and any("雷電開機完成" in x for x in logs))
+
+
 def t_launch_retry():
     clk, be, logs, wd = make()
     n = {"k": 0}
@@ -160,7 +170,6 @@ def t_limit():
     run(clk, wd, 400, frozen=True)        # 凍結 + adb 死，但已達上限
     check("1 小時超過 3 次：不再重開、有記 log", wd.n_ld == 3 and "quit" not in be.calls[len(before):]
           and any("不再處理" in m for m in logs))
-    n = len(logs)
     run(clk, wd, 100, frozen=True)        # 10 分鐘內不重複洗 log
     clk.t += 3700                         # 1 小時後恢復
     run(clk, wd, 40, frozen=True)
@@ -288,7 +297,7 @@ def t_ld_running_glitch_guard():
 
 if __name__ == "__main__":
     for f in (t_freeze_adb_alive, t_freeze_adb_dead, t_adb_three_fails, t_ld_not_running, t_limit,
-              t_away, t_no_false_freeze, t_freeze_capture_stuck, t_freeze_adb_moving_none, t_launch_retry,
+              t_away, t_no_false_freeze, t_freeze_capture_stuck, t_freeze_adb_moving_none, t_launch_retry, t_boot_stuck,
               t_mem_restart_outside_battle, t_mem_below_limit, t_mem_no_base_before_battle,
               t_defer_slow_in_critical, t_strict_game_in_front, t_ld_running_glitch_guard):
         f()

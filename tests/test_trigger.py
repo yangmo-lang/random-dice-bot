@@ -737,7 +737,6 @@ def t_seven_star_not_misread_as_one():
     1. 合作座標 ROWS_Y_COOP 已對齊 [513, 573, 633]（避免 dy=+1 造成 7 星邊緣相似度腰斬）；
     2. 藍巨石 7 星即使在 y=16..18 疊上強烈青色充電水位線干擾 24×24，仍透過 14×14 覆核準確判成 7 星；
     3. 真實 1 星巨石絕不被 14×14 覆核誤判成 7 星。"""
-    import glob
     import numpy as np
     import vision
     check("合作盤面 ROWS_Y_COOP 對齊 [513, 573, 633]", B.c.ROWS_Y_COOP == [513, 573, 633])

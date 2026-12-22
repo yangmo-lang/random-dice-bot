@@ -174,8 +174,6 @@ def test_timer_resets():
 
 
 def test_exit_after_3_wrong_reads():
-    state = {}
-
     def f(n, b):
         if n >= 20:
             b[5] = ("sword", 1, None)                # 第 2 行第 1 列（藍巨石格）持續放錯

@@ -33,8 +33,9 @@ MEM_LIMIT_MB = 1536.0    # 比基準多這麼多就要重開
 MEM_EVERY = 60.0         # 多久量一次
 MEM_BASE_AFTER = 180.0   # 啟動／重開雷電後，對戰中滿這麼久才記基準（剛開機、載入中記憶體偏低）
 MEM_IDLE_SEC = 30.0      # 記憶體過高時，要連續不在對戰這麼久（比賽結束、大廳）才重開，不中斷比賽
-QUIT_WAIT = 10.0
-BOOT_TIMEOUT = 180.0
+QUIT_WAIT = 15.0         # 關掉後等幾秒再開（使用者 2026-12-22：打不開就關機等 15 秒再開）
+BOOT_TIMEOUT = 120.0     # 開機超過這麼久 = 卡死（2026-12-22 實測停在 94%／「正在啟動」，正常約 25–75 秒）
+BOOT_TRIES = 3           # 卡死就關掉重開，總共試幾次
 BOOT_POLL = 3.0
 AFTER_BOOT_WAIT = 10.0
 LAUNCH_RETRY = 15.0      # 開機後叫遊戲：每幾秒確認一次有沒有進前景
@@ -398,19 +399,23 @@ class Watchdog:
             if quit_first:
                 self.b.ld_quit()
                 self.sleep(QUIT_WAIT)
-            self.b.ld_launch()
-            t0 = self.now()
             ok = False
-            while self.now() - t0 < BOOT_TIMEOUT:
-                self.b.adb_connect()
-                if self.b.booted():
-                    ok = True
+            for k in range(BOOT_TRIES):
+                if k:
+                    self.log(f"開機超過 {int(BOOT_TIMEOUT)} 秒沒好（卡死）：關掉、等 {int(QUIT_WAIT)} 秒再開（第 {k + 1} 次）")
+                    self.b.ld_quit()
+                    self.sleep(QUIT_WAIT)
+                self.b.ld_launch()
+                t0 = self.now()
+                while self.now() - t0 < BOOT_TIMEOUT:
+                    self.b.adb_connect()
+                    if self.b.booted():
+                        ok = True
+                        break
+                    self.sleep(BOOT_POLL)
+                if ok:
                     break
-                self.sleep(BOOT_POLL)
-            if not ok:
-                self.log(f"等了 {int(BOOT_TIMEOUT)} 秒雷電仍未開機完成，仍繼續嘗試叫起遊戲")
-            else:
-                self.log("雷電開機完成")
+            self.log("雷電開機完成" if ok else f"試了 {BOOT_TRIES} 次雷電仍未開機完成，仍繼續嘗試叫起遊戲")
             self.sleep(AFTER_BOOT_WAIT)
             self.b.reset_capture()
             # 2026-12-18 實測：開機完成 10 秒後送 LAUNCH 會被吃掉（停在桌面）→ 確認遊戲進前景，沒有就每 15 秒重送，最多 2 分鐘
