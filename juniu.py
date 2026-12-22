@@ -23,7 +23,6 @@ import argparse
 import glob
 import os
 import queue
-import re
 import subprocess
 import sys
 import threading
@@ -82,16 +81,6 @@ try:
     from recover import Watchdog
 except ImportError:
     Watchdog = _NullWatchdog
-
-
-def cell_zh(i):
-    """格號 → 第幾行第幾列（格 10 = 第3行第1列）。"""
-    return f"第{i // 5 + 1}行第{i % 5 + 1}列"
-
-
-def zh_cells(msg):
-    """把 bot.py 規劃函式訊息裡的「（格 N）」換成第幾行第幾列。"""
-    return re.sub(r"（格 (\d+)）", lambda m: "（" + cell_zh(int(m.group(1))) + "）", msg)
 
 
 def stamp():
@@ -223,7 +212,7 @@ def _bb_dump(bb, reason, img, wb, maint, extra=""):
 
 
 _BB_EVENT_KEYS = (("沒反應", "silence"), ("現身出口", "bossexit"), ("現身左路", "bossleft"), ("逾時：立刻", "timeout"),
-                  ("依橫幅推算", "waveocr"))
+                  ("依橫幅推算", "waveocr"), ("圖示跟固定輪替不符", "bossorder"))
 
 
 def _bb_events(bb, acts, img, wb, maint):
@@ -261,7 +250,7 @@ def main(argv=None):
 
     clf = Classifier(names=B.DICE)
     start = time.time()
-    lr = B.LayoutRunner(fmt_cell=cell_zh, fmt_msg=zh_cells)
+    lr = B.LayoutRunner()
     seen = {}              # 格 → (最後一次認得出來的骰子, 時間)
     stable = {}            # 格 → (骰子, 連續幾張都讀到它)
     idle = 0               # 連續沒事做的輪數（拿來拉長截圖間隔）
@@ -273,7 +262,8 @@ def main(argv=None):
     critical = False
     boss_crit = False
     layout_init = False
-    wb = B.WaveBossTracker(fmt_cell=cell_zh)
+    wb = B.WaveBossTracker()
+    held = B.HeldGuard()
     # --- 維持期 ---
     maint = False          # 是不是維持期
     ok_since = None        # 15 格全對從什麼時候開始
@@ -352,12 +342,18 @@ def main(argv=None):
                 break
             time.sleep(0.3)
             continue
+        if held.holding(img, args.dry or inb, time.time()):
+            off = 0
+            if args.seconds and time.time() - start > args.seconds:
+                break
+            time.sleep(0.15)
+            continue
         if off >= 3 or (paused and off):      # 特效偶爾蓋住 SP 圖示 → 連 3 張都不是才算離開對戰
             if not paused:
                 print(stamp(), "不在對戰畫面，暫停動作", flush=True)
                 paused = True
                 paused_at = time.time()
-                if paused_at - last_inb_t <= OFFBATTLE_RECENT:
+                if paused_at - last_inb_t <= OFFBATTLE_RECENT and c.ROWS_Y == c.ROWS_Y_COOP:   # 練習模式的選王轉盤也會走到這，不用存
                     _bb_dump(bb, "offbattle", img, wb, maint)   # 戰中掉出或比賽結束：留下結束前 5 秒
             if not args.dry and sword_close_n < 4 and "sword" in B.DICE and B.sword_menu_open(img):
                 c.tap(c.UPGRADE_X[B.DICE.index("sword")], c.UPGRADE_Y)
@@ -458,7 +454,7 @@ def main(argv=None):
             bad = [i for i in range(15)
                    if wrong_n.get(i, 0) >= MAINT_EXIT_N and now - wrong_since.get(i, now) >= MAINT_EXIT_SEC]
             if bad:
-                desc = "、".join(f"{cell_zh(i)} {B.label(board[i])}（要{B.ZH.get(B.WANT[i].split('_')[0], B.WANT[i])}）"
+                desc = "、".join(f"{B.cell_zh(i)} {B.label(board[i])}（要{B.ZH.get(B.WANT[i].split('_')[0], B.WANT[i])}）"
                                  for i in bad)
                 print(stamp(), f"版面跑掉：{desc}，回到排版", flush=True)
                 _bb_dump(bb, "layout", img, wb, maint, desc)
@@ -524,7 +520,7 @@ def main(argv=None):
                     a, b, msg = mv
                     c.drag_cell(a, b)
                     lr.melody_wait = time.time() + B.MELODY_COOLDOWN
-                    acts.append(zh_cells(msg))
+                    acts.append(msg)
                     fired |= {a, b}
             if B.UPGRADE_ORDER and now - last_up >= MAINT_UPGRADE_EVERY:
                 last_up = now

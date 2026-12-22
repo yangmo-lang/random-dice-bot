@@ -85,6 +85,42 @@ def star_feature(crop):
     return e / (math.sqrt(float(e @ e)) + 1e-6)
 
 
+_RAY_A = np.deg2rad(np.arange(0, 360, 6))       # joker_star：從中心往 60 個方向量
+_RAY_R = np.arange(0, 10.01, 0.25)
+_RAY_DY, _RAY_DX = -np.outer(np.cos(_RAY_A), _RAY_R), np.outer(np.sin(_RAY_A), _RAY_R)
+JOKER_STAR_MIN, JOKER_DOT_MAX = 0.025, 0.018    # 243 張實測：圓點最高 0.011、星星最低 0.035；兩者之間就維持原判
+
+
+def joker_star(crop):
+    """小丑骰面中央那個彩虹色塊像不像五角星：星星（7 點）約 0.04–0.22，圓點（1 點）≤ 0.011；太暗或被蓋住回 None。
+    小丑每張顏色都不同，用邊緣跟模板比分不開 1 和 7 點；改量色塊往 60 個方向各伸多遠，看有沒有五個朝上的尖角。"""
+    x = crop[12:40, 12:40, :3].astype(np.float32)
+    s = x.max(axis=2) - x.min(axis=2)               # 彩度：骰面是白的，只有色塊高
+    top = float(np.median(s[11:16, 11:16]))
+    if top < 100:
+        return None
+    yy, xx = np.nonzero(s > 0.55 * top)
+    near = np.hypot(yy - 13.6, xx - 13.0) < 5.0
+    if int(near.sum()) < 15:
+        return None
+    y, x = float(yy[near].mean()) + _RAY_DY, float(xx[near].mean()) + _RAY_DX
+    y0, x0 = np.clip(np.floor(y).astype(int), 0, 26), np.clip(np.floor(x).astype(int), 0, 26)
+    fy, fx = y - y0, x - x0
+    v = (s[y0, x0] * (1 - fy) * (1 - fx) + s[y0 + 1, x0] * fy * (1 - fx)
+         + s[y0, x0 + 1] * (1 - fy) * fx + s[y0 + 1, x0 + 1] * fy * fx)
+    out = v < 0.55 * top
+    ext = np.where(out.any(axis=1), _RAY_R[out.argmax(axis=1)], _RAY_R[-1])
+    return float((ext * np.cos(5 * _RAY_A)).sum() / ext.sum() * 2)
+
+
+def joker_pip(crop, n):
+    """小丑判成 1 或 7 點時用中央形狀覆核（其他點數、量不出來就維持原判）。"""
+    v = joker_star(crop) if n in (1, 7) else None
+    if v is None or JOKER_DOT_MAX < v < JOKER_STAR_MIN:
+        return n
+    return 7 if v >= JOKER_STAR_MIN else 1
+
+
 def edge_feature(crop):
     g = crop[6:-6, 6:-6].astype(np.float32).sum(2) * (1.0 / 3.0)
     e = np.hypot(_SOBEL40_D @ g @ _SOBEL40_ST, _SOBEL40_S @ g @ _SOBEL40_DT)
@@ -413,7 +449,7 @@ class Classifier:
                 top = max(sims, key=sims.get)
                 if top == 7 and (sims[7] >= STAR_SIM or (
                         self.y[j0][1] == 7 and sims[7] >= 0.36 and sims[7] - sims.get(1, 0.0) >= 0.06)):
-                    return (name, 7, charged)
+                    return (name, joker_pip(crop, 7) if name == "joker" else 7, charged)
         # 跟某個非 7 點模板幾乎一模一樣（>0.96）且明顯比別的點數像 → 直接信模板點數，也省掉 count_pips
         n = None
         if d[j0] > 0.96 and self.y[j0][1] != 7:
@@ -436,6 +472,8 @@ class Classifier:
                     s_top = max(s_sims, key=s_sims.get)
                     if s_top == 7 and s_sims[7] >= 0.55 and s_sims[7] - s_sims.get(1, 0.0) >= 0.12:
                         n = 7
+        if name == "joker":
+            n = joker_pip(crop, n)
         return (name, n, charged)
 
     def predict(self, crop):

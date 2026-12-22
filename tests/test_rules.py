@@ -20,6 +20,7 @@ import core as c
 
 MON4 = sorted(glob.glob("mon4/*.jpg"), key=lambda f: float(os.path.basename(f)[:-4]))
 MON3 = sorted(glob.glob("mon3/m*.png"))
+LATE_DIR = os.path.join(os.path.dirname(ROOT), "RD_private", "late_20261222")   # 第 73–105 回合錄影（只在本機）
 
 
 def load(f):
@@ -57,10 +58,35 @@ def t_banner_and_field():
 def t_late_knight():
     late = [f for f in MON3 if B.late_mode(load(f))]
     check("mon3 有 45 回合後畫面", len(late) >= 20, str(len(late)))
-    hits = [f for f in late if any(B.boss_info(load(f))[1:])]
-    check("45 回合後非騎士圖示不誤判騎士", not hits, str(hits[:3]))
+    odd = [(f, n) for f, n in ((f, B.wave_number(load(f))) for f in late) if n % 2]
+    bad = [(f, n) for f, n in odd if B.late_boss_icon(load(f))[0] != B.boss_kind(n)]
+    check("45 回合後 boss 回合的圖示照固定 9 隻輪替", len(odd) >= 10 and not bad, str(bad[:3]))
+    hits = {B.wave_number(load(f)) for f in late if any(B.boss_info(load(f))[1:])}
+    check("45 回合後只有第 50、51 回合認成騎士", hits == {50, 51}, str(hits))
     early = sum(B.boss_info(load(f))[1] for f in MON4)
     check("前期騎士圖示認得出來（mon4 ≥50 張）", early >= 50, str(early))
+    wrong = [f for f in MON4 + MON3 if (B.wave_number(load(f)) or 0) <= 45 and B.late_mode(load(f))]
+    check("45 回合以前不會判成 45 回合後", not wrong, str(wrong[:3]))
+
+
+def t_late_brown_sky():
+    """2026-12-22 第 73–76、101–105 回合天空是褐色，舊的 late_mode 整回合都判錯。"""
+    fs = sorted(glob.glob(LATE_DIR + "/late_*.jpg"))[::5]
+    if not fs:
+        print("跳過褐色天空（找不到高回合錄影）")
+        return
+    miss, bad, seen = [], [], set()
+    for f in fs:
+        img = load(f)
+        n, k = B.wave_number(img), B.late_boss_icon(img)[0]
+        if not B.late_mode(img):
+            miss.append(f)
+        if n % 2 and k:
+            seen.add(n)
+            if k != B.boss_kind(n):
+                bad.append((n, k))
+    check(f"高回合 {len(fs)} 張全部判成 45 回合後", not miss, str(miss[:3]))
+    check("boss 回合認得出來的圖示全部照固定輪替", len(seen) >= 14 and not bad, f"{sorted(seen)} {bad[:3]}")
 
 
 def t_boss_gone_zones():
@@ -91,6 +117,6 @@ if __name__ == "__main__":
         print("找不到 mon3/ 或 mon4/ 錄影，跳過")
         sys.exit(0)
     B.apply_deck("巨扭")
-    for f in (t_wave_number, t_banner_and_field, t_late_knight, t_boss_gone_zones, t_boss_in_warp_fast):
+    for f in (t_wave_number, t_banner_and_field, t_late_knight, t_late_brown_sky, t_boss_gone_zones, t_boss_in_warp_fast):
         f()
     print("全部通過")

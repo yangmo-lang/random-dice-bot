@@ -1,4 +1,4 @@
-"""45+ 回合「回合數讀不到 → 依橫幅推算單雙數」與黑盒子寫檔的測試。純邏輯，不用錄影。
+"""45+ 回合「回合數讀不到 → 依橫幅推算單雙數」、boss 固定輪替與黑盒子寫檔的測試。純邏輯，不用錄影。
 
 跑法：OPENBLAS_NUM_THREADS=1 python -X utf8 tests/test_wave_infer.py
 """
@@ -103,6 +103,55 @@ def t_flicker():
         f.close()
 
 
+def t_boss_order():
+    check("第 5–45 回合每 5 回合一隻，9 種各出一次", [B.boss_kind(w) for w in range(5, 46, 5)] == list(range(1, 10)))
+    check("不是 boss 的回合沒有種類", all(B.boss_kind(w) is None for w in (None, 1, 4, 14, 46, 100, 842)))
+    kn = [w for w in range(1, 900) if B.boss_kind(w) == B.KNIGHT_KIND]
+    check("騎士在 15、51、69、87、105…843", kn[:5] == [15, 51, 69, 87, 105] and 843 in kn and all(w % 18 == 15 for w in kn))
+    check("第 79 回合是第 26 隻", B.boss_no(79) == 26)
+
+
+def t_late_knight():
+    f = Feed()
+    try:
+        f.run(16, 49, 6)
+        check("中途開跑也接得上隻數", any("第 11 隻、回合 49）：等 boss 出場（牛角面具）" in a for a in f.acts))
+        f.run(16, 50, 2)
+        check("第 50 回合就知道下一隻是騎士", f.wb.knight_next)
+        f.run(16, 51, 6)
+        check("第 51 回合標成騎士", any("第 12 隻、回合 51）：等 boss 出場（騎士）" in a for a in f.acts))
+        f.run(16, 52, 2)
+        check("下一隻不是騎士就解除", not f.wb.knight_next)
+        f.run(16, 53, 6)
+        check("第 53 回合是三孔菱形", any("回合 53）：等 boss 出場（三孔菱形）" in a for a in f.acts))
+        f.run(16, 86, 2)
+        f.run(16, None, 6)
+        check("第 87 回合讀不到數字也知道是騎士", any("第 30 隻）：等 boss 出場（騎士）" in a for a in f.acts))
+    finally:
+        f.close()
+
+
+def t_icon_check():
+    f = Feed()
+    old = B.late_boss_icon
+    seen = []
+    try:
+        B.late_boss_icon = lambda img: (seen.append(f.t), (4, 0.99, 0.2))[1]
+        f.run(16, 52, 2)                       # 52 顯示的是 53 的三孔菱形：相符
+        check("換回合 2.5 秒後才認圖示，相符就不再重複認", len(seen) == 1 and seen[0] - 1000 >= 2.5)
+        B.late_boss_icon = lambda img: (3, 0.99, 0.2)
+        f.run(16, 56, 2)                       # 56 應該顯示 57 的笑臉，看到騎士
+        bad = [a for a in f.acts if "圖示跟固定輪替不符" in a]
+        check("圖示不符：只報一次，並當成騎士", bad == ["boss 圖示跟固定輪替不符：回合 56 應該是笑臉，看到的是騎士"]
+              and f.wb.knight_next)
+        B.late_boss_icon = lambda img: (None, 0.3, 0.0)
+        f.run(16, 58, 2)
+        check("認不出來不亂報", len([a for a in f.acts if "圖示跟固定輪替不符" in a]) == 1)
+    finally:
+        B.late_boss_icon = old
+        f.close()
+
+
 def t_blackbox():
     d = tempfile.mkdtemp()
     try:
@@ -120,6 +169,6 @@ def t_blackbox():
 
 
 if __name__ == "__main__":
-    for t in (t_843_missed, t_number_before_banner, t_flicker, t_blackbox):
+    for t in (t_843_missed, t_number_before_banner, t_flicker, t_boss_order, t_late_knight, t_icon_check, t_blackbox):
         t()
     print("全部通過")

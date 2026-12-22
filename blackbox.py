@@ -38,6 +38,7 @@ REASONS = {
     "bossleft": "boss 現身左路（出生偵測漏掉）",
     "timeout": "boss 出場逾時",
     "waveocr": "回合數讀不到，依橫幅推算（之後補模板用）",
+    "bossorder": "上方 boss 圖示跟固定輪替不符（遊戲改順序？）",
     "exception": "程式例外",
     "ldrecover": "雷電／遊戲恢復（凍結、adb 斷線）",
 }

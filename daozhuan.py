@@ -43,6 +43,7 @@ KINDS = ("assassin", "echo", "joker", "timewinder", "metastasis")
 ZHK = {"assassin": "暗殺", "echo": "回音", "joker": "小丑", "timewinder": "時光", "metastasis": "轉移"}
 PARTNER_ROWS = [177, 237, 297]      # 合作畫面上方隊友盤面每一行的中心 y（x 跟自己的盤面一樣）
 PIP_MAX = 7
+JOKER_HELP_AT = 10                  # 隊友放對幾格以後，才幫忙把錯位的小丑打到 7 點（見 helpful_jokers）
 
 # 預設參數；牌組檔的 "rewind": {...} 區塊可以覆蓋（沒列在這裡的鍵會報錯）
 DEFAULTS = dict(
@@ -121,9 +122,7 @@ def load_deck(name_or_path=None):
         return json.load(f)
 
 
-def cell_zh(i):
-    """格號 → 第幾行第幾列（格 10 = 第3行第1列）。"""
-    return f"第{i // 5 + 1}行第{i % 5 + 1}列"
+cell_zh = B.cell_zh
 
 
 def stamp():
@@ -243,7 +242,9 @@ def read_partner(img, clf, memo, now, rows=None):
 
 
 def partner_layout(deck_name):
-    """隊友牌組的目標版面 → 15 格各要什麼基本骰子（巨石不分紅藍）；沒 layout 回傳 None。
+    """隊友牌組的目標版面 → 我們畫面上方那 15 格各要什麼基本骰子（巨石不分紅藍）；沒 layout 回傳 None。
+    隊友盤面在我們畫面上是上下顛倒的（對方的第 1 行顯示在第 3 行）：2026-12-22 合作 11 張截圖全部如此。
+    以前沒翻，巨扭的第1行第4列、第3行第4列兩格一直被當成放錯位置，一發都不打。
     自己讀 deck json，不動 bot 的全域 WANT。"""
     try:
         d = load_deck(deck_name)
@@ -253,7 +254,7 @@ def partner_layout(deck_name):
     if not grid or not codes:
         return None
     out = []
-    for row in grid:
+    for row in reversed(grid):
         for ch in row.split():
             out.append(str(codes.get(ch, "")).split("_")[0])
     return out if len(out) == 15 else None
@@ -271,14 +272,25 @@ def is_die(d):
     return d is not None and d[0] in KINDS
 
 
-def jpip(d):
-    """小丑點數：實測小丑幾乎都是 1 點，但中央彩虹圈會被讀成 7 點（既有模板的小毛病）→ 讀到 7 當 1。"""
-    return 1 if d[1] >= PIP_MAX else d[1]
+def helpful_jokers(partner, layout):
+    """隊友放錯位置、但值得幫忙打到 7 點的小丑格。
+    隊友排到最後幾格時，排好的骰子都已經 7 點，小丑要一樣 7 點才複製得到；自己慢慢合幾乎到不了。
+    2026-12-22 合作實測：最後一格卡了 27 分鐘，唯一成功的那次就是小丑被打到 7、複製了 7 點巨石。
+    條件：已放對 ≥ JOKER_HELP_AT 格、那格要的骰子場上有 7 點的、而且小丑現在的點數還沒得複製。"""
+    dice = {i: d for i, d in (partner or {}).items() if d[0] not in ("empty", "unknown", "blocked") and d[1] > 0}
+    if layout is None or sum(d[0] == layout[i] for i, d in dice.items()) < JOKER_HELP_AT:
+        return set()
+    out = set()
+    for j, d in dice.items():
+        pips = {e[1] for e in dice.values() if e[0] == layout[j]}
+        if d[0] == "joker" and layout[j] != "joker" and PIP_MAX in pips and d[1] not in pips:
+            out.add(j)
+    return out
 
 
-def target_need(partner, pending=None, layout=None):
+def target_need(partner, pending=None, layout=None, jokers=()):
     """隊友每格還差幾點到 7（扣掉飛行中的 pending）；空格／認不出／放錯位置 = 0。
-    layout（15 格基本骰子名）有給時只算放對位置的骰子（巨石不分紅藍）。"""
+    layout（15 格基本骰子名）有給時只算放對位置的骰子（巨石不分紅藍）；jokers = 例外要打的錯位小丑（helpful_jokers）。"""
     pending = pending or [0] * 15
     out = []
     for i in range(15):
@@ -286,7 +298,7 @@ def target_need(partner, pending=None, layout=None):
         if d is None or d[0] in ("empty", "unknown", "blocked") or d[1] <= 0:
             out.append(0)
             continue
-        if layout is not None and layout[i] != d[0]:
+        if layout is not None and layout[i] != d[0] and i not in jokers:
             out.append(0)
             continue
         out.append(max(0, PIP_MAX - d[1] - pending[i]))
@@ -420,7 +432,7 @@ def plan_burst(board, ready, need, cfg, usable=None, prio=None, trait=None, cap=
     for j, d in sorted(board.items()):
         if not is_die(d) or d[0] != "joker" or j in taken or (usable is not None and j not in usable):
             continue
-        pj = jpip(d)
+        pj = d[1]
         best = None
         for a, da in board.items():
             if a in taken or not is_die(da) or da[0] != "assassin" or da[1] != pj or pj >= PIP_MAX:
@@ -543,8 +555,8 @@ def plan_build(board, ready, need, charges, full, can_summon, cfg, usable=None, 
     # (a) 小丑複製時光湊對
     if not free and not time_pairs(board) and jokers:
         for t, d in sorted(dice.items()):
-            if d[0] == "timewinder" and t in usable and d[1] < PIP_MAX and any(jpip(dice[j]) == d[1] for j in jokers):
-                j = next(j for j in jokers if jpip(dice[j]) == d[1])
+            if d[0] == "timewinder" and t in usable and d[1] < PIP_MAX and any(dice[j][1] == d[1] for j in jokers):
+                j = next(j for j in jokers if dice[j][1] == d[1])
                 return (j, t, "小丑複製時光")
     # (b) 轉移對換 SP
     if full or not can_summon:
@@ -554,7 +566,7 @@ def plan_build(board, ready, need, charges, full, can_summon, cfg, usable=None, 
     # (c) 小丑複製暗殺
     order = sorted(jokers, key=lambda j: (-(need[j] > 0) if trait else 0, j))
     for j in order:
-        pj = jpip(dice[j])
+        pj = dice[j][1]
         if pj >= PIP_MAX:
             continue
         best = None
@@ -605,7 +617,7 @@ def plan_unstick(board, ready, need, usable, trait=True):
             continue
         for k in ("metastasis", "timewinder", "echo"):
             for t, dt in sorted(dice.items()):
-                if dt[0] == k and dt[1] == jpip(d) and dt[1] < PIP_MAX:
+                if dt[0] == k and dt[1] == d[1] and dt[1] < PIP_MAX:
                     return (j, t, "小丑湊對解卡", 0)
     ok = [i for i, d in sorted(dice.items()) if d[1] < PIP_MAX and (d[0] != "echo" or i in ready)]
     for kinds in (("echo",), ("metastasis",), ("joker",)):
@@ -769,20 +781,21 @@ class RecallClock:
 
 # ============================================================ 落點驗證（特性）============================================================
 class ShotLedger:
-    """記錄每發暗殺 (目的格, 時間)。pending() 算飛行中（SHOT_FLY 秒內）每格的發數；
-    observe() 比對隊友盤面某格 +1：該格有對應的發 → 命中；沒有但有別格的發 → 落點不符。
-    樣本夠多且命中率過低 = 看起來沒有特性。"""
+    """記錄每發暗殺 (目的格, 時間)。pending() 算飛行中（SHOT_FLY 秒內、還沒看到升點）每格的發數。
+    observe() 看目的格有沒有升點：有升 → 命中；過了 JUDGE 秒還是同一顆、點數沒變 → 落空；
+    那格中途換了一顆、或一直讀不清楚 → 不算。樣本夠多且命中率過低 = 看起來沒有特性。"""
+    FLY_MIN, JUDGE = 0.7, 3.5    # 出手後最快幾秒升點；最慢幾秒內一定讀得到（飛行 ≤1.7 秒＋盤面讀穩 ≤1 秒＋餘裕）
 
     def __init__(self, cfg):
         self.cfg = cfg
         self.shots = []          # dict(dst, t, done, void)
-        self.prev = None
+        self.known = {}          # 格 → (種類, 點數, 最後讀穩的時間)；這次沒讀穩就沿用上次的，升點那幾張剛好讀不清楚才不會漏算
         self.hits = 0
         self.misses = 0
 
     def add(self, dst, n, now):
         for _ in range(n):
-            self.shots.append(dict(dst=dst, t=now, done=False, void=False))
+            self.shots.append(dict(dst=dst, t=now, done=dst not in self.known, void=False))
 
     def remove(self, dst, t, n):
         """沒合成功：撤回剛記的 n 發。"""
@@ -795,32 +808,36 @@ class ShotLedger:
     def pending(self, now):
         out = [0] * 15
         for s in self.shots:
-            if not s["void"] and now - s["t"] < self.cfg.SHOT_FLY:
+            if not s["void"] and not s.get("hit") and now - s["t"] < self.cfg.SHOT_FLY:
                 out[s["dst"]] += 1
         return out
 
     def pending_total(self, now):
         return sum(self.pending(now))
 
-    def observe(self, now, pips):
-        """pips: {格: 點數}（只放讀得穩的格）。"""
-        self.shots = [s for s in self.shots if now - s["t"] < 6.0]
-        prev, self.prev = self.prev, dict(pips)
-        if not prev:
-            return
-        for i, p in pips.items():
-            if i not in prev or p != prev[i] + 1:
+    def observe(self, now, dice):
+        """dice: {格: (種類, 點數)}（只放讀得穩的格）。"""
+        for i, (name, p) in dice.items():
+            old = self.known.get(i)
+            self.known[i] = (name, p, now)
+            if old is None or (name == old[0] and p == old[1]):
                 continue
-            win = [s for s in self.shots if not s["done"] and not s["void"] and 0.7 <= now - s["t"] <= 2.8]
-            if not win:
+            wait = [s for s in self.shots if s["dst"] == i and not s["done"] and not s["void"]]
+            if name != old[0] or p < old[1]:
+                for s in wait:
+                    s["done"] = True
                 continue
-            same = [s for s in win if s["dst"] == i]
-            if same:
-                same[0]["done"] = True
+            for s in [s for s in wait if now - s["t"] >= self.FLY_MIN][:p - old[1]]:
+                s["done"] = s["hit"] = True
                 self.hits += 1
-            else:
-                win[0]["done"] = True
+        for s in self.shots:
+            if s["done"] or s["void"] or now - s["t"] < self.JUDGE:
+                continue
+            s["done"] = True
+            _, p, seen = self.known[s["dst"]]
+            if p < PIP_MAX and seen - s["t"] >= self.cfg.SHOT_FLY:      # 已經 7 點的打了也不會升，不算落空
                 self.misses += 1
+        self.shots = [s for s in self.shots if now - s["t"] < 6.0]
 
     def trait_ok(self):
         n = self.hits + self.misses
@@ -943,7 +960,7 @@ class Brain:
             self.pend.clear()       # 召回會把合掉的骰子還原：不能當成「拖了沒反應」去封鎖配對、扣回發數
         self._check_pending(now, board, fresh)
         if partner is not None:
-            ps = {i: d[1] for i, d in partner.items() if d[0] not in ("empty", "unknown", "blocked")
+            ps = {i: d[:2] for i, d in partner.items() if d[0] not in ("empty", "unknown", "blocked")
                   and (partner_stable is None or i in partner_stable)}
             self.ledger.observe(now, ps)
             if self.trait and not self.ledger.trait_ok():
@@ -955,7 +972,7 @@ class Brain:
         if partner is None:
             need, prio, cap = [0] * 15, [0.0] * 15, None
         elif self.trait:
-            need = target_need(partner, self.ledger.pending(now), self.layout)
+            need = target_need(partner, self.ledger.pending(now), self.layout, helpful_jokers(partner, self.layout))
             prio, cap = target_prio(partner, self.layout), None
         else:
             need = target_need(partner, None, self.layout)
@@ -1293,6 +1310,7 @@ def main(argv=None):
     if wd is not None and hasattr(B, "WD"):
         B.WD = wd
     bb = None if args.dry else _bb()
+    held = B.HeldGuard()
     last_inb_t = -1e9
     while True:
         try:
@@ -1334,12 +1352,18 @@ def main(argv=None):
                 print(stamp(), "斷線恢復：" + wd.summary(), flush=True)
             ticks = 0
         off = 0 if (args.dry or inb) else off + 1
+        if held.holding(img, args.dry or inb, time.time()):
+            off = 0
+            if args.seconds and time.time() - start > args.seconds:
+                break
+            time.sleep(0.15)
+            continue
         if off >= 3 or (paused and off):      # 特效偶爾蓋住 SP 圖示 → 連 3 張都不是才算離開對戰
             if not paused:
                 print(stamp(), "不在對戰畫面，暫停動作", flush=True)
                 paused = True
                 paused_at = time.time()
-                if bb is not None and paused_at - last_inb_t <= OFFBATTLE_RECENT:
+                if bb is not None and paused_at - last_inb_t <= OFFBATTLE_RECENT and c.ROWS_Y == c.ROWS_Y_COOP:   # 練習模式的選王轉盤不用存
                     d = bb.dump("offbattle", img, info=_bb_info(brain))
                     if d:
                         print(stamp(), f"黑盒子：已存事故前 {blackbox.RING_SEC:.0f} 秒回放 → {os.path.relpath(d, HERE)}", flush=True)

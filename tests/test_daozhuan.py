@@ -50,6 +50,7 @@ def pb(text):
 
 CFG = D.Cfg()
 LAY = D.partner_layout("巨扭")
+S.LAYOUT = ["W" if n == "warp" else "R" for n in LAY]      # 模擬器的隊友盤面也用我們畫面上看到的方向
 Z15 = [0] * 15
 
 
@@ -86,6 +87,9 @@ for nm, trait in (("倒轉殺（有特性）", True), ("倒轉殺（無特性）
     del old
 check("巨扭牌組不受影響（apply_deck 還原）", B.DICE == ["boulder", "warp", "transfer", "joker", "sword"])
 check("隊友版面：巨扭 15 格、3 扭曲 12 巨石", LAY is not None and LAY.count("warp") == 3 and LAY.count("boulder") == 12)
+for nm in ("巨扭", "巨扭（旋律）"):
+    check(f"隊友版面 {nm}：我們畫面上看到的是上下顛倒（扭曲在第1行第1列、第3行第1列、第3行第4列）",
+          [i for i, n in enumerate(D.partner_layout(nm)) if n == "warp"] == [0, 10, 13])
 
 # ============================================================ target_need ============================================================
 print("── target_need ──")
@@ -104,6 +108,20 @@ check("有 layout：第 1 格該是扭曲卻放巨石 → 0、第 2 行第 1 格
       nd2[0] == 0 and nd2[4] == 5 and nd2[5] == 0 and nd2[10] == 6 and nd2[6] == 6)
 pr_ = D.target_prio(pb("W3 R3 W6 R6 . | . . . . . | . . . . ."))
 check("優先度：扭曲 > 巨石、同類點數高的先", pr_[2] > pr_[0] > pr_[3] > pr_[1] > 0 and pr_[4] == 0)
+done = pb("W7 R7 R7 R7 R7 | R7 R7 R7 R7 R7 | W7 R7 R7 W7 R7")
+done[3] = ("joker", 2, None)
+hj = D.helpful_jokers(done, LAY)
+check("隊友只差一格、那格是小丑：幫忙打到 7 點", hj == {3} and D.target_need(done, None, LAY, hj)[3] == 5
+      and D.target_need(done, None, LAY)[3] == 0)
+low = dict(done)
+low[2] = ("boulder", 2, "red")
+check("小丑現在就複製得到（場上有同點巨石）：不打", D.helpful_jokers(low, LAY) == set())
+few = dict(done)
+for i in (0, 1, 6, 7, 8):
+    few[i] = ("transfer", 1, None)
+check("隊友才排好 9 格：不打小丑", D.helpful_jokers(few, LAY) == set())
+done[3] = ("joker", 7, None)
+check("小丑已經 7 點：不打", D.helpful_jokers(done, LAY) == set())
 
 # ============================================================ plan_burst ============================================================
 print("── plan_burst ──")
@@ -327,27 +345,53 @@ check("pending：飛行中 2 發在第 3 格，過 SHOT_FLY 後清掉", led.pend
 led = D.ShotLedger(CFG)
 t = 100.0
 pips = {i: 1 for i in range(15)}
-led.observe(t, pips)
+
+
+def boulders(pips, skip=()):
+    return {i: ("boulder", p) for i, p in pips.items() if i not in skip}
+
+
+led.observe(t, boulders(pips))
 for k in range(10):
     led.add(k, 1, t)
     t += 1.5
     pips[k] += 1
-    led.observe(t, pips)
+    led.observe(t, boulders(pips))
     t += 0.5
-    led.observe(t, pips)
+    led.observe(t, boulders(pips))
 check("對得上的落點都算命中", led.hits == 10 and led.misses == 0 and led.trait_ok())
 led = D.ShotLedger(CFG)
 pips = {i: 1 for i in range(15)}
 t = 100.0
-led.observe(t, pips)
+led.observe(t, boulders(pips))
 for k in range(10):
     led.add(k, 1, t)
     t += 1.5
     pips[(k + 5) % 15] += 1
-    led.observe(t, pips)
+    led.observe(t, boulders(pips))
     t += 0.5
-    led.observe(t, pips)
-check("全落在別格 → 命中率 0、≥8 樣本後 trait_ok=False", led.misses >= 8 and not led.trait_ok())
+    led.observe(t, boulders(pips))
+check("全落在別格 → 命中率 0、≥8 樣本後 trait_ok=False", led.misses >= 8 and led.hits == 0 and not led.trait_ok())
+
+
+def shot(frames, shots=1, first=None):
+    """第 3 格放一顆骰子，0.1 秒時打 shots 發，之後每 0.3 秒讀一次；frames 是每次讀到的 (種類, 點數)，None = 那張沒讀穩。"""
+    led = D.ShotLedger(CFG)
+    led.observe(0.0, {3: first or ("boulder", 4), 7: ("boulder", 2)})
+    led.add(3, shots, 0.1)
+    for k, f in enumerate(frames):
+        led.observe(0.3 * (k + 1), {7: ("boulder", 2), **({3: f} if f else {})})
+    return led.hits, led.misses
+
+
+b4, b5, b6 = ("boulder", 4), ("boulder", 5), ("boulder", 6)
+check("升點那幾張剛好沒讀穩也算命中（2026-12-22 實測 36 分鐘命中統計一直是 0／0）",
+      shot([b4] * 4 + [None] * 3 + [b5] * 8) == (1, 0))
+check("回音＋暗殺一次升 2 點 = 2 發命中", shot([b4] * 5 + [None, None] + [b6] * 8, shots=2) == (2, 0))
+check("點數一直沒變 = 落空", shot([b4] * 14) == (0, 1))
+check("那格換了一顆骰子：不算", shot([b4] * 4 + [("warp", 5)] * 10) == (0, 0))
+check("一直讀不清楚：不算", shot([b4] + [None] * 14) == (0, 0))
+check("本來就 7 點：不算落空", shot([("boulder", 7)] * 14, first=("boulder", 7)) == (0, 0))
 led = D.ShotLedger(CFG)
 led.hits, led.misses = 1, 6
 check("樣本不到 8 發不下判斷", led.trait_ok())
@@ -522,6 +566,15 @@ check("對方全 7：不存檔、不合暗殺（0 發、0 次存檔），盤面�
       all(d is not None for d in sim.own.values()))
 
 # 有召回 vs 關掉存檔
+print("── 隊友只差一顆小丑 ──")
+t7 = []
+for seed in range(1, 13):
+    cell = seed * 7 % 15
+    sim = S.Sim(seed=seed, trait=True, spp=3.0, partner_pips=(7, 7), charges0=2)
+    sim.partner[cell] = ["joker", 1]
+    S.run(lambda sm: D.Brain(D.Cfg(TRAIT=True), 0.0, layout=LAY), sim, 300.0)
+    t7.append(sim.partner[cell][1])
+check(f"其他 14 格都 7 點、最後一格是 1 點小丑：300 秒內多半打得到 7 點（{t7.count(7)}/12 局）", t7.count(7) >= 9)
 print("── 有召回 vs 關掉存檔 ──")
 rows = []
 for gap in (0.0, 8.0):

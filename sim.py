@@ -233,11 +233,9 @@ def main():
             if a.last is not None:
                 cmd += ["--last", str(a.last)]
             outs[t] = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8").stdout.splitlines()
-        # 維持期行只有 juniu 有；小丑訊息 juniu 把「格 N」換成第幾行第幾列，先正規化再比；
-        # 「升級」juniu 維持期 10 秒才按一次，跟 boss 判斷無關 → 拿掉
+        # 維持期行只有 juniu 有；「升級」juniu 維持期 10 秒才按一次，跟 boss 判斷無關 → 拿掉再比
         def norm(ls):
-            return [re.sub(r"；升級", "", re.sub(r"（(?:格 \d+|第\d+行第\d+列)）", "（格）", l)) for l in ls
-                    if "維持期" not in l and "版面" not in l]
+            return [l.replace("；升級", "") for l in ls if "維持期" not in l and "版面" not in l]
         j, b = norm(outs["juniu"]), norm(outs["bot"])
         print("=== juniu ===")
         print("\n".join(outs["juniu"]))

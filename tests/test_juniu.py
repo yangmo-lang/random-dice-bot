@@ -121,9 +121,11 @@ def find(lines, key):
 
 
 def test_helpers():
-    assert J.cell_zh(10) == "第3行第1列"
-    assert J.cell_zh(0) == "第1行第1列" and J.cell_zh(14) == "第3行第5列"
-    assert J.zh_cells("小丑（格 6）複製 巨石紅3") == "小丑（第2行第2列）複製 巨石紅3"
+    assert B.cell_zh(10) == "第3行第1列"
+    assert B.cell_zh(0) == "第1行第1列" and B.cell_zh(14) == "第3行第5列"
+    board = {i: ("empty", 0, None) for i in range(15)}
+    board[6], board[7] = ("joker", 3, None), ("boulder", 3, "red")
+    assert B.plan_joker(board, {6}, {6: "boulder_red"})[2] == "小丑（第2行第2列）複製 巨石紅3"
     assert len(BOULDERS) == 12
 
 

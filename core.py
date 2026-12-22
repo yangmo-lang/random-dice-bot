@@ -533,6 +533,11 @@ def swipe(x1, y1, x2, y2, ms=250):
     shell(f"input swipe {x1} {y1} {x2} {y2} {ms}")
 
 
+def release(x=515, y=700):
+    """補送一次「手指放開」（觸控卡在按住時用）；座標在盤面右邊的空白處。"""
+    _MONKEY.run([f"touch up {x} {y}"], [0.04])
+
+
 def crop_cell(img, x, y, size=CELL):
     h = size // 2
     return img[y - h:y + h, x - h:x + h]

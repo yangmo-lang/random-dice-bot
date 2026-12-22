@@ -67,6 +67,8 @@ SAVE_DECOMP = True       # 分解時存截圖到 logs/decomp_*.png（sim.py 離�
 DECOMPOSE_COOLDOWN = 60.0  # 分解冷卻 60 秒
 DECOMPOSE_CONFIRM = 3    # 分解前同一格要連續幾張讀到同一顆骰子
 DECOMPOSE_RETRY = 5.0    # 分解沒成功（冷卻計算有誤差）就等幾秒再試
+JOKER_HOLD_AT = 10       # 排好幾格以後，錯位的小丑先留著等隊友（倒轉殺）打高，升到同點就能複製
+JOKER_HOLD = 45.0        # 小丑剛出現、或剛升過點之後最多等幾秒；都沒再升才分解
 UNKNOWN_HOLD = 6.0       # 認不出來的格子沿用幾秒內的舊讀數
 SUMMON_TAPS = 2
 TICK = 0.5
@@ -96,9 +98,8 @@ BOSS_LATE_BURST_CAP = 1 # 45+ 雙王永續定頻連射每輪 1 發：高血量�
                         # 搭配 BOSS_SHOT_SETTLE=0.35s，即使只剩 6 顆藍也能 6×0.35=2.10s > 2.0s 充能達成「零斷火永續機槍」，
                         # 涵蓋 100%–300% 速進圈秒殺第 1、2 隻王，且比盲刷巨扭2.0（0.55s＋1s 停火空窗）更快更穩
 BOSS_SHOT_SETTLE = 0.35 # 45+ 雙王每發間隔（秒）：快漏怪（leaking）與前期（<45 回合）單王不受限制
-KNIGHT_WAVES = (15,)    # 騎士在第幾回合（左上「回合 N」讀得到時用這個，比數 boss 準：中途開跑、出錯重來都不會亂）
-KNIGHT_BOSS_NO = (3,)   # 合作第幾隻 boss 是騎士（第 15 回合；2026-12-16 三場都一樣）
-KNIGHT_HOLD = True      # 騎士 boss（合作第 15 回合）前留著充滿的藍巨石不放，騎士出現再一次全放秒掉
+KNIGHT_KIND = 3         # 合作模式 boss 固定 9 隻輪替（見 boss_kind），騎士排第 3：第 15 回合，45 回合後是 51、69、87、105…
+KNIGHT_HOLD = True      # 騎士 boss 前留著充滿的藍巨石不放，騎士出現再一次全放秒掉
 KNIGHT_HOLD_DOTS = 3    # 上方 boss 進度圓點白了幾顆（= 再幾回合到 boss）就開始留；3 = 第 14 回合
 IDLE_MAX = 2.0         # 一直沒事做（只剩升級）時，截圖間隔慢慢拉長到這麼久，省模擬器資源
 IDLE_MAX_BOULDER = 0.8 # 有巨石觸發的牌組：回合高時王前搖短，不能睡太久
@@ -447,6 +448,27 @@ def in_battle(img):
             and abs(int(s[2]) - 204 * n) < 25 * n)
 
 
+# 合作模式第一隻 boss 的固定輪替（2026-12-22 用四份實錄核對：第 1–56、73–105、809–845 回合全部吻合）。
+# 名稱是圖示的樣子；45 回合後同時出的第二隻是「+?」，種類看不到。詳見 boss圖鑑.md。
+BOSS_KIND_ZH = {1: "蛇", 2: "牛角面具", 3: "騎士", 4: "三孔菱形", 5: "獅子", 6: "笑臉", 7: "八角環", 8: "三葉機械", 9: "眼鏡蛇"}
+
+
+def boss_no(wave):
+    """第 wave 回合出的是本場第幾隻 boss（只算第一隻）；不是 boss 回合回 None。
+    第 45 回合以前每 5 回合一隻，之後奇數回合一隻。"""
+    if wave is None or wave < 5:
+        return None
+    if wave <= 45:
+        return wave // 5 if wave % 5 == 0 else None
+    return 9 + (wave - 45) // 2 if wave % 2 == 1 else None
+
+
+def boss_kind(wave):
+    """第 wave 回合第一隻 boss 的種類 1–9（BOSS_KIND_ZH）；不是 boss 回合回 None。"""
+    n = boss_no(wave)
+    return None if n is None else (n - 1) % 9 + 1
+
+
 BOSS_DIR = c.res_dir("templates_boss")
 _BOSS = {}
 
@@ -455,6 +477,63 @@ def _icon_feat(a):
     v = a.astype(np.float32).ravel()
     v -= v.sum() / v.size
     return v / (float(v @ v) ** 0.5 + 1e-6)
+
+
+_LATE = {}                      # 45 回合後上方資訊列的模板（第一次用到才載入）
+_LATE_LAST = [None, False]      # 上一張「+?」附近的黑框遮罩與判斷結果：畫面沒變就沿用
+LATE_PLUS_MIN = 0.4             # 「+?」黑框相似度門檻：46 回合以後最低 0.60、45 回合以前最高 0.15
+LATE_ICON_MIN = 0.7             # 45 回合後 boss 圖示：最像的那種至少要這麼像（褐色天空時約 0.8，平常 0.99）
+LATE_ICON_LEAD = 0.05           # 而且比第二名多這麼多才算認出來
+
+
+def _unit(a):
+    """每一列減平均、除以長度（之後相乘就是相關係數）。"""
+    a = a - a.mean(axis=-1, keepdims=True)
+    return a / np.sqrt(np.maximum((a * a).sum(axis=-1, keepdims=True), 1e-6))
+
+
+def _late_templates():
+    if not _LATE:
+        p, q = (os.path.join(BOSS_DIR, k + ".npy") for k in ("late_plus", "late_icons"))
+        _LATE["plus"] = _unit(np.load(p).astype(np.float32).ravel()) if os.path.exists(p) else None
+        yy, xx = np.mgrid[0:50, 0:50]
+        _LATE["mask"] = ~((yy >= 49 - (xx - 18) * 0.60) & (yy >= 26))     # 右下角是背景圓盤的白色光暈，不拿來比
+        _LATE["icons"] = _unit(np.load(q).astype(np.float32)[:, _LATE["mask"]]) if os.path.exists(q) else None
+    return _LATE
+
+
+def late_mode(img):
+    """45 回合後（上方只剩 1 顆圓點＋boss 圖示＋「+?」，雙 boss）。
+    認「+?」兩個字的黑框，跟背景顏色無關：2026-12-22 第 73–76、101–105 回合天空是褐色，
+    舊做法（看第一顆圓點的位置是不是藍天）整回合都判錯。"""
+    T = _late_templates()["plus"]
+    if T is None or img.shape[0] < 51 or img.shape[1] < 385:
+        return False
+    m = img[15:51, 330:385, :3].max(axis=2) < 70
+    if _LATE_LAST[0] is not None and np.array_equal(m, _LATE_LAST[0]):
+        return _LATE_LAST[1]
+    w = np.lib.stride_tricks.sliding_window_view(m, (34, 34)).reshape(-1, 34 * 34).astype(np.float32)
+    n = w.sum(axis=1)
+    s = (w @ T) / np.sqrt(np.maximum(n - n * n / w.shape[1], 1e-6))
+    _LATE_LAST[0], _LATE_LAST[1] = m, bool(s.max() >= LATE_PLUS_MIN)
+    return _LATE_LAST[1]
+
+
+def late_boss_icon(img):
+    """45 回合後上方那隻 boss 是哪一種：回傳 (種類 1–9 或 None, 相似度, 領先第二名多少)。
+    比的是「沒有顏色」的輪廓（圖示是灰白色、背景有顏色），圖示暗、亮、閃白都一樣；
+    模板 templates_boss/late_icons.npy 由 2026-12-22 第 78–95 回合平均而成。"""
+    L = _late_templates()
+    if L["icons"] is None or img.shape[0] < 62 or img.shape[1] < 356:
+        return None, 0.0, 0.0
+    a = img[0:62, 280:356, :3].astype(np.float32)
+    ch = a.max(axis=2) - a.min(axis=2)
+    ch = 1 - np.clip(ch / max(25.0, 0.8 * float(np.percentile(ch[4:56], 70))), 0, 1)
+    crops = np.stack([ch[6 + dy:56 + dy, 12 + dx:62 + dx][L["mask"]] for dy in (-1, 0, 1) for dx in range(-4, 5)])
+    s = (_unit(crops) @ L["icons"].T).max(axis=0)
+    o = np.argsort(-s)
+    best, lead = float(s[o[0]]), float(s[o[0]] - s[o[1]])
+    return (int(o[0]) + 1 if best >= LATE_ICON_MIN and lead >= LATE_ICON_LEAD else None), best, lead
 
 
 def boss_info(img, check_icon=True):
@@ -466,9 +545,7 @@ def boss_info(img, check_icon=True):
             p = os.path.join(BOSS_DIR, k + ".npy")
             if os.path.exists(p):
                 _BOSS[k] = _icon_feat(np.load(p))
-    p1 = img[29:34, 266:271, :3].mean(axis=(0, 1))
-    p2 = img[29:34, 280:285, :3].mean(axis=(0, 1))
-    late = p1[2] - p1[0] > 40 and abs(p2[2] - p2[0]) < 12
+    late = late_mode(img)
     if late:
         # 45 回合後：每 2 回合一次雙 boss（47、49、51…），上方只剩 1 顆圓點（x 282）＋「+?」。
         # 雙 boss 回合圓點純白（81 像素的 75 百分位 ≥ 250 ⇔ 至少 21 像素 ≥ 250，免 np.percentile 開銷）
@@ -482,24 +559,9 @@ def boss_info(img, check_icon=True):
     has_lit = "knight_lit" in _BOSS
     gray = lit = False
     if late:
-        # 45 回合後 boss 隨機（騎士也可能出現），圖示移到 x≈290–340（只顯示第一隻，第二隻是「+?」看不到）。
-        # 先對外框區域轉一次灰階，再切 ±6 px（步長 2）比對，避免重複 49 次灰階轉換
-        y_min, x_min = 2, 284
-        region = img[y_min:64, x_min:346, :3].astype(np.float32).mean(2)
-        for dy in range(-6, 7, 2):
-            oy = 8 + dy - y_min
-            for dx in range(-6, 7, 2):
-                ox = 290 + dx - x_min
-                g = region[oy:oy + 50, ox:ox + 50]
-                if g.shape != (50, 50):
-                    continue
-                f = _icon_feat(g)
-                if not gray and float(f @ _BOSS["knight_gray"]) > 0.9:
-                    gray = True
-                if not lit and has_lit and g.mean() > 140 and float(f @ _BOSS["knight_lit"]) > 0.85:
-                    lit = True
-                if gray and lit:
-                    return white, gray, lit
+        # 圖示移到 x≈290–340（只顯示第一隻，第二隻是「+?」看不到）；前一回合是下一隻、boss 回合是這一隻
+        if late_boss_icon(img)[0] == KNIGHT_KIND:
+            gray, lit = white < 4, white == 4
     else:
         g = img[8:58, 345:395, :3].astype(np.float32).mean(2)
         if g.shape == (50, 50):
@@ -828,16 +890,47 @@ def boss_wave_flag_lit(wave_state, k_lit):
     return wave_state == "boss" and bool(k_lit)
 
 
-def late_mode(img):
-    """45 回合後（上方只剩 1 顆圓點＋「+?」，雙 boss）。"""
-    s = img[29:34, 266:271, :3].sum(axis=(0, 1))
-    return int(s[2]) - int(s[0]) > 40 * 25
-
-
 def boss_icon_level(img):
     """上方 boss 圖示的平均亮度（45 回合前在 x 345–395，之後在 x 296–336）。"""
     ic = img[10:52, 296:336, :3] if late_mode(img) else img[8:58, 345:395, :3]
     return float(ic.mean())
+
+
+HELD_MAX = 15.0      # 骰子被按住超過幾秒：當成觸控卡住，補一次放開，之後照離開對戰處理
+
+
+def die_held(img):
+    """不是 in_battle 的畫面，其實是有骰子被按住拖著（有人在模擬器裡手動操作）：按住約 1 秒後左下 SP 圖示會消失，
+    但上方「回合 N」和右上「+N」還在（練習模式則是上半部的底色還在）。大廳、載入、選單變暗時這些都讀不到。
+    2026-12-22 合作實測 12:51:00、12:54:14 兩次被誤判成離開對戰。"""
+    import restart_practice
+    if sword_menu_open(img):
+        return False                        # 魔劍選主人選單也會蓋掉 SP 圖示，另外處理
+    return (wave_number(img) is not None and (card_bonus(img) is not None or late_mode(img))
+            or restart_practice.screen_state(img) == "practice")
+
+
+class HeldGuard:
+    """三個主迴圈共用：骰子被按住時這輪什麼都不做，也不算離開對戰。"""
+
+    def __init__(self):
+        self.since = None
+
+    def holding(self, img, battle, now):
+        """battle = in_battle(img)。回傳 True = 還按著，這輪跳過。"""
+        if battle or not die_held(img):
+            self.since = None
+            return False
+        if self.since is None:
+            self.since = now
+            print(time.strftime("%H:%M:%S"), "有骰子被按住（手動操作中？），先不動作", flush=True)
+        if self.since < 0:
+            return False                    # 已經補放開過還是一樣：照離開對戰處理
+        if now - self.since > HELD_MAX:
+            self.since = -1.0
+            print(time.strftime("%H:%M:%S"), f"骰子被按住超過 {HELD_MAX:.0f} 秒，補一次放開", flush=True)
+            c.release()
+        return True
 
 
 def decompose_ready(img):
@@ -868,6 +961,11 @@ def kind(d):
     if name != "boulder":
         return name
     return "boulder_red" if color == "red" else "boulder_blue"
+
+
+def cell_zh(i):
+    """格號 → 第幾行第幾列（格 10 = 第3行第1列）。"""
+    return f"第{i // 5 + 1}行第{i % 5 + 1}列"
 
 
 def label(d):
@@ -1096,8 +1194,7 @@ def is_stable(stable, board, fresh, i, now, min_n=2, min_sec=0.4):
 class WaveBossTracker:
     """回合／boss／騎士狀態機與巨石觸發策略（bot.py 與 juniu.py 共用）。"""
 
-    def __init__(self, fmt_cell=lambda i: f"格 {i}"):
-        self.fmt_cell = fmt_cell
+    def __init__(self):
         self.tw = TriggerWatch()
         self.reset_match()
 
@@ -1121,7 +1218,10 @@ class WaveBossTracker:
         self._banner_edges = 0      # 上次讀到回合數之後又出現幾次橫幅（＝過了幾回合）
         self._inferred = None
         self.knight_next = False
-        self.boss_count = 0
+        self.boss_count = 0         # 目前出到第幾隻 boss（讀得到回合數時照 boss_no 校正，讀不到才自己加）
+        self._icon_wave = None      # 已經核對過上方 boss 圖示的回合
+        self._icon_at = 0.0         # 上次認圖示的時間（換回合時往後推，等圖示換成新的）
+        self._icon_bad = 0          # 圖示連續幾次跟固定輪替不符
         self.rematch_n = 0
         self.rematch_since = 0.0
         self.last_trig = 0.0
@@ -1163,6 +1263,31 @@ class WaveBossTracker:
             return None
         return self._base_wave + self._banner_edges
 
+    def _knight_at(self, wave_no, ahead):
+        """這一隻（ahead=0，boss 回合）或下一隻（ahead=1，boss 前一回合）是不是騎士。
+        照固定輪替看回合數；回合數讀不到就看已經出到第幾隻。"""
+        if wave_no is not None:
+            return boss_kind(wave_no + ahead) == KNIGHT_KIND
+        return (self.boss_count + ahead - 1) % 9 + 1 == KNIGHT_KIND
+
+    def _check_icon(self, img, wave_no, now, acts):
+        """45 回合後每回合認一次上方 boss 圖示，跟固定輪替核對；不符（遊戲改順序？）就印出來，圖示是騎士就當騎士。"""
+        if wave_no is None or wave_no < 46 or wave_no == self._icon_wave or now < self._icon_at + 0.5:
+            return
+        self._icon_at = now
+        want = boss_kind(wave_no) or boss_kind(wave_no + 1)
+        got = late_boss_icon(img)[0]
+        if got is None:
+            return                          # 認不出來（特效蓋住）：等下再看
+        if got == want:
+            self._icon_wave, self._icon_bad = wave_no, 0
+            return
+        self._icon_bad += 1
+        if self._icon_bad >= 3:
+            self._icon_wave, self._icon_bad = wave_no, 0
+            self.knight_next = self.knight_next or got == KNIGHT_KIND
+            acts.append(f"boss 圖示跟固定輪替不符：回合 {wave_no} 應該是{BOSS_KIND_ZH[want]}，看到的是{BOSS_KIND_ZH[got]}")
+
     def update_wave(self, img, now):
         """更新回合／boss／騎士狀態機，回傳 (acts, hold, boss_wave, keep)。"""
         acts = []
@@ -1203,6 +1328,8 @@ class WaveBossTracker:
             if late_now or cb in (4, 6, 12, 18) or (wave_no is not None and wave_no >= 45):
                 self.is_late = True                 # 進 45 回合後鎖定雙王模式，僅開新局 reset_match() 才解除，絕不因 46–110 回合（cb=2）單幀 OCR 誤讀退回前期
             if wave_no is not None:
+                if wave_no != self._last_wave:
+                    self._icon_at, self._icon_bad = now + 2.0, 0    # 換回合後約 1.2 秒圖示才換成下一隻
                 # 連 2 幀讀到相同回合數或正常遞增才推進 max_wave，防單幀 OCR 雜訊拉高
                 if wave_no == self._last_wave or (self.max_wave > 0 and self.max_wave < wave_no <= self.max_wave + 5):
                     if wave_no > self.max_wave:
@@ -1243,10 +1370,9 @@ class WaveBossTracker:
             # 騎士在回合一開始就出生、約 1 秒轉盤面，多等一張（0.5–0.8 秒）就來不及（2026-12-18 mon4 第 15 回合）
             if (self.wave_n >= 2 or (wr == "boss" and self.wave_state == "pre")) and wr != self.wave_state:
                 if wr == "pre":
-                    # 下一隻是騎士：圖示認得出來，或這場已經數到第 2 隻（下一隻是第 3 隻＝第 15 回合騎士）
-                    self.knight_next = bool(k_gray) or (
-                        wave_no + 1 in KNIGHT_WAVES if wave_no is not None
-                        else self.boss_count + 1 in KNIGHT_BOSS_NO and not late)
+                    if wave_no is not None and boss_no(wave_no + 1):
+                        self.boss_count = boss_no(wave_no + 1) - 1      # 中途開跑也能接上正確的隻數
+                    self.knight_next = bool(k_gray) or self._knight_at(wave_no, 1)
                     keep = (BOSS_KEEP_LATE if (late or wave_no == 44)
                             else (BOSS_KEEP_KNIGHT if self.knight_next else BOSS_KEEP_CHARGED))
                     self.boss_shots = 0
@@ -1257,21 +1383,22 @@ class WaveBossTracker:
                     self.boss_shots = 0
                     self.boss_fired_at = 0.0
                 elif wr == "boss":
-                    self.boss_count += 1
-                    if (wave_no in KNIGHT_WAVES if wave_no is not None
-                            else self.boss_count in KNIGHT_BOSS_NO and not late):   # 讀不到回合數才數 boss
-                        self.knight_next = True     # 合作模式第 3 隻 boss（第 15 回合）實測三場都是騎士
-                    acts.append(f"boss 回合（第 {self.boss_count} 隻{f'、回合 {wave_no}' if wave_no is not None else ''}）：等 boss 出場" + ("（騎士）" if self.knight_next else ""))
+                    self.boss_count = boss_no(wave_no) or self.boss_count + 1
+                    self.knight_next = self.knight_next or self._knight_at(wave_no, 0)
+                    who = BOSS_KIND_ZH[KNIGHT_KIND if self.knight_next else (self.boss_count - 1) % 9 + 1]
+                    acts.append(f"boss 回合（第 {self.boss_count} 隻{f'、回合 {wave_no}' if wave_no is not None else ''}）：等 boss 出場（{who}）")
                     self.boss_since, self.boss_out, self.boss_seen, self.boss_gone_n = now, False, None, 0
                     self.boss_shots, self.boss_fired_at = 0, 0.0
                 self.wave_state = wr
             if self.wave_state == "pre":
                 self.knight_next = (self.knight_next or bool(k_gray)   # boss 前一回合只要有一張認出騎士圖示就記住
-                                    or (wave_no is not None and wave_no + 1 in KNIGHT_WAVES))
+                                    or (wave_no is not None and boss_kind(wave_no + 1) == KNIGHT_KIND))
                 if self.knight_next and not late and wave_no != 44:
                     keep = max(keep, BOSS_KEEP_KNIGHT)                 # 騎士前一回合（如第 14 回合）提高留藍至 4 顆避免被轉盤
             if boss_wave_flag_lit(self.wave_state, k_lit):
                 self.knight_next = True                                # boss 回合圖示亮起是亮的騎士
+            if self.is_late:
+                self._check_icon(img, wave_no, now, acts)
             boss_wave = self.wave_state == "boss"
             hold = self.wave_state == "pre"
             if boss_wave and not self.boss_out:
@@ -1393,7 +1520,7 @@ class WaveBossTracker:
             # 每輪都核對 0.4 秒前的觸發結果（即使場上剛清完怪 on_field=False）：
             # 確保雙王第 1 隻清掉後的空檔也能立刻偵測到被沉默的藍巨石並進 soft_banned，絕不在第 2 隻王浪費爆發名額
             for b, r in self.tw.check(board, fresh, now):
-                acts.append(f"巨石觸發沒反應（被沉默？）：{self.fmt_cell(b)}／{self.fmt_cell(r)} 暫停 {TRIG_BAN:.0f} 秒")
+                acts.append(f"巨石觸發沒反應（被沉默？）：{cell_zh(b)}／{cell_zh(r)} 暫停 {TRIG_BAN:.0f} 秒")
         if BOULDER_TRIGGER and allow_trigger and on_field:
             # 場上沒怪就先別放（使用者 2026-12-16：有怪再放巨石技能）
             # 來源藍巨石必須是這張圖真的看到充滿電；目標紅巨石若因剛射雷射粉紅閃光暫時 unknown，
@@ -1570,7 +1697,7 @@ def plan_joker(board, fodder, need, ban=(), allow_copy_melody=True):
         if need_melody and want.startswith("boulder"):
             mcand = [i for i, d in board.items() if i != j and i not in ban and d[0] == "melody" and d[1] == dj[1]]
             if mcand:
-                return (j, mcand[0], f"小丑（格 {j}）複製 {label(board[mcand[0]])}")
+                return (j, mcand[0], f"小丑（{cell_zh(j)}）複製 {label(board[mcand[0]])}")
         if BOULDER_TRIGGER and want.startswith("boulder"):
             prefer = "boulder_red" if red_n < 2 else "boulder_blue"
             cand = [i for i, d in board.items()
@@ -1585,7 +1712,7 @@ def plan_joker(board, fodder, need, ban=(), allow_copy_melody=True):
                 cand = [i for i, d in board.items()
                         if i != j and i not in ban and d[1] == dj[1] and d[0] == "boulder"]
         if cand:
-            return (j, cand[0], f"小丑（格 {j}）複製 {label(board[cand[0]])}")
+            return (j, cand[0], f"小丑（{cell_zh(j)}）複製 {label(board[cand[0]])}")
     return None
 
 
@@ -1796,7 +1923,7 @@ def plan_transfer_layout(board, fodder, keepers=None):
                 and board[x][1] < tp and fits(t, board[x])]
         if cand:
             x = max(cand, key=lambda x: board[x][1])
-            return (t, x, f"轉換調位：{label(board[x])} 換到格 {t}")
+            return (t, x, f"轉換調位：{label(board[x])} 換到{cell_zh(t)}")
     return None
 
 
@@ -1916,9 +2043,7 @@ def loop_sleep(wb, critical, acts, idle):
 class LayoutRunner:
     """排版期共用狀態與執行引擎（bot.py 與 juniu.py 共用同一份實作，消除雙份維護漂移）。"""
 
-    def __init__(self, fmt_cell=lambda i: f"格 {i}", fmt_msg=lambda m: m):
-        self.fmt_cell = fmt_cell
-        self.fmt_msg = fmt_msg
+    def __init__(self):
         self.last_transfer = 0.0
         self.last_sword = 0.0
         self.melody_wait = 0.0
@@ -1929,15 +2054,39 @@ class LayoutRunner:
         self.decomp = None
         self.decomp_wait = 0.0
         self.last_sp = 0.0
+        self.joker_up = {}      # 小丑格 → (讀穩的點數, 從什麼時候開始是這個點數)
 
     def reset_transient(self):
         self.last_move = self.decomp = self.sword_victim = None
 
     def reset_match(self):
         self.banned.clear()
+        self.joker_up.clear()
         self.decomp_wait = 0.0
         self.melody_wait = 0.0
         self.reset_transient()
+
+    def waiting_jokers(self, board, fresh, stable, keepers, need, now):
+        """快排完時值得留著等隊友打高的錯位小丑：不分解、不拿去複製雜物。
+        排好的骰子都是 7 點，小丑要升到 7 點才複製得到；2026-12-22 合作實測升到 3、5 點時各被分解一次，
+        最後一格卡了 27 分鐘，唯一成功的那次就是小丑被打到 7 點。"""
+        for i in list(self.joker_up):
+            if i in fresh and board[i][0] != "joker":
+                del self.joker_up[i]
+        out = set()
+        for i, d in board.items():
+            if d[0] == "joker" and is_stable(stable, board, fresh, i, now, 2, 0.4):
+                p, t = self.joker_up.get(i, (None, now))
+                self.joker_up[i] = (d[1], t if d[1] == p else now)
+        if len(keepers) < JOKER_HOLD_AT:
+            return out
+        for i, (p, t) in self.joker_up.items():
+            want = need.get(i)
+            if want and now - t <= JOKER_HOLD and any(
+                    j != i and d[1] > p and (d[0] == "boulder" if want.startswith("boulder") else kind(d) == want)
+                    for j, d in board.items()):
+                out.add(i)
+        return out
 
     def expire_banned(self, now):
         for i in [i for i, t in self.banned.items() if now > t]:
@@ -2006,9 +2155,10 @@ class LayoutRunner:
                         or (cur_sv[0] != "unknown" and (cur_sv[0] != sv_dice[0] or fits(sv, cur_sv) or sv in km))):
                     self.sword_victim = None
             sword_lock = {self.sword_victim[0]} if self.sword_victim else set()
+            wait_j = self.waiting_jokers(board, fresh, stable, keepers, need, now)
             early = len(keepers) < SWORD_MID_AT
             decomp_ready = DECOMPOSE and now >= self.decomp_wait and not self.decomp and decompose_ready(img)
-            sure_decomp = ({i for i in fodder - set(self.banned) - fired - sword_lock
+            sure_decomp = ({i for i in fodder - set(self.banned) - fired - sword_lock - wait_j
                             if is_stable(stable, board, fresh, i, now, DECOMPOSE_CONFIRM, 0.8)}
                            if decomp_ready else set())
             has_decomp_target = (pick_decompose(board, sure_decomp, keepers, fodder) is not None) if sure_decomp else False
@@ -2029,14 +2179,14 @@ class LayoutRunner:
                         self.sword_victim = (v, board[v], t_sw + 10.5)
                         sword_lock = {v}
                         fired.add(v)
-                        acts.append(f"魔劍清除 {label(board[v])}（{self.fmt_cell(v)}）")
+                        acts.append(f"魔劍清除 {label(board[v])}（{cell_zh(v)}）")
                     elif res == "not_open":
                         self.last_sword = t_sw - SWORD_EVERY + 5.0   # 冷卻中／選單沒開：5 秒後再試，別狂點卡操作
                         acts.append("魔劍選單未開（冷卻中）")
                     else:
                         self.last_sword = t_sw - SWORD_EVERY + 3.0
                         self.banned[v] = t_sw + 5.0                  # 該格點不掉（剛換位？）：暫時避開 5 秒
-                        acts.append(f"魔劍清除 {label(board[v])}（{self.fmt_cell(v)}）：選單沒關，已取消")
+                        acts.append(f"魔劍清除 {label(board[v])}（{cell_zh(v)}）：選單沒關，已取消")
                     img = c.screencap()
                     now = time.time()
                     board, fresh = merge_board_reads(clf.read_board(img), seen, stable, now)
@@ -2065,11 +2215,11 @@ class LayoutRunner:
                     if (la in fresh and board[la] == da) or (lb in fresh and board[lb] == db):
                         if da[0] == "joker" and db[0] == "boulder":
                             self.banned[la] = now + 15   # 小丑複製巨石沒反應：只封小丑 15 秒，絕不誤封巨石影響打王觸發
-                            acts.append(f"{self.fmt_cell(la)}小丑複製沒反應，暫停 15 秒")
+                            acts.append(f"{cell_zh(la)}小丑複製沒反應，暫停 15 秒")
                         else:
                             self.banned[lb] = now + 15
                             self.banned[la] = now + 3
-                            acts.append(f"{self.fmt_cell(lb)}沒反應，暫停 15 秒")
+                            acts.append(f"{cell_zh(lb)}沒反應，暫停 15 秒")
                     self.last_move = None
                 else:
                     pending_move = {la, lb}
@@ -2085,18 +2235,21 @@ class LayoutRunner:
             ban = set(self.banned) | fired | pending_move | pending_decomp | sword_lock
             usable = fodder - ban
             sure_usable = {i for i in usable if is_stable(stable, board, fresh, i, now, 2, 0.4)}
-            joker_ban = ban | {i for i in board if not is_stable(stable, board, fresh, i, now, 2, 0.4)}
+            # 複製對象是巨石時要讀得更穩：7 點巨石的水位線切過星星、或換位縮小那瞬間會讀成別的點數（實測 1.3%），
+            # 照著複製只會沒反應、小丑白白停 15 秒
+            joker_ban = ban | {i for i, d in board.items()
+                               if not is_stable(stable, board, fresh, i, now, *((3, 0.8) if d[0] == "boulder" else (2, 0.4)))}
             merge_skip = kept_swords(board, keepers, fodder) | (kept_transfers(board, keepers) if allow_transfer else set())
             move = (move
                     or (plan_transfer_layout(board, sure_usable, keepers) if allow_transfer else None)
                     or plan_joker(board, sure_usable, need, joker_ban, allow_copy_melody=(now >= self.melody_wait))
                     or (plan_merge(board, sure_usable - merge_skip) if (not has_empty or can_summon) else None))
             if (not move or move[2].startswith("巨石觸發")) and not has_empty:
-                move = plan_unstuck(board, keepers, sure_usable, fodder) or move
+                move = plan_unstuck(board, keepers, sure_usable - wait_j, fodder) or move
             if not move and KEEP_MELODY > 0 and not boss_crit and not fired and now >= self.melody_wait:
                 move = melody_farm_step(board, stable, fresh, km, ban, now)
             if DECOMPOSE and not boss_crit and now >= self.decomp_wait and not self.decomp and decompose_ready(img):
-                sure = {i for i in fodder - ban
+                sure = {i for i in fodder - ban - wait_j
                         if is_stable(stable, board, fresh, i, now, DECOMPOSE_CONFIRM, 0.8)}
                 i = pick_decompose(board, sure, keepers, fodder)
                 if i is not None and not (move and i in move[:2]):
@@ -2114,7 +2267,7 @@ class LayoutRunner:
                     self.decomp = (i, board[i], t_dec)
                     self.decomp_wait = t_dec + DECOMPOSE_COOLDOWN
                     fired.add(i)
-                    acts.append(f"分解 {label(board[i])}（{self.fmt_cell(i)}）")
+                    acts.append(f"分解 {label(board[i])}（{cell_zh(i)}）")
             will_open = (self.decomp is not None) or (move is not None and move[2].startswith("合成"))
             if not has_empty and not will_open:
                 self.try_upgrade(img, acts)
@@ -2125,7 +2278,7 @@ class LayoutRunner:
                 self.melody_wait = time.time() + MELODY_COOLDOWN   # 旋律同點互換可能仍為同色紅巨石，不進 last_move 防誤封紅格
             else:
                 self.last_move = (a, b, board[a], board[b], time.time())
-            acts.append(self.fmt_msg(msg))
+            acts.append(msg)
             fired |= {a, b}
         return img, board, fresh, now
 
@@ -2164,6 +2317,7 @@ def main():
     boss_crit = False
     layout_init = False
     wb = WaveBossTracker()
+    held = HeldGuard()
     import restart_practice
     global WD
     if WD is None and not args.dry:
@@ -2212,6 +2366,12 @@ def main():
             if args.seconds and time.time() - start > args.seconds:
                 break
             time.sleep(0.3)
+            continue
+        if held.holding(img, battle_now, time.time()):
+            off = 0
+            if args.seconds and time.time() - start > args.seconds:
+                break
+            time.sleep(0.15)
             continue
         if off >= 3 or (paused and off):      # 特效偶爾蓋住 SP 圖示 → 連 3 張都不是才算離開對戰
             if not paused:
