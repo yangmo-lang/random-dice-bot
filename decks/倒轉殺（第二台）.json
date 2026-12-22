@@ -1,0 +1,34 @@
+{
+  "name": "倒轉殺（第二台）",
+  "說明": "第二台（非本）帳號的第 4 組：骰子順序＝遊戲內順序（升級鈕依此對應）。其餘同有特性版。",
+  "strategy": "rewind",
+  "dice": [
+    "joker",
+    "metastasis",
+    "assassin",
+    "timewinder",
+    "echo"
+  ],
+  "layout": [
+    "X X X X X",
+    "X X X X X",
+    "X X X X X"
+  ],
+  "codes": {
+    "X": "assassin"
+  },
+  "settings": {},
+  "rewind": {
+    "TRAIT": true,
+    "PARTNER_DECK": "巨扭（旋律）",
+    "SAVE_MIN_SHOTS": 4,
+    "SAVE_PATIENCE": 20.0,
+    "KEEP_ASSASSIN": 5,
+    "KEEP_TIME": 2,
+    "UPGRADE": [
+      "timewinder",
+      "echo"
+    ],
+    "DRAG_MS": 80
+  }
+}
