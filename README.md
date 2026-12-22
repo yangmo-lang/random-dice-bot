@@ -14,7 +14,7 @@
 | `recover.py` | 斷線／當機恢復 `Watchdog`：畫面凍結、adb 無回應、雷電沒在跑、安卓當機、遊戲不在前景 → 重開遊戲或雷電（三個主程式每輪呼叫） |
 | `ld_disk.py` | 修掉雷電安卓當機、開機卡死：虛擬磁碟改用同步讀寫。bot 啟動時與開雷電前自動檢查，所有模擬器共用（見下方「模擬器當機」） |
 | `sim.py` | 離線模擬器：拿錄影資料夾（如 `mon4/`）的畫面當截圖、虛擬時鐘，跑 juniu 或 bot 主迴圈，不碰雷電、不連 adb |
-| `tests/` | 離線測試（`test_recover.py`、`test_juniu.py`、`test_trigger.py`、`test_rules.py`、`test_wave_infer.py`、`test_layout.py`、`test_daozhuan.py`、`test_launcher.py`）與規則模擬（`sim_layout.py` 巨扭排版收尾、`sim_rewind.py` 倒轉殺），不碰模擬器 |
+| `tests/` | 離線測試（`test_recover.py`、`test_juniu.py`、`test_trigger.py`、`test_rules.py`、`test_wave_infer.py`、`test_layout.py`、`test_melody.py`、`test_daozhuan.py`、`test_launcher.py`）與規則模擬（`sim_layout.py` 巨扭排版收尾、`sim_melody.py` 巨扭（旋律）從空盤排完、`sim_rewind.py` 倒轉殺、`sim_pair.py` 兩邊一起），不碰模擬器 |
 | `core.py` | ADB、點擊（常駐 `monkey`，2 ms）、截圖（直接擷取雷電視窗，13 ms、不漏記憶體） |
 | `vision.py`、`pips.py` | 模板比對辨識骰子種類與點數（含磁碟快取加速啟動） |
 | `launcher.py`、`啟動器.bat` | 圖形啟動器：選模擬器、牌組、模式；兩台模擬器各選各的，可以同時跑兩支腳本 |
@@ -27,7 +27,7 @@
 
 ## 牌組
 - **巨扭**：巨石、扭曲、轉換、小丑、魔劍
-- **巨扭（旋律）**：巨石、扭曲、旋律、小丑、魔劍（3 扭曲＋永久留 1 旋律刷藍巨石至場上剩 ≤4 紅＋11 巨石；啟動器一樣自動跑 `juniu.py`）
+- **巨扭（旋律）**：巨石、扭曲、旋律、小丑、魔劍（目標 3 扭曲＋12 巨石、最多 6 紅；旋律拿來把多的紅巨石重抽成藍，不留到最後，規則見 `巨扭流程.md`；啟動器一樣自動跑 `juniu.py`）
 - **倒轉殺（有特性／無特性）**：暗殺、回音、小丑、時光、轉移（合作殺隊友盤面用；啟動器自動跑 `daozhuan.py`，暗殺有無「目標瞄準」特性各一個牌組檔）
 - **月劍魂**：聖劍、月、搜魂、雪球、狙擊鏡（排完自動停止）
 - **月劍扭（二月三扭／三月二扭）**：月亮特性決定 2／3 顆月，排完自動停止

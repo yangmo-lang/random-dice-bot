@@ -617,9 +617,16 @@ class CoopSim:
 def run_coop(brain_factory, sim, seconds=720.0, noise=True, log=None, give_info=True):
     """跑虛擬時間 seconds 秒，流程照 daozhuan.main()：截圖 → 辨識 0.22 秒 → brain.step → 逐一執行動作 → 睡。
     brain_factory(sim) → Brain。log(字串) 有給就印 Brain 訊息、動作與模擬器重點事件。回傳 (brain, sim)。"""
+    brain = brain_factory(sim)
+    for _ in coop_steps(brain, sim, seconds, noise, log, give_info):
+        pass
+    return brain, sim
+
+
+def coop_steps(brain, sim, seconds=720.0, noise=True, log=None, give_info=True):
+    """run_coop 的主迴圈做成產生器：每輪（讀圖、決策、動作、睡）結束 yield 一次，呼叫端可以邊跑邊看 sim.t（sim_pair 兩邊交錯用）。"""
     import inspect
     import bot as B
-    brain = brain_factory(sim)
     params = inspect.signature(brain.step).parameters
     cfg = brain.cfg
     hand = getattr(cfg, "DRAG_MS", 80) / 1000.0 * 1.13 + 0.059     # 每手拖曳耗時（實測：80 ms → 0.149 秒、48 ms → 0.113 秒）
@@ -711,7 +718,7 @@ def run_coop(brain_factory, sim, seconds=720.0, noise=True, log=None, give_info=
         idle = 0 if busy else idle + 1
         st = brain.clock.state
         sim.advance(0.03 if st == "burst" else 0.1 if st in ("recall", "silence") else min(0.6, 0.12 + 0.08 * idle))
-    return brain, sim
+        yield
 
 
 def _act_str(a, sim):

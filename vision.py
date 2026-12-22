@@ -249,6 +249,14 @@ def metastasis_pips(crop):
     return max(1, best + (0 if diamond else 1))
 
 
+COOL_DIM = 0.44     # 冷卻中的旋律：還沒轉亮的部分，亮度剩 0.44 倍（2026-12-22 實測）
+COOL_SIM = 0.78     # 還原後要多像旋律模板才算（實測乾淨的 ≥ 0.9；巨扭 1,785 張實戰圖裡別的東西最高 0.78，再認一次也都不是旋律）
+COOL_GRAY = 0.85    # 冷卻中的旋律整格沒有彩度；特效、雜訊 95% 過不了這關，省下還原的時間
+COOL_DARK = 0.06    # 灰暗像素至少這麼多才算冷卻中（亮的旋律模板最多 0.04）
+_YY, _XX = np.mgrid[0:c.CELL, 0:c.CELL]
+_CLOCK = (np.degrees(np.arctan2(_XX - (c.CELL - 1) / 2, (c.CELL - 1) / 2 - _YY)) + 360) % 360    # 每個像素在幾點鐘方向：12 點 = 0 度，順時針
+
+
 def deck_dice():
     """目前牌組的骰子（環境變數 RDBOT_DECK）；沒設就回傳 None = 全部模板都用。"""
     import json
@@ -372,6 +380,7 @@ class Classifier:
                     pass
         self._non_st_mask = np.array([yn[0] not in ("sword", "transfer") for yn in self.y], dtype=bool)
         self._non_mel_mask = np.array([yn[0] != "melody" for yn in self.y], dtype=bool)
+        self._mel_X = None if self._non_mel_mask.all() else np.ascontiguousarray(self.X[~self._non_mel_mask])
         self._diff_pip_mask = {
             (name, pip): np.array([yn == name and yp != pip for yn, yp in self.y], dtype=bool)
             for name, pip in set(self.y)
@@ -401,10 +410,45 @@ class Classifier:
         pip = ps[best]
         return (pip, float(sims[best])) if return_sim else pip
 
-    def _predict_from_scores(self, crop, d, inner_mean=None):
-        """由模板相似度向量 d 決定 (name, pip, charged_flag)。"""
+    def _cooling_pip(self, crop):
+        """冷卻中的旋律幾點；不是就回 None。
+        旋律跟別的骰子交換完點數會整顆變暗，從 12 點鐘方向順時針慢慢轉亮，轉完一圈（49.7 秒）才能再交換。
+        找出轉到幾度、把暗的部分還原再認。沒做這個的話，冷卻的 50 秒裡有 35 秒認不出來，那格就一直沒人處理。"""
+        if self._mel_X is None or crop.shape[:2] != _CLOCK.shape:
+            return None
+        s = crop[6:-6:2, 6:-6:2, :3].astype(np.int16)
+        lum = s.sum(axis=2)
+        if (((s.max(axis=2) - s.min(axis=2)) < 45).mean() < COOL_GRAY
+                or ((lum > 165) & (lum < 375)).mean() < COOL_DARK):
+            return None
+        x = crop[:, :, :3].astype(np.float32)
+        lit = np.minimum(x * (1.0 / COOL_DIM), 255.0)
+        best, at = -1.0, 0.0
+        for tries in (range(0, 360, 30), (-12, -8, -4, 4, 8, 12)):      # 先每 30 度粗找，再細找
+            deg = np.array([t + at for t in tries], dtype=np.float32)
+            m = (_CLOCK[None, 6:-6, 6:-6] >= deg[:, None, None])[:, :, :, None]
+            v = np.where(m, lit[6:-6, 6:-6], x[6:-6, 6:-6]).transpose(0, 3, 1, 2)
+            v = (_BILIN_W @ v @ _BILIN_WT).transpose(0, 2, 3, 1).reshape(len(deg), -1)     # 同 feature()，一次算好幾個角度
+            v -= v.mean(axis=1, keepdims=True)
+            v /= np.linalg.norm(v, axis=1, keepdims=True) + 1e-6
+            sims = (self._mel_X @ v.T).max(axis=0)
+            k = int(np.argmax(sims))
+            if sims[k] > best:
+                best, at = float(sims[k]), float(deg[k])
+        if best < COOL_SIM:
+            return None
+        u = np.where((_CLOCK >= at)[:, :, None], lit, x).astype(np.uint8)
+        name, pip, _ = self._predict_from_scores(u, self.X @ feature(u), cooling=False)
+        return pip if name == "melody" else None
+
+    def _predict_from_scores(self, crop, d, inner_mean=None, cooling=True):
+        """由模板相似度向量 d 決定 (name, pip, flag)；flag：巨石 = 充滿了沒，旋律 = 冷卻中（True）。"""
         j0 = int(np.argmax(d))
         name = self.y[j0][0]
+        if cooling and (name == "melody" or d[j0] < UNKNOWN_SIM):
+            pip = self._cooling_pip(crop)
+            if pip:
+                return ("melody", pip, True)
         if d[j0] < UNKNOWN_SIM:
             # 滿電藍巨石垂直白閃電脈衝瞬間會把相似度拉到 0.55–0.69，確認符合深海藍滿電特徵且充電邊緣相似度 ≥ 0.58 時救回；
             # 縮小換位中的跳躍動畫格邊緣相似度僅 0.45–0.50，直接留 unknown 絕不誤判成 巨石滿1/滿5 去空拖；
@@ -508,7 +552,7 @@ class Classifier:
         return (name, n)
 
     def read_board(self, img, idxs=None):
-        """回傳盤面 dict：{index: (name, pip, color)}，空格 name='empty'。
+        """回傳盤面 dict：{index: (name, pip, color)}，空格 name='empty'；冷卻中（不能交換）的旋律 color='cooling'。
         idxs=None 讀全部 15 格；指定 idxs 時只讀那幾格（維持期讀巨石格用），共用同一份快取。
         省 CPU：格子畫面跟上一次幾乎一樣（隔點取樣，每個像素差都 ≤ CACHE_TOL）就沿用上次的結果；
         未命中的非空格合併成一次矩陣乘法（SGEMM），只讀一次模板矩陣。"""
@@ -541,7 +585,7 @@ class Classifier:
             D = self.X @ np.stack([p[5] for p in pending]).T   # (N_tpl, M) 單次 SGEMM
             for idx, (i, y, sub, crop, mean, _) in enumerate(pending):
                 name, pip, charged = self._predict_from_scores(crop, D[:, idx], inner_mean=mean)
-                color = boulder_color(crop, charged=charged) if name == "boulder" else None
+                color = boulder_color(crop, charged=charged) if name == "boulder" else "cooling" if charged else None
                 res = (name, pip, color)
                 board[i] = res
                 s16 = sub.astype(np.int16)

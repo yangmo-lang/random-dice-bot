@@ -43,6 +43,7 @@ HERE = c.app_dir()
 
 # ===== 維持期設定 =====
 MAINT_CONFIRM = 3.0        # 15 格都這張圖真的讀到、位置正確，要連續幾秒才進維持期
+MAINT_OK_N = 3             # 每格至少讀對幾次才算：隊友的飛彈蓋住那格好幾秒，中間誤讀成巨石一張就當成排好（2026-12-23 第 51 回合）
 MAINT_EXIT_N = 3           # 維持期任一格連續幾張真的讀到放錯（且持續 ≥ MAINT_EXIT_SEC 秒）→ 回排版期
 MAINT_EXIT_SEC = 0.8       # 20 FPS 王波下 3 幀僅 0.15 秒（短於換位動畫／特效閃爍），須同時持續 ≥ 0.8 秒才退出維持期
 MAINT_UPGRADE_EVERY = 10.0  # 維持期升級檢查間隔（秒）
@@ -224,6 +225,17 @@ def _bb_events(bb, acts, img, wb, maint):
             bb.event(code, img, info=_bb_info(wb, maint, joined[:200]))
 
 
+KNIGHT_REPLAY_AT = 3.0      # 騎士出生幾秒後存回放：緩衝留 5 秒，剛好看得到出生前 2 秒有幾顆充滿、之後打了幾發、有沒有被換盤
+
+
+def _bb_knight(bb, wb, img, now, maint):
+    """45 回合前的騎士（第 15 回合）每場存一份慢動作回放。
+    實戰 14 場有 6 場被換盤：出生後 1 秒內打出 4 發以上的 7 場都沒事，3 發的 3 場換了 2 場，2 發以下的 4 場全被換（2026-12-23 統計）。"""
+    if (bb is not None and wb.wave_state == "boss" and wb.knight_next and not wb.is_late and wb.boss_seen is not None
+            and KNIGHT_REPLAY_AT <= now - wb.boss_seen <= KNIGHT_REPLAY_AT + 3.0):
+        _bb_dump(bb, "knight", img, wb, maint)
+
+
 def _bb_wave(bb, wb, img, now):
     if bb is None:
         return
@@ -267,6 +279,7 @@ def main(argv=None):
     # --- 維持期 ---
     maint = False          # 是不是維持期
     ok_since = None        # 15 格全對從什麼時候開始
+    ok_n = {}              # 格 → 上次讀錯之後讀對幾次
     last_ok = {}           # 格 → 最近一次這張圖真的讀到放對的時間（避免巨石換位 1 幀閃 unknown 卡死永遠進不了維持期）
     last_fired = {}        # 格 → 最近一次巨石觸發拖動的時間（允許 1.5 秒內換位動畫暫時變空／unknown）
     wrong_n = {}           # 格 → 連續幾張真的讀到放錯（維持期用）
@@ -274,7 +287,6 @@ def main(argv=None):
     last_full = 0.0        # 上次讀全盤的時間（維持期用）
     last_board = None      # 上一輪的盤面（維持期只讀巨石格時，其他格沿用）
     last_up = 0.0          # 上次升級檢查時間（維持期用）
-    maint_melody = set()   # 維持期已鎖定的旋律格，避免他格誤讀搶走保留名額
     boulder_cells = [i for i in range(15) if B.WANT[i].startswith("boulder")]
     import restart_practice
     global _WD
@@ -385,7 +397,6 @@ def main(argv=None):
                         boulder_cells = [i for i in range(15) if B.WANT[i].startswith("boulder")]
                         print(f"偵測到下方牌組為「{B.DECK_NAME}」，自動切換牌組與模板", flush=True)
                 maint, ok_since, last_board = False, None, None   # 換場／重開後重新排版
-                maint_melody.clear()
                 last_ok.clear()
                 last_fired.clear()
                 wrong_n.clear()
@@ -399,7 +410,6 @@ def main(argv=None):
             seen.clear()
             stable.clear()
             maint, ok_since, last_board = False, None, None
-            maint_melody.clear()
             last_ok.clear()
             last_fired.clear()
             wrong_n.clear()
@@ -438,14 +448,13 @@ def main(argv=None):
         lr.expire_banned(now)
 
         # ---- 維持期進出 ----
-        km = B.kept_melodies(board, prefer=maint_melody if maint else ())
         if maint:
             for i in fresh:
                 if raw[i][0] == "blocked":
                     continue                # 被王技能的深色方塊蓋住：不算放錯
                 if raw[i][0] == "empty" and B.WANT[i].startswith("boulder") and now - last_fired.get(i, 0.0) <= 1.0:
                     continue                # 巨石剛觸發 50% 換位起跳動畫短暫變空（約 0.2 秒）：不算放錯
-                if B.fits(i, raw[i]) or i in km:
+                if B.fits(i, raw[i]):
                     wrong_n[i] = 0
                     wrong_since.pop(i, None)
                 else:
@@ -460,7 +469,6 @@ def main(argv=None):
                 print(stamp(), f"版面跑掉：{desc}，回到排版", flush=True)
                 _bb_dump(bb, "layout", img, wb, maint, desc)
                 maint, ok_since = False, None
-                maint_melody.clear()
                 last_ok.clear()
                 wrong_n.clear()
                 wrong_since.clear()
@@ -472,7 +480,8 @@ def main(argv=None):
             has_wrong = False
             for i in range(15):
                 if i in fresh:
-                    if B.fits(i, raw[i]) or i in km:
+                    if B.fits(i, raw[i]):
+                        ok_n[i] = ok_n[i] + 1 if now - last_ok.get(i, -1e9) <= MAINT_CONFIRM + 2.0 else 1
                         last_ok[i] = now
                     elif raw[i][0] == "empty" and B.WANT[i].startswith("boulder") and now - last_fired.get(i, 0.0) <= 1.5:
                         continue
@@ -482,12 +491,12 @@ def main(argv=None):
             has_red = any(B.kind(d) == "boulder_red" for d in board.values())
             has_blue = any(d[0] == "boulder" and d[2] in ("blue", "charged") for d in board.values())
             full = (not has_wrong and has_red and has_blue
-                    and (not B.melody_needed(board) or len(km) >= B.KEEP_MELODY)
-                    and all(i in last_ok and now - last_ok[i] <= MAINT_CONFIRM + 2.0 for i in range(15)))
+                    and not B.too_many_reds(board)
+                    and all(i in last_ok and now - last_ok[i] <= MAINT_CONFIRM + 2.0 and ok_n[i] >= MAINT_OK_N
+                            for i in range(15)))
             ok_since = (ok_since or now) if full else None
             if ok_since and now - ok_since >= MAINT_CONFIRM:
                 maint, ok_since = True, None
-                maint_melody = set(km)
                 wrong_n.clear()
                 wrong_since.clear()
                 lr.reset_transient()     # 排版期留下的待確認動作作廢（回排版時才不會拿舊讀數誤判「沒反應」）
@@ -499,7 +508,7 @@ def main(argv=None):
         acts, hold, boss_wave, keep = wave_done if wave_done is not None else wb.update_wave(img, now)
         _bb_wave(bb, wb, img, now)
         single_red = maint and MAINT_SINGLE_RED and not boss_wave
-        fired, trig_acts = wb.trigger_boulders(img, board, fresh, lr.banned, now, hold, boss_wave, keep,
+        fired, trig_acts = wb.trigger_boulders(img, board, fresh, lr.no_trigger(), now, hold, boss_wave, keep,
                                                allow_trigger=True, single_red=single_red)
         trig_fired = set(fired)
         if trig_acts:
@@ -507,6 +516,7 @@ def main(argv=None):
         boss_crit = wb.boss_critical()
         critical = boss_crit or (hold and (B.BOSS_HOLD_ALL or wb.knight_next or wb.is_late))
         record_late(img, now, wb.wave_state, async_save=True, is_late=wb.is_late)
+        _bb_knight(bb, wb, img, now, maint)
         if not maint:
             img, board, fresh, now = lr.step(
                 img, clf, board, fresh, seen, stable, fired, acts, now, boss_crit,
@@ -514,15 +524,7 @@ def main(argv=None):
             )
             last_board = dict(board)
         else:
-            # 維持期：不召喚、不合成、不小丑、不分解、不用魔劍；旋律牌組紅巨石 >4 顆時非王波自動刷藍；升級 10 秒檢查一次
-            if B.KEEP_MELODY > 0 and not boss_crit and not fired and not wb.anchor_pending and now >= lr.melody_wait:
-                mv = B.melody_farm_step(board, stable, fresh, km, set(lr.banned) | fired, now, avoid_red=wb.anchor_red)
-                if mv:
-                    a, b, msg = mv
-                    c.drag_cell(a, b)
-                    lr.melody_wait = time.time() + B.MELODY_COOLDOWN
-                    acts.append(msg)
-                    fired |= {a, b}
+            # 維持期：不召喚、不合成、不小丑、不分解、不用魔劍；升級 10 秒檢查一次
             if B.UPGRADE_ORDER and now - last_up >= MAINT_UPGRADE_EVERY:
                 last_up = now
                 lr.try_upgrade(img, acts)

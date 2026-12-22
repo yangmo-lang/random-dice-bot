@@ -1,6 +1,6 @@
 {
   "name": "巨扭（旋律）",
-  "說明": "合作打法：3 扭曲（格 0/3/10）＋12 巨石（目標 6 紅＋6 藍）。途中暫留 1 顆旋律把紅巨石刷到剩 ≤6 紅後清掉旋律、補滿 12 顆巨石（≤6 紅＋≥6 藍）。升級巨石與扭曲。W=扭曲 R=紅巨石 B=藍巨石，自己視角。",
+  "說明": "合作打法：3 扭曲（第1行第1列、第1行第4列、第3行第1列）＋12 巨石（最多 6 紅，其餘藍）。旋律拿來換點數、把多的紅重抽成藍，不特地留，最後清掉。升級巨石與扭曲。W=扭曲 R=紅巨石 B=藍巨石，自己視角。",
   "strategy": "layout",
   "dice": [
     "boulder",
@@ -33,9 +33,7 @@
     ],
     "BOULDER_TRIGGER": true,
     "KEEP_TRANSFERS": 0,
-    "KEEP_MELODY": 1,
-    "MELODY_TARGET_REDS": 6,
-    "MELODY_COOLDOWN": 10.5,
+    "MAX_REDS": 6,
     "SWORD_CLEAR": true,
     "SWORD_FROM": 0,
     "SWORD_MID_AT": 8,

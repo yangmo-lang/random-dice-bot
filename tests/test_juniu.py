@@ -326,6 +326,18 @@ def test_enter_maint_despite_transient_unknown():
     assert len(enter) == 1 and enter[0] <= 10, lines
 
 
+def test_one_misread_under_missile_no_enter():
+    """第2行第3列其實是旋律，隊友的飛彈蓋住時幾乎都認不出來、只有一張誤讀成巨石：不能當成排好（2026-12-23 第 51 回合）。"""
+    def f(n, b):
+        if n < 10:
+            b[7] = ("melody", 2, None)
+        elif n < 30 and n != 11:
+            b[7] = ("unknown", 0, None)
+    lines, _ = run(Script(f), 40)
+    enter = find(lines, "版面排好，進入維持期")
+    assert enter and enter[0] >= 15, lines              # 飛彈過去、真的讀到好幾張放對之後才進
+
+
 def test_sword_menu_false_positive_no_infinite_loop():
     """非對戰紫色畫面誤判成魔劍選單時，快速關閉最多試 2 次後應正常進入暫停，不會卡死在無限迴圈。"""
     img = np.zeros((960, 540, 3), np.uint8)
@@ -355,54 +367,69 @@ def test_sword_menu_false_positive_no_infinite_loop():
     assert "不在對戰畫面，暫停動作" in out, out
 
 
-def test_melody_maint_entry_and_farm():
-    """巨扭（旋律）牌組：
-    1. 3 扭＋1 旋律＋11 巨石（7 紅 4 藍，紅 >6）能進維持期並自動用旋律刷藍；
-    2. 0 旋律且紅 >6（7 紅 5 藍）不進維持期（須先清紅抽旋律）；
-    3. 0 旋律且達標 6 紅 6 藍（≤6 紅）直接進維持期（刷完不留旋律）。"""
+def test_melody_maint_entry():
+    """巨扭（旋律）牌組：旋律一律是放錯位置的雜物，最後要清掉。
+    1. 3 扭＋1 旋律＋11 巨石（6 紅 5 藍）：旋律還在，不進維持期；
+    2. 7 紅 5 藍、沒有旋律：紅太多，不進維持期；
+    3. 6 紅 6 藍、沒有旋律：進維持期，進去之後不再動旋律。"""
     B.apply_deck("巨扭（旋律）")
     old_det = B.detect_juniu_deck
     B.detect_juniu_deck = lambda img: None   # 測試畫面借用 mon4（轉換圖示），停用自動切換以免切回巨扭
     try:
-        def f(n, b):
-            # 格 5 放 7 星旋律，格 1/2/4/7/8/12/13 放 7 顆紅巨石（>6 紅目標，其中格 13 為 6 星不同點），其餘巨石格為藍
+        def f_mel(n, b):
+            # 第 2 行第 1 列（格 5）放 7 點旋律，其餘巨石格 6 紅（格 1、2、4、7、8、12）5 藍
             b[5] = ("melody", 7, None)
             for i in BOULDERS:
                 if i != 5:
-                    pip = 6 if i == 13 else 7
-                    b[i] = ("boulder", pip, "red" if i in (1, 2, 4, 7, 8, 12, 13) else "blue")
-        lines, log = run(Script(f), 25)
-        assert find(lines, "版面排好，進入維持期"), lines
-        assert not find(lines, "版面跑掉"), lines
-        farms = find(lines, "旋律刷藍")
-        assert len(farms) >= 1, lines
-        # 維持期旋律刷藍冷卻 10.5 秒，25 秒內最多刷 2 次且全部是從格 5 拖向不同星紅巨石（格 13，絕不空拖同星紅7）
-        mel_drags = [e for e in log if e[0] == "drag" and e[1][0] == 5]
-        assert 1 <= len(mel_drags) <= 3, mel_drags
-        assert all(e[1][1] == 13 for e in mel_drags), mel_drags
+                    b[i] = ("boulder", 7, "red" if i in (1, 2, 4, 7, 8, 12) else "blue")
+        lines, _ = run(Script(f_mel), 15)
+        assert not find(lines, "進入維持期"), lines    # 主迴圈會嘗試清旋律，正常
 
-        # 0 旋律且紅 >6（7 紅 5 藍）不進維持期
         def f_7r(n, b):
             for i in BOULDERS:
                 b[i] = ("boulder", 7, "red" if i in (1, 2, 4, 7, 8, 12, 13) else "blue")
         lines7, _ = run(Script(f_7r), 10)
-        assert not find(lines7, "版面排好，進入維持期"), lines7
+        assert not find(lines7, "進入維持期"), lines7
 
-        # 0 旋律且達標 6 紅 6 藍（≤6 紅）直接進入維持期
         def f_66(n, b):
             for i in BOULDERS:
                 b[i] = ("boulder", 7, "red" if i in (1, 2, 4, 7, 8, 12) else "blue")
         lines66, _ = run(Script(f_66), 10)
         assert find(lines66, "版面排好，進入維持期"), lines66
+        assert not find(lines66, "旋律"), lines66
     finally:
         B.detect_juniu_deck = old_det
         B.apply_deck("巨扭")
 
 
+def test_knight_replay():
+    """第 15 回合騎士出生 3 秒後存一份回放；別隻王、45 回合後、還沒出生都不存。"""
+    class Box:
+        def __init__(self):
+            self.got = []
+
+        def dump(self, reason, img, info=""):
+            self.got.append(reason)         # 真的黑盒子同原因 20 秒內只存一次，這裡每次都記
+
+    def saved(secs, **kw):
+        wb, box = B.WaveBossTracker(), Box()
+        wb.wave_state, wb.knight_next, wb.is_late, wb.boss_seen = "boss", True, False, 100.0
+        for k, v in kw.items():
+            setattr(wb, k, v)
+        J._bb_knight(box, wb, None, 100.0 + secs, False)
+        return box.got
+
+    assert saved(3.1) == ["knight"]
+    assert saved(2.0) == [] and saved(7.0) == []
+    assert saved(3.1, knight_next=False) == [] and saved(3.1, is_late=True) == []
+    assert saved(3.1, boss_seen=None) == [] and saved(3.1, wave_state="pre") == []
+    J._bb_knight(None, None, None, 0.0, False)      # 黑盒子關掉：什麼都不做
+
+
 def main():
     if first_frame() is None:
         print("沒有 mon4 錄影，略過需要畫面的測試")
-        tests = [test_helpers, test_record_late, test_prune_files_keeps_late]
+        tests = [test_helpers, test_record_late, test_prune_files_keeps_late, test_knight_replay]
     else:
         tests = [v for k, v in sorted(globals().items()) if k.startswith("test_")]
     for t in tests:

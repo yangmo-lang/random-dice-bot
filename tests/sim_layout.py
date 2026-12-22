@@ -124,7 +124,7 @@ def game(seed, right=13, help_gap=0.0, cap=1800.0, **settings):
             b[i], b[j] = b[j], b[i]
             trig.update((i, j))
 
-    fakes = dict(B_time=clock, B_SAVE_DECOMP=False, B_SWORD_CLEAR=False, B_KEEP_MELODY=0, B_USE_SWORD_MASTER=False,
+    fakes = dict(B_time=clock, B_SAVE_DECOMP=False, B_SWORD_CLEAR=False, B_MAX_REDS=0, B_USE_SWORD_MASTER=False,
                  B_summon_ready=lambda im: clock.now >= ok_at["summon"], B_upgrade_ok=lambda im, k: False,
                  B_decompose_ready=lambda im: clock.now >= ok_at["decompose"], c_tap=tap, c_drag_cell=drag, c_swipe=swipe)
     with patched(**fakes, **{"B_" + k: v for k, v in settings.items()}):

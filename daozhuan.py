@@ -45,6 +45,7 @@ PARTNER_ROWS = [177, 237, 297]      # 合作畫面上方隊友盤面每一行的
 PIP_MAX = 7
 SLOW_DRAG = (80, 0.15)              # 拖曳常常沒反應時，這場改用的 (DRAG_MS, MOVE_SEC)：2026-12-22 以前一直用的速度
 JOKER_HELP_AT = 10                  # 隊友放對幾格以後，才幫忙把錯位的小丑打到 7 點（見 helpful_jokers）
+SOURCE_HOLD = 300.0                 # 留給隊友小丑複製的 1 點骰子最多幾秒不打（見 held_sources）；0 = 不留
 
 # 預設參數；牌組檔的 "rewind": {...} 區塊可以覆蓋（沒列在這裡、也不在 LEGACY_KEYS 的鍵會報錯）
 DEFAULTS = dict(
@@ -398,9 +399,25 @@ def helpful_jokers(partner, layout):
     return out
 
 
-def target_need(partner, pending=None, layout=None, jokers=()):
+def held_sources(partner, layout):
+    """隊友還沒排完時先別打的格：最後一顆 1 點巨石；還缺扭曲的話，最後一顆 1 點扭曲也是。
+    隊友新抽的骰子都是 1 點，小丑要同點才複製得到；全部打高的話，1 點小丑只能等 60 秒一次的分解重抽。
+    2026-12-23 模擬巨扭（旋律）從空盤排完：照打 342 秒，留著 292 秒。"""
+    if not partner or layout is None:
+        return set()
+    out = set()
+    for k in ("boulder", "warp"):
+        lack = any(layout[i] == k and d[0] not in (k, "unknown", "blocked") for i, d in partner.items())
+        ones = [i for i, d in partner.items() if d[0] == k == layout[i] and d[1] == 1]
+        if lack and len(ones) == 1:
+            out.add(ones[0])
+    return out
+
+
+def target_need(partner, pending=None, layout=None, jokers=(), hold=()):
     """隊友每格還差幾點到 7（扣掉飛行中的 pending）；空格／認不出／放錯位置 = 0。
-    layout（15 格基本骰子名）有給時只算放對位置的骰子（巨石不分紅藍）；jokers = 例外要打的錯位小丑（helpful_jokers）。"""
+    layout（15 格基本骰子名）有給時只算放對位置的骰子（巨石不分紅藍）；jokers = 例外要打的錯位小丑（helpful_jokers）；
+    hold = 先留著不打的格（held_sources）。"""
     pending = pending or [0] * 15
     out = []
     for i in range(15):
@@ -408,7 +425,7 @@ def target_need(partner, pending=None, layout=None, jokers=()):
         if d is None or d[0] in ("empty", "unknown", "blocked") or d[1] <= 0:
             out.append(0)
             continue
-        if layout is not None and layout[i] != d[0] and i not in jokers:
+        if i in hold or (layout is not None and layout[i] != d[0] and i not in jokers):
             out.append(0)
             continue
         out.append(max(0, PIP_MAX - d[1] - pending[i]))
@@ -464,10 +481,10 @@ def _match(nodes, edges):
 
 
 
-def partner_need(partner, pending=None, layout=None, jokers=()):
+def partner_need(partner, pending=None, layout=None, jokers=(), hold=()):
     """每格還差幾點到 7（扣掉飛行中）。有版面 = target_need；沒版面（退路）只算扭曲／巨石。"""
     if layout is not None:
-        return target_need(partner, pending, layout, jokers)
+        return target_need(partner, pending, layout, jokers, hold)
     pending = pending or [0] * 15
     out = []
     for i in range(15):
@@ -476,9 +493,9 @@ def partner_need(partner, pending=None, layout=None, jokers=()):
     return out
 
 
-def cell_values(partner, need, layout=None, jokers=(), trait=True):
+def cell_values(partner, need, layout=None, jokers=(), trait=True, hold=()):
     """每格 g∈{0,1,2} =「之後打這格最多還有幾發有效」。回傳 (g 清單, 待命?)。
-    有版面：放對種類 → min(2, need)（7 點 0）；幫忙的小丑格同理；其餘（空格、認不出、放錯、還沒就位）→ 2（之後會就位，值得留著）。
+    有版面：放對種類 → min(2, need)（7 點 0）；幫忙的小丑格同理；其餘（空格、認不出、放錯、還沒就位、hold 先留著的）→ 2（之後要打，值得留著）。
     沒版面：扭曲／巨石照 need，其餘 1。沒有隊友盤面 → 全 2。無特性：還有 need 或還有沒就位的格 → 全 2，否則全 0。
     隊友 15 格都就位而且全 7 → 全 0 且待命（不合成、不存檔，只召喚補滿和升級）。"""
     if partner is None:
@@ -495,7 +512,9 @@ def cell_values(partner, need, layout=None, jokers=(), trait=True):
         return ([2] * 15 if (sum(need) > 0 or not all(placed)) else [0] * 15), False
     g = []
     for i in range(15):
-        if placed[i]:
+        if i in hold:
+            g.append(2)
+        elif placed[i]:
             g.append(0 if partner[i][1] >= PIP_MAX else min(2, need[i]))
         elif i in jokers:
             g.append(min(2, need[i]))
@@ -1120,6 +1139,7 @@ class Brain:
         self.layout = layout
         self.layout_on = layout is not None
         self.layout_bad = None
+        self.hold_at = {}             # 留給隊友小丑複製的格 → 從什麼時候開始留（見 _held）
         self.logs = []
         self.pc = {}                  # 估值快取（Valuer.pc），整場共用
         self._log_fn = log
@@ -1307,6 +1327,12 @@ class Brain:
             self.log(f"隊友盤面放對的回到 {ratio:.0%}，恢復使用版面")
         return lay if self.layout_on else None
 
+    def _held(self, now, partner, lay):
+        """held_sources 加上時間上限：同一顆留超過 SOURCE_HOLD 秒就照打（隊友可能沒打算排完）。沒特性時打哪顆是隨機的，不用留。"""
+        h = held_sources(partner, lay) if self.trait else set()
+        self.hold_at = {i: self.hold_at.get(i, now) for i in h}
+        return {i for i, t in self.hold_at.items() if now - t < SOURCE_HOLD}
+
     def _mu_b(self, need):
         """爆發內轉移觸發的價值：需求快打完而且 SP 充足時降到 0.2（SP 已經不缺）。"""
         if sum(need) <= 6 and (self.refill_sec < 1.5 or self.bank >= 5):
@@ -1356,16 +1382,14 @@ class Brain:
             return acts
         # ---- 隊友需求與每格價值 ----
         lay = self._layout_now(now, partner)
+        jk = helpful_jokers(partner, lay) if (partner is not None and lay is not None) else set()
+        hold = self._held(now, partner, lay)
         if partner is None:
             need, prio = [0] * 15, [0.0] * 15
-        elif self.trait:
-            jk = helpful_jokers(partner, lay) if lay is not None else set()
-            need, prio = partner_need(partner, self.ledger.pending(now), lay, jk), target_prio(partner, lay)
         else:
-            jk = helpful_jokers(partner, lay) if lay is not None else set()
-            need, prio = partner_need(partner, None, lay, jk), target_prio(partner, lay)
-        jk = helpful_jokers(partner, lay) if (partner is not None and lay is not None) else set()
-        g, standby = cell_values(partner, need, lay, jk, self.trait)
+            need = partner_need(partner, self.ledger.pending(now) if self.trait else None, lay, jk, hold)
+            prio = target_prio(partner, lay)
+        g, standby = cell_values(partner, need, lay, jk, self.trait, hold)
         cap = max(0, sum(need) - self.ledger.pending_total(now))
         n_dice = sum(1 for d in (partner or {}).values() if d[0] not in ("empty", "unknown", "blocked"))
         h = 1.0 if self.trait else (0.0 if cap <= 0 else sum(1 for x in need if x > 0) / max(1, n_dice))

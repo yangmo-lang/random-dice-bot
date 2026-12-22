@@ -255,6 +255,16 @@ def t_stable_anti_leak_and_red_protection():
         B.field = lambda im, **k: (True, True, True)
         wb.trigger_boulders(img, b, FRESH, {}, 20.0, hold=True, boss_wave=False, keep=4)
         check("pre 回合快漏怪破保留放 1 顆清場而不放光王波彈藥", len(drags) == 1)
+        # 2b. 拖完約 0.4 秒畫面才看得到結果：0.6 秒內不補第二發（第 15 回合騎士前瞎打兩發，會害騎士出生時滿藍不夠）
+        t_shot = wb.last_trig
+        wb.trigger_boulders(img, b, FRESH, {}, t_shot + 0.3, hold=True, boss_wave=False, keep=4)
+        check("漏怪急救：0.3 秒後還看不到結果，不瞎打第二發", len(drags) == 1)
+        wb.trigger_boulders(img, b, FRESH, {}, t_shot + 0.65, hold=True, boss_wave=False, keep=4)
+        check("漏怪急救：0.65 秒後怪還在，立刻補一發", len(drags) == 2)
+        wb.is_late = True
+        wb.trigger_boulders(img, b, FRESH, {}, wb.last_trig + 0.15, hold=True, boss_wave=False, keep=4)
+        check("45 回合後怪又多又快：漏怪急救維持每輪補一發", len(drags) == 3)
+        wb.is_late = False
 
         # 3. 唯一紅巨石（格 6）開火粉紅閃光暫時不在 fresh，仍可透過 seen 記憶被其他滿藍連續觸發
         drags.clear()
@@ -609,6 +619,20 @@ def t_similar_layout_and_trigger_safeguards():
     check("場上 ≤2 顆藍巨石時不魔劍清除", B.pick_sword_victim(b2, fodder2, keepers2, fodder2) is None)
     check("場上 ≤2 顆藍巨石時不分解", B.pick_decompose(b2, fodder2, keepers2, fodder2) is None)
     check("場上 ≤2 顆藍巨石時不合成", B.plan_merge(b2, fodder2) is None)
+
+    # 2b. 只剩 2 顆紅、其中一顆放在扭曲格：放錯的那顆要清得掉，不然 15 格只差它一格就永遠卡住
+    b2 = {i: ("boulder", 7, "blue") if B.WANT[i].startswith("boulder") else ("warp", 7, None) for i in range(15)}
+    b2[2] = ("boulder", 7, "red")
+    b2[3] = ("boulder", 4, "red")          # 第1行第4列要扭曲
+    b2[0] = ("sword", 1, None)             # 魔劍留著當工具
+    keepers2, fodder2, _ = B.split_board(b2)
+    check("最後 2 顆紅：放錯格子的那顆魔劍照砍", B.pick_sword_victim(b2, fodder2, keepers2, fodder2) == 3)
+    check("最後 2 顆紅：放錯格子的那顆照樣分解", B.pick_decompose(b2, fodder2, keepers2, fodder2) == 3)
+    check("最後 2 顆紅：放對的那顆留著", B.kept_red_boulders(b2) == {2})
+    b2[2] = ("boulder", 7, "blue")
+    keepers2, fodder2, _ = B.split_board(b2)
+    check("唯一一顆紅：放錯格子也留著，不然沒東西可打", B.kept_red_boulders(b2) == {3}
+          and B.pick_sword_victim(b2, fodder2, keepers2, fodder2) != 3)
 
     # 3. 場上沒有 1 點魔劍、只有 2 顆 2 點魔劍時，kept_swords 保底留 1 顆，不把魔劍全部合掉
     b3 = {i: ("boulder", 5, "red") if B.WANT[i].startswith("boulder") else ("warp", 5, None) for i in range(15)}
@@ -974,39 +998,10 @@ def t_anti_keeper_corruption():
         B.white_zones, B.path_zones, B.c.drag_cell = old_wz, old_pz, old_drag
 
 
-def t_melody_deck_and_farm():
-    """驗證「巨扭（旋律）」牌組：永久留 1 顆非扭曲格旋律、多餘／扭曲格旋律當材料清掉、紅 >4 自動刷藍（同點優先、避開錨點紅）、≤4 紅停止、0 紅緊急補紅。"""
+def t_juniu_deck_detect_and_late_waves():
+    """驗證巨扭系牌組的自動辨識（下方第 3 格圖示：旋律／轉換）、以及後面各波次與維持期的保護規則（9–20）。旋律本身的規則在 tests/test_melody.py。"""
     try:
         B.apply_deck("巨扭（旋律）")
-        check("巨扭（旋律）載入正確：KEEP_MELODY=1、目標 ≤6 紅（6 紅 6 藍）、升巨石扭曲",
-              B.KEEP_MELODY == 1 and B.MELODY_TARGET_REDS == 6 and B.UPGRADE_ORDER == [0, 1] and "melody" in B.DICE)
-
-        # 1. 保留規則：扭曲格（格 0）旋律不保留；非扭曲格保留點數最高那 1 顆，第 2 顆當材料
-        b = {i: ("warp", 7, None) if B.WANT[i] == "warp" else ("boulder", 7, "blue") for i in range(15)}
-        b[0] = ("melody", 7, None)   # 扭曲格：不可留
-        b[5] = ("melody", 3, None)   # 非扭曲格低星
-        b[6] = ("melody", 6, None)   # 非扭曲格高星：保留這 1 顆
-        km = B.kept_melodies(b)
-        k, f, need = B.split_board(b)
-        check("kept_melodies 只留非扭曲格最高星那 1 顆旋律（格 6）", km == {6})
-        check("kept_melodies(prefer={14}) 鎖定維持期既有旋律格 14，不被小格號搶走",
-              B.kept_melodies({**b, 14: ("melody", 7, None)}, prefer={14}) == {14})
-        check("格 6 旋律進 keepers 受保護；格 0 與多餘格 5 旋律在 fodder", 6 in k and 0 in f and 5 in f)
-
-        # 2. 場上無非扭曲格旋律時，非扭曲格同點小丑優先複製扭曲格上的旋律；冷卻期或盤面有 unknown 時不重複複製
-        bj = {i: ("warp", 3, None) if B.WANT[i] == "warp" else ("boulder", 3, "red") for i in range(15)}
-        bj[0] = ("melody", 3, None)
-        bj[5] = ("joker", 3, None)
-        _, _, need_j = B.split_board(bj)
-        mv_j = B.plan_joker(bj, {5}, need_j)
-        check("場上缺非扭曲格旋律時，小丑優先複製旋律進非扭曲格", mv_j is not None and mv_j[:2] == (5, 0))
-        mv_j_cd = B.plan_joker(bj, {5}, need_j, allow_copy_melody=False)
-        check("旋律冷卻期（allow_copy_melody=False）小丑不額外複製旋律（改複製巨石）", mv_j_cd is not None and mv_j_cd[1] != 0)
-        bj_unk = dict(bj)
-        bj_unk[4] = ("unknown", 0, None)
-        mv_j_unk = B.plan_joker(bj_unk, {5}, need_j)
-        check("盤面有 unknown（可能是冷卻中的既有旋律）時小丑不額外複製旋律", mv_j_unk is not None and mv_j_unk[1] != 0)
-
         # 2b. detect_juniu_deck 自動辨識下方第 3 格圖示：黑圖 None、銀白旋律、桃紅轉換
         import numpy as np
         im_blk = np.zeros((960, 540, 3), np.uint8)
@@ -1017,120 +1012,6 @@ def t_melody_deck_and_farm():
         im_trf = np.zeros((960, 540, 3), np.uint8)
         im_trf[840:915, 238:302] = [200, 120, 195]
         check("detect_juniu_deck 桃紅轉換按鈕正確判成「巨扭」", B.detect_juniu_deck(im_trf) == "巨扭")
-
-        # 3. 刷藍邏輯：場上 7 紅（>6）時絕不拖同星（7↔7 遊戲無效），改挑最接近旋律星數的不同星高星紅（如紅 6／紅 5）
-        bf = {i: ("warp", 7, None) if B.WANT[i] == "warp" else ("boulder", 7, "blue") for i in range(15)}
-        bf[5] = ("melody", 7, None)
-        for r in (1, 2, 4, 7, 8, 12, 13):   # 7 顆紅：5 顆 7 星＋格 4 為 5 星＋格 13 為 6 星
-            bf[r] = ("boulder", 7, "red")
-        bf[4] = ("boulder", 5, "red")
-        bf[13] = ("boulder", 6, "red")
-        mv = B.plan_melody_farm(bf, {5}, avoid_red=1)
-        check("7 紅時旋律7 絕不空拖同星紅7，優先挑不同星高星紅6（格 13）", mv is not None and mv[:2] == (5, 13))
-        # 當紅6 是錨點紅且還有紅5 時避開錨點紅
-        mv_av = B.plan_melody_farm(bf, {5}, avoid_red=13)
-        check("7 紅時避開單紅錨點紅 13，改挑不同星紅5（格 4）", mv_av is not None and mv_av[:2] == (5, 4))
-        # 下一輪旋律降成 6 星後，立刻可刷所有 7 星紅（避開錨點紅 1 → 選格 2）
-        bf6 = dict(bf)
-        bf6[5] = ("melody", 6, None)
-        bf6[13] = ("boulder", 6, "red")
-        mv6 = B.plan_melody_farm(bf6, {5}, avoid_red=1)
-        check("旋律變 6 星後立刻可刷 7 星紅且避開錨點紅 1（選格 2）", mv6 is not None and mv6[:2] == (5, 2))
-
-        # 3b. 全紅都與旋律同星（7 顆全 7 星紅＋旋律7）：若有不同星藍（格 9 為 6 星未充滿藍）則換星破卡；全巨石皆 7 星則回 None 不空拖
-        bf_all7 = {i: ("warp", 7, None) if B.WANT[i] == "warp" else ("boulder", 7, "blue") for i in range(15)}
-        bf_all7[5] = ("melody", 7, None)
-        for r in (1, 2, 4, 7, 8, 12, 13):
-            bf_all7[r] = ("boulder", 7, "red")
-        check("場上全部紅與藍皆 7 星（同旋律7）時回傳 None 不空拖", B.plan_melody_farm(bf_all7, {5}) is None)
-        bf_all7[9] = ("boulder", 6, "blue")
-        mv_br = B.plan_melody_farm(bf_all7, {5})
-        check("全紅同星時旋律7 透過 6 星未充滿藍（格 9）換星破卡兼升星", mv_br is not None and mv_br[:2] == (5, 9))
-
-        # 4. 場上剩 6 紅（≤6）時停止刷藍
-        bf[13] = ("boulder", 7, "blue")
-        check("場上剩 6 紅（≤目標）時停止刷藍", B.plan_melody_farm(bf, {5}) is None)
-
-        # 5. 場上 0 紅（極端被暗殺轉全藍）時：unstick_monocolor 不破壞盤面，交給旋律換不同星未充滿藍補紅
-        b0 = {i: ("warp", 7, None) if B.WANT[i] == "warp" else ("boulder", 7, "charged") for i in range(15)}
-        b0[5] = ("melody", 7, None)
-        b0[9] = ("boulder", 7, "blue")   # 同星 7 星藍：不能換
-        k0, f0, _ = B.split_board(b0)
-        check("有旋律時 0 紅不觸發 unstick_monocolor 破壞盤面", not B.unstick_monocolor(b0, k0, f0))
-        check("0 紅且全藍皆與旋律同星時不空拖", B.plan_melody_farm(b0, {5}) is None)
-        b0[9] = ("boulder", 5, "blue")   # 不同星未充滿藍
-        b0[12] = ("boulder", 1, "blue")  # 更低星未充滿藍：應挑最接近 7 星的 5 星藍而非砸成 1 星
-        mv0 = B.plan_melody_farm(b0, {5})
-        check("0 紅時旋律優先換最接近旋律星數的不同星未充滿藍（格 9 勝過 1 星格 12）", mv0 is not None and mv0[:2] == (5, 9))
-        # 5b. 雷射閃光有 unknown 格，或扭曲格（格 10）還有紅巨石時，絕不誤判 0 紅砸毀高星旋律
-        b0_unk = dict(b0)
-        b0_unk[6] = ("unknown", 0, None)
-        check("盤面有 unknown（紅巨石開火閃光）時不誤判 0 紅補紅", B.plan_melody_farm(b0_unk, {5}) is None)
-        b0_wred = dict(b0)
-        b0_wred[10] = ("boulder", 7, "red")
-        check("扭曲格 10 仍有紅巨石時不誤判 0 紅補紅", B.plan_melody_farm(b0_wred, {5}) is None)
-
-        # 6. 扭曲格上的錯位旋律（格 0）絕不當刷藍來源（以免吸成 7 星卡死扭曲格）
-        bw = {i: ("warp", 7, None) if B.WANT[i] == "warp" else ("boulder", 7, "red") for i in range(15)}
-        bw[0] = ("melody", 1, None)
-        check("扭曲格上的錯位旋律不當刷藍來源", B.plan_melody_farm(bw, {0}) is None)
-
-        # 6b. 扭曲格（格 10）上的錯位紅巨石絕不計入紅數、也絕不當旋律刷藍目標（以免高星旋律把扭曲格洗成 7 星卡死）
-        bw2 = {i: ("warp", 7, None) if B.WANT[i] == "warp" else ("boulder", 7, "blue") for i in range(15)}
-        bw2[5] = ("melody", 7, None)
-        for idx in (1, 2, 4, 7, 8, 11): # 巨石格剛好 6 紅
-            bw2[idx] = ("boulder", 7, "red")
-        bw2[10] = ("boulder", 1, "red")  # 優先扭曲格 10 上的 1 星錯位紅
-        check("扭曲格 10 上的錯位紅不計入目標紅數，6 紅時不亂刷", B.plan_melody_farm(bw2, {5}) is None)
-        bw2[12] = ("boulder", 5, "red")  # 巨石格變 7 紅：只能刷巨石格，絕不選格 10
-        mv_w2 = B.plan_melody_farm(bw2, {5})
-        check("巨石格 7 紅時旋律絕不選扭曲格 10 的錯位紅當目標", mv_w2 is not None and mv_w2[1] != 10)
-
-        # 7. 7 星旋律換低星紅時挑最高星低紅（6 > 1），保住旋律高星數不掉到 1 星
-        bh = {i: ("warp", 7, None) if B.WANT[i] == "warp" else ("boulder", 7, "blue") for i in range(15)}
-        bh[5] = ("melody", 7, None)
-        for idx, p in ((1, 1), (2, 2), (4, 3), (7, 6), (8, 2), (11, 5), (12, 4)):
-            bh[idx] = ("boulder", p, "red")
-        mvh = B.plan_melody_farm(bh, {5})
-        check("7 星旋律換低星紅時優先換 6 星紅（格 7）保住旋律高星", mvh is not None and mvh[:2] == (5, 7))
-
-        # 8. 15/15 全巨石＋扭曲（0 旋律、7 紅 5 藍）時 ensure_melody_slot 釋放 1 顆最低點數紅巨石去分解抽旋律
-        bnm = {i: ("warp", 7, None) if B.WANT[i] == "warp" else ("boulder", 7, "blue") for i in range(15)}
-        for idx in (1, 4, 6, 7, 8, 12, 13):
-            bnm[idx] = ("boulder", 7, "red")
-        bnm[8] = ("boulder", 2, "red")
-        knm, fnm, _ = B.split_board(bnm)
-        check("滿盤 0 旋律且紅 >6 時 ensure_melody_slot 釋放最低星紅巨石（格 8）",
-              B.ensure_melody_slot(bnm, knm, fnm) and fnm == {8} and len(knm) == 14)
-        check("釋放格 8 後 pick_decompose 立即分解以重抽旋律", B.pick_decompose(bnm, fnm, knm, fnm) == 8)
-
-        # 8b. 刷藍達標（3 扭曲＋11 巨石＋1 旋律，紅 ≤6）後不留旋律：清掉旋律補滿 12 巨石（6 紅 6 藍、0 旋律）
-        bdone = {i: ("warp", 7, None) if B.WANT[i] == "warp" else ("boulder", 7, "blue") for i in range(15)}
-        for idx in (1, 2, 4, 7, 8, 11):
-            bdone[idx] = ("boulder", 7, "red")
-        bdone[14] = ("melody", 7, None)
-        k_dn, f_dn, _ = B.split_board(bdone)
-        check("紅 ≤6 且 3 扭曲＋11 巨石就位後不再留旋律（melody_needed=False、旋律進 fodder）",
-              not B.melody_needed(bdone) and B.kept_melodies(bdone) == set() and f_dn == {14})
-        check("不再留旋律後 pick_decompose 立即分解旋律補第 12 顆巨石", B.pick_decompose(bdone, f_dn, k_dn, f_dn) == 14)
-        # 盤面有 unknown（例如 7 紅其中 1 紅閃光變 unknown）時保守維持 melody_needed=True，不誤清旋律
-        bdone_u = dict(bdone)
-        bdone_u[6] = ("unknown", 0, None)
-        check("盤面有 unknown 閃光時不提早清掉旋律", B.melody_needed(bdone_u) and B.kept_melodies(bdone_u) == {14})
-        # 補滿 3 扭曲＋12 巨石（6 紅 6 藍、0 旋律）→ melody_needed=False、ensure_melody_slot 不拆盤
-        b12 = dict(bdone)
-        b12[14] = ("boulder", 7, "blue")
-        k12, f12, _ = B.split_board(b12)
-        check("3 扭曲＋12 巨石（6 紅 6 藍、0 旋律）達成最終版面，ensure_melody_slot 不拆盤",
-              not B.melody_needed(b12) and len(k12) == 15 and not B.ensure_melody_slot(b12, k12, f12))
-        # 3 扭曲＋11 巨石（6 紅 5 藍）＋1 小丑（已達 ≤6 紅）→ 小丑直接複製藍巨石補成 6 紅 6 藍、不複製旋律
-        bj_dn = dict(bdone)
-        bj_dn[14] = ("joker", 7, None)
-        bj_dn[0] = ("warp", 7, None)
-        _, _, need_dn = B.split_board(bj_dn)
-        mv_dn = B.plan_joker(bj_dn, {14}, need_dn)
-        check("已達 ≤6 紅時小丑複製藍巨石補第 12 顆巨石（不複製旋律）",
-              mv_dn is not None and B.kind(bj_dn[mv_dn[1]]) == "boulder_blue")
 
         # 9. 45+ 回合偶數 pre 波時 boss_critical() 為 False（不鎖死旋律刷藍／魔劍／分解／Watchdog）；
         #    45+ 雙王波全程（含第 1／2 隻王間隔）保持 True；前期單王波清完後恢復 False
@@ -1340,7 +1221,7 @@ def t_melody_deck_and_farm():
             B.card_bonus, B.boss_info, B.wave_number, B.late_mode = old_cb, old_bi, old_wn, old_lm
     finally:
         B.apply_deck("巨扭")
-    check("切回巨扭牌組時 KEEP_MELODY 自動歸零", B.KEEP_MELODY == 0)
+    check("切回巨扭牌組時 MAX_REDS 自動歸零", B.MAX_REDS == 0)
 
 
 def t_wave843_ocr_and_card18():
@@ -1432,7 +1313,7 @@ if __name__ == "__main__":
               t_coop_flow_fixes, t_seven_star_not_misread_as_one,
               t_boss_parallel_burst_and_double_boss_reset,
               t_anti_keeper_corruption,
-              t_melody_deck_and_farm,
+              t_juniu_deck_detect_and_late_waves,
               t_wave843_ocr_and_card18):
         f()
     print("全部通過")

@@ -47,9 +47,11 @@ TRANSFER_EVERY = 0      # 秒；0 = 不用轉換當增益（會打亂版面）
 KEEP_TRANSFERS = 0       # 留幾顆轉換調整版面：拖到放錯位置的骰子上，把它換到轉換所在的格子
 # 轉換的被動會自己跟較低點數骰子隨機換位，會打亂排好的格子 → 不留，優先合掉或分解
 TRANSFER_RELEASE_AT = 12 # 版面正確格數到這個數就不留轉換，當材料處理掉
-KEEP_MELODY = 0          # 刷藍途中暫留幾顆旋律（任一非扭曲格），刷到剩 ≤MELODY_TARGET_REDS 紅後自動清掉補成第 12 顆巨石（巨扭（旋律）設 1）
-MELODY_TARGET_REDS = 6   # 旋律刷藍目標：場上紅巨石超過這個數量就用旋律拖紅巨石重骰成藍巨石（目標 6 紅＋6 藍）
-MELODY_COOLDOWN = 10.5   # 旋律交換點數冷卻時間（秒；實戰 LV.1 冷卻 10.0 秒，10.5 秒確保亮白就緒再拖）
+MAX_REDS = 0             # 最多留幾顆紅巨石，多出來的當成放錯、跟其他錯位一起重抽；0 = 不限。巨扭（旋律）設 6（使用者：6 紅 6 藍）
+MELODY_RED_MARGIN = 0.5  # 旋律閒著時，紅＋還缺的巨石×0.5（新巨石一半是紅的）會超過 MAX_REDS，就先拿一顆紅去換點數、重抽顏色
+MELODY_SETTLE = 1.5      # 旋律換完點數幾秒內不再用旋律，等畫面變過來；冷卻（實測 LV.1 49.7 秒、LV.5 38.2 秒）看圖就知道，不用計時
+MELODY_AGAIN = 3.0       # 旋律拖了沒反應：先等這麼久再試一次（沒拖到，或冷卻只剩最後一點看不出來）
+MELODY_RETRY = 50.0      # 連兩次都沒反應：等一輪冷卻再試，這段時間照樣可以合掉、砍掉、分解掉它
 BOULDER_TRIGGER = True   # 藍巨石充滿 → 拖到紅巨石（維持期單紅固定目標）放傷害
 TRIGGER_DRAG_MS = 70      # 巨石觸發拖曳時間（毫秒）：30 FPS 模擬器至少跨 2 幀（45ms 偶爾被吃掉拖曳）
 BOULDER_SAME_PIP_OK = True   # 2026-12-16 實測藍滿2→紅2 不會合成（只觸發＋紅藍換位）
@@ -85,6 +87,9 @@ MINION_TRIGGER_GAP = 2.0  # 小怪回合巨石一次只放一顆，間隔幾秒�
                           # 2026-12-18 使用者改「打有效傷害為主」→ 先等 MINION_WAIT_WARP 秒讓怪進扭曲範圍）
 MINION_WARP_GAP = 0.5     # 維持期單紅模式：小怪在扭曲內（未快漏怪、非王波）至少間隔幾秒放一顆，減少無謂換位
 ANCHOR_SETTLE_MAX = 0.45  # 單紅模式觸發後，最多等幾秒讓畫面反映 50% 換位／放電結果（> TRIG_CHECK 0.40）
+LEAK_GAP = 0.6            # 45 回合前、boss 前一回合：漏怪急救打一發之後，等幾秒看打死了沒才補下一發。拖完約 0.4 秒畫面才看得到結果，
+                          # 每輪（約 0.25 秒）都補的話第二發一定是瞎打；出口警戒段走完要 2.5–3 秒，等得起。
+                          # 2026-12-23 01:06 那場：騎士前 8 秒、2 秒各連打兩發，騎士出生時只剩 3 顆滿藍，整盤被換掉
 BOSS_HOLD_ALL = True    # 每隻 boss 都留：boss 前一回合起留充滿藍巨石，boss 一出生立刻全灌死
 BOSS_LIT_DELTA = 25      # boss 圖示比前一回合亮這麼多 = boss 出場了
 BOSS_SPAWN_PX = 800      # 左下出生區跟背景差這麼多像素 = boss 真正現身可鎖定（傳送門空轉／剛冒頭無敵動畫 330–552 不可提前開火以免前幾發打空，真正現身 ≥864）
@@ -132,7 +137,7 @@ def apply_deck(name_or_path):
     CODE = deck.get("codes", CODE)
     WANT = {r * 5 + col: CODE[ch] for r, row in enumerate(LAYOUT_GRID) for col, ch in enumerate(row.split())}
     g = globals()
-    g["KEEP_MELODY"] = 0     # 切換牌組時先歸零，避免旋律牌組設定殘留到其他牌組
+    g["MAX_REDS"] = 0        # 切換牌組時先歸零，避免旋律牌組設定殘留到其他牌組
     for k, v in deck.get("settings", {}).items():
         if k not in g or not k.isupper():
             raise SystemExit(f"牌組設定檔有不認得的設定：{k}")
@@ -143,7 +148,7 @@ def apply_deck(name_or_path):
 ZH = {"boulder": "巨石", "warp": "扭曲", "transfer": "轉換", "melody": "旋律", "joker": "小丑",
       "sword": "魔劍", "empty": "空", "blocked": "擋",
       "assassin": "暗殺", "echo": "回音", "timewinder": "時光", "metastasis": "轉移"}   # 後四個是倒轉殺的骰子（metastasis 轉移 ≠ transfer 轉換）
-COLOR_ZH = {"red": "紅", "blue": "藍", "charged": "滿"}
+COLOR_ZH = {"red": "紅", "blue": "藍", "charged": "滿", "cooling": "冷"}     # cooling = 冷卻中的旋律
 
 if os.environ.get("RDBOT_DECK"):      # 要放在 ZH 定義之後
     apply_deck(os.environ["RDBOT_DECK"])
@@ -942,9 +947,9 @@ class DoneWatch:
     def __init__(self):
         self.right = {}         # 格 → (讀對幾次, 從什麼時候開始)
 
-    def step(self, board, fresh, now, keep=()):
+    def step(self, board, fresh, now):
         for i in fresh:
-            if fits(i, board[i]) or i in keep:
+            if fits(i, board[i]):
                 n, since = self.right.get(i, (0, now))
                 self.right[i] = (n + 1, since)
             else:
@@ -1025,44 +1030,38 @@ def fits(i, d):
     return kind(d) == want
 
 
-def melody_needed(board):
-    """旋律牌組（KEEP_MELODY > 0）目前是否還需要留／找旋律：
-    - 目標：只用旋律把紅巨石刷到 ≤ MELODY_TARGET_REDS（預設 4），一旦 3 扭曲＋至少 11 顆巨石就位、
-      且盤面清晰無 unknown／blocked、紅巨石數為 1..target，就不再留旋律，讓最後 1 格清掉旋律補滿 12 顆巨石。"""
-    if KEEP_MELODY <= 0:
-        return False
-    if any(d[0] in ("unknown", "blocked") for d in board.values()):
-        return True
-    want_warps = sum(1 for v in WANT.values() if v == "warp")
-    warps_ok = sum(1 for i, d in board.items() if WANT.get(i) == "warp" and kind(d) == "warp")
-    boulders = [i for i, d in board.items() if WANT.get(i, "").startswith("boulder") and d[0] == "boulder"]
-    reds = [i for i in boulders if kind(board[i]) == "boulder_red"]
-    if warps_ok >= want_warps and len(boulders) >= 11 and 1 <= len(reds) <= MELODY_TARGET_REDS:
-        return False
-    return True
+def melody_ready(d):
+    """旋律現在能不能跟別的骰子換點數；冷卻中整顆變暗，vision 讀成 "cooling"。"""
+    return d[0] == "melody" and d[2] is None
 
 
-def kept_melodies(board, prefer=()):
-    """刷藍期間暫留在非扭曲格（不限特定格）的旋律：優先維持已鎖定格（prefer）與高星數；
-    一旦刷完（melody_needed 為 False）即回傳空集合，交給排版流程清掉旋律並補成第 12 顆巨石。"""
-    if not melody_needed(board):
-        return set()
-    pref = set(prefer)
-    ms = sorted(
-        (i for i, d in board.items() if d[0] == "melody" and WANT.get(i) != "warp"),
-        key=lambda i: (0 if i in pref else 1, -board[i][1], i),
-    )
-    return set(ms[:KEEP_MELODY])
+def red_cells(board):
+    """放對格子的紅巨石（錯放在扭曲格的本來就要清掉，不算）。"""
+    return [i for i, d in board.items() if kind(d) == "boulder_red" and WANT[i].startswith("boulder")]
+
+
+def too_many_reds(board):
+    return MAX_REDS > 0 and len(red_cells(board)) > MAX_REDS
+
+
+def release_reds(board, keepers, fodder, sure=None):
+    """紅巨石超過 MAX_REDS：點數最低的幾顆當成放錯，跟其他錯位的一起合成／魔劍／分解重抽。
+    以前等 15 格都排對才放掉一顆，那時魔劍已經清掉、只剩 60 秒一次的分解：模擬有四分之一的場次因此多花 4～5 分鐘。
+    sure = 這輪讀穩的格子：只算讀穩的紅，免得顏色閃一張讀錯就拆掉排好的。"""
+    reds = sorted((i for i in red_cells(board) if i in keepers and (sure is None or i in sure)),
+                  key=lambda i: (board[i][1], i))
+    for i in reds[:max(0, len(reds) - MAX_REDS)] if MAX_REDS > 0 else ():
+        keepers.discard(i)
+        fodder.add(i)
 
 
 def split_board(board):
     """回傳 (keepers, fodder, need)：
-    keepers = 位置正確、留給隊友殺的骰子（含 KEEP_MELODY 永久保留的非扭曲格旋律）
+    keepers = 位置正確、留給隊友殺的骰子
     fodder  = 位置不對的骰子，可以合掉
     need    = 還沒排好的格子 {格: 要的種類}"""
     skip = ("empty", "blocked", "unknown")   # unknown = 認不出來（王技能雜訊），不動它
-    km = kept_melodies(board)
-    keepers = {i for i, d in board.items() if d[0] not in skip and (fits(i, d) or i in km)}
+    keepers = {i for i, d in board.items() if d[0] not in skip and fits(i, d)}
     fodder = {i for i, d in board.items() if d[0] not in skip and i not in keepers}
     need = {i: WANT[i] for i in board if i not in keepers}
     return keepers, fodder, need
@@ -1070,11 +1069,8 @@ def split_board(board):
 
 def unstick_monocolor(board, keepers, fodder):
     """防極端鎖死：15 格全排對但巨石全是同色（0 紅或 0 藍）無法觸發技能時，
-    釋放 1 顆最低點數巨石當材料（優先選目標為缺色那格），讓分解／合成洗出另一色。
-    若場上有永久保留的旋律，旋律本身即可互換重骰變色，不需破壞盤面。"""
+    釋放 1 顆最低點數巨石當材料（優先選目標為缺色那格），讓分解／合成洗出另一色。"""
     if not BOULDER_TRIGGER or fodder or len(keepers) < 15:
-        return False
-    if KEEP_MELODY > 0 and kept_melodies(board):
         return False
     reds = [i for i, d in board.items() if kind(d) == "boulder_red"]
     blues = [i for i, d in board.items() if d[0] == "boulder" and d[2] in ("blue", "charged")]
@@ -1085,22 +1081,6 @@ def unstick_monocolor(board, keepers, fodder):
         return False
     want_missing = "boulder_blue" if not blues else "boulder_red"
     pick = min(pool, key=lambda i: (0 if WANT[i] == want_missing else 1, board[i][1], i))
-    keepers.discard(pick)
-    fodder.add(pick)
-    return True
-
-
-def ensure_melody_slot(board, keepers, fodder):
-    """旋律牌組（KEEP_MELODY > 0）防鎖死：15 格全排成 3 扭＋12 巨、紅巨石仍超過目標（melody_needed=True）但場上 0 顆旋律時，
-    釋放 1 顆最低點數多餘紅巨石（紅 ≤2 時才放藍巨石）當材料交給分解重抽；若已達成 1..target 紅則不動盤面。"""
-    if not melody_needed(board) or fodder or len(keepers) < 15 or len(kept_melodies(board)) >= KEEP_MELODY:
-        return False
-    reds = [i for i, d in board.items() if kind(d) == "boulder_red"]
-    blues = [i for i, d in board.items() if d[0] == "boulder" and d[2] in ("blue", "charged")]
-    pool = reds if len(reds) > 2 else (blues if len(blues) > 2 else (reds + blues))
-    if not pool:
-        return False
-    pick = min(pool, key=lambda i: (board[i][1], i))
     keepers.discard(pick)
     fodder.add(pick)
     return True
@@ -1591,8 +1571,8 @@ class WaveBossTracker:
             if hold:
                 if leaking:
                     # boss 前回合怪真的過 x=380 快漏：單輪只放 1 顆清場（7 星紅一發秒 7 隻），絕不一口氣把留給 boss 的 5–7 顆滿藍全放光；
-                    # 若下一幀（0.15s 後）仍有怪在出口會立刻再補 1 顆，保命與留藍兼得
-                    moves = moves[:1]
+                    # 若下一幀（0.15s 後）仍有怪在出口會立刻再補 1 顆，保命與留藍兼得（45 回合前等 LEAK_GAP 秒看到結果再補）
+                    moves = moves[:1] if self.is_late or now - self.last_trig >= LEAK_GAP else []
                 else:
                     # boss 前且怪還沒過出口警戒段：動態封頂保留數（藍 ≤5 留 total-1、藍 ≥6 留 total-2，最多留 keep 顆，保底留藍清小怪）
                     total_blues = sum(1 for d in board.values() if d[0] == "boulder" and d[2] in ("blue", "charged"))
@@ -1723,26 +1703,19 @@ def plan_boulders_all(board, ban=(), blue_only=False, dst_ban=None, ban_pairs=()
     return moves
 
 
-def plan_joker(board, fodder, need, ban=(), allow_copy_melody=True):
+def plan_joker(board, fodder, need, ban=()):
     """小丑複製成「自己這格」要的骰子（同點數才複製得到）；優先處理 PRIORITY_CELLS 與高點數小丑。
     只從傳入的 fodder 挑小丑（配合外層連續 ≥2 幀＋當幀清晰可見防護，避免單幀誤讀把排好骰子拖去誤合成）。
     巨石格自動平衡紅藍：場上紅巨石 <2 顆時先補紅，已有 ≥2 顆紅時優先複製藍巨石（加速充能與輸出）。
-    旋律冷卻期（allow_copy_melody=False）或盤面有 unknown 時不補複製旋律，避免既有旋律暗灰冷卻暫變 unknown 被誤判 0 旋律而重複複製。"""
+    不複製旋律：最後要清掉的東西，多複製一顆就多清一顆（使用者 2026-12-20：「一直複製旋律幹嘛」）。"""
     jokers = sorted(
         (j for j in fodder if board[j][0] == "joker" and j in need and j not in ban),
         key=lambda j: (0 if j in PRIORITY_CELLS else 1, -board[j][1]),
     )
     red_n = sum(1 for d in board.values() if kind(d) == "boulder_red")
-    need_melody = (allow_copy_melody and melody_needed(board)
-                   and len(kept_melodies(board)) < KEEP_MELODY
-                   and not any(d[0] == "unknown" for d in board.values()))
     for j in jokers:
         dj = board[j]
         want = need[j]
-        if need_melody and want.startswith("boulder"):
-            mcand = [i for i, d in board.items() if i != j and i not in ban and d[0] == "melody" and d[1] == dj[1]]
-            if mcand:
-                return (j, mcand[0], f"小丑（{cell_zh(j)}）複製 {label(board[mcand[0]])}")
         if BOULDER_TRIGGER and want.startswith("boulder"):
             prefer = "boulder_red" if red_n < 2 else "boulder_blue"
             cand = [i for i, d in board.items()
@@ -1761,20 +1734,27 @@ def plan_joker(board, fodder, need, ban=(), allow_copy_melody=True):
     return None
 
 
+def _last_two(board, cells):
+    """同色巨石剩 ≤2 顆就留著不清；其中有放對格子的，就只留放對的。
+    以前放錯格子（扭曲格）的那顆也一起護著：排到只差它一格時，合成、魔劍、分解都不敢動它，整局就卡在那裡。
+    2026-12-23 模擬騎士換盤後重排：600 局有 5 局卡超過 30 分鐘，改了之後 0 局，平均 268 → 252 秒。"""
+    if len(cells) > 2:
+        return set()
+    return {i for i in cells if fits(i, board[i])} or cells
+
+
 def kept_red_boulders(board):
-    """保護紅巨石：當場上紅巨石 ≤ 2 顆時絕不魔劍清除／分解／合成掉，避免失去所有巨石技能觸發目標。"""
+    """保護紅巨石：場上紅巨石 ≤ 2 顆時不魔劍清除／分解／合成掉，避免失去所有巨石技能觸發目標（放錯格子的例外見 _last_two）。"""
     if not BOULDER_TRIGGER:
         return set()
-    reds = {i for i, d in board.items() if kind(d) == "boulder_red"}
-    return reds if len(reds) <= 2 else set()
+    return _last_two(board, {i for i, d in board.items() if kind(d) == "boulder_red"})
 
 
 def kept_blue_boulders(board):
-    """保護藍巨石：當場上藍巨石 ≤ 2 顆時絕不魔劍清除／分解／合成掉，避免失去充能來源。"""
+    """保護藍巨石：場上藍巨石 ≤ 2 顆時不魔劍清除／分解／合成掉，避免失去充能來源（放錯格子的例外見 _last_two）。"""
     if not BOULDER_TRIGGER:
         return set()
-    blues = {i for i, d in board.items() if d[0] == "boulder" and d[2] in ("blue", "charged")}
-    return blues if len(blues) <= 2 else set()
+    return _last_two(board, {i for i, d in board.items() if d[0] == "boulder" and d[2] in ("blue", "charged")})
 
 
 def _merge_max_pip(board):
@@ -1811,7 +1791,7 @@ def plan_merge(board, fodder, max_pip=None):
 
 def plan_unstuck(board, keepers, fodder, all_fodder=None):
     """盤面滿又沒得合：放錯位置的小丑複製同點低星材料（≤ _merge_max_pip），湊一對下一輪合掉。
-    不複製高星（避免把 3+ 點合成 4–6 星雜物）、不複製 7 點、不複製保留的魔劍／轉換，有其他選擇時避開轉換。"""
+    不複製高星（避免把 3+ 點合成 4–6 星雜物）、不複製 7 點、不複製保留的魔劍／轉換、不複製旋律，有其他選擇時避開轉換。"""
     skip = kept_transfers(board, keepers) | kept_swords(board, keepers, all_fodder)
     cap = _merge_max_pip(board)
     for j in sorted(fodder):
@@ -1819,7 +1799,7 @@ def plan_unstuck(board, keepers, fodder, all_fodder=None):
         if dj[0] != "joker" or dj[1] >= 7 or dj[1] > cap:
             continue
         cand = [i for i in fodder if i != j and i not in skip
-                and board[i][1] == dj[1] and board[i][0] != "joker"]
+                and board[i][1] == dj[1] and board[i][0] not in ("joker", "melody")]
         if cand:
             keep_b = kept_red_boulders(board) | kept_blue_boulders(board)
             cand.sort(key=lambda i: (1 if i in keep_b else 0, 1 if board[i][0] == "transfer" else 0, i))
@@ -1879,6 +1859,10 @@ def pick_sword_victim(board, fodder, keepers=None, all_fodder=None):
     cand = [i for i in fodder if i not in skip
             and board[i][0] not in ("empty", "blocked", "joker")]  # 小丑不當魔劍主人
     if not cand:
+        if (len(keepers) >= SWORD_MID_AT and all_fodder and all(board[i][0] in ("sword", "joker") for i in all_fodder)
+                and not any(d[0] in ("unknown", "blocked") for d in board.values())):
+            # 錯位的只剩魔劍和小丑：小丑留著等同點的來複製，先砍魔劍自己，不要空等
+            return min((i for i in fodder if board[i][0] == "sword"), key=lambda i: board[i][1], default=None)
         return None
     # 1. 優先格（格 10）上的 ≥2 點錯位先砍
     pri = [i for i in cand if i in PRIORITY_CELLS and board[i][1] >= 2]
@@ -1904,58 +1888,59 @@ def pick_sword_victim(board, fodder, keepers=None, all_fodder=None):
     return min(cand, key=lambda i: (0 if counts.get(kind(board[i]), 0) <= 1 else 1, rank.get(kind(board[i]), 99), i))
 
 
-def plan_melody_farm(board, allowed_src, ban_dst=(), target_reds=None, avoid_red=None):
-    """用旋律交換點數刷藍巨石（遊戲規則限制：只能與「不同點數」骰子交換，同星 7↔7／1↔1 會被遊戲完全無視）：
-    - 場上紅巨石 > target_reds（預設 4）時，把旋律拖到一顆「不同點數」紅巨石上刷藍；
-      優先選最接近旋律點數的高星紅（例如 旋律7↔紅6 → 旋律6↔紅7 互刷，兼顧升星且不砸低高星紅）；
-      有其他紅可刷時盡量避開單紅維持期的錨點紅 avoid_red。
-    - 若所有可選紅巨石都與旋律同點數（如 旋律7 對上全 7 星紅）：改找 1 顆不同點數藍巨石（優先未充滿、低於旋律星數，
-      如 旋律7→藍6 順便升藍成 7 星並讓旋律變 6 星解鎖全部 7 星紅；場上滿藍 <3 顆時絕不消耗滿藍破卡）；
-      若場上所有巨石都與旋律同星則回傳 None 不空拖。
-    - 緊急保底：若場上 0 紅巨石且 ≥2 顆藍巨石，換 1 顆不同點數的未充滿藍巨石洗回紅巨石。"""
-    if KEEP_MELODY <= 0:
+def plan_melody_joker(board, need, src, ok, touch=True):
+    """旋律幫錯位的小丑湊點數（只在小丑現在沒得複製時）：
+    - 旋律的點數場上有那格要的骰子 → 旋律跟小丑換，小丑馬上能複製；
+    - 旋律跟小丑同點 → 旋律改跟一顆那格要的骰子換，換出一顆跟小丑同點的（會動到排好的，touch=False 時不做）。
+    src = 現在能用的旋律，ok = 讀穩、沒被鎖的格子。
+    2026-12-23 模擬：第 15 回合騎士把整盤換掉之後，有做這個平均快 9 秒排好；平常沒有差別。"""
+    many = len(red_cells(board)) > 2
+    best = None
+    for j, want in need.items():
+        if board[j][0] != "joker" or j not in ok:
+            continue
+        base, pj = want.split("_")[0], board[j][1]
+        have = [k for k in ok if board[k][0] == base]
+        pips = {board[k][1] for k in have}
+        if not have or pj in pips:
+            continue
+        for m in src:
+            if board[m][1] in pips:
+                score, dst = (j not in PRIORITY_CELLS, 0, 0), j
+            elif board[m][1] == pj and touch:
+                # 先拿放錯位置的，再拿最低點的；巨石換完會重抽顏色，紅夠多就優先拿紅的
+                dst = min(have, key=lambda k: (fits(k, board[k]), k in PRIORITY_CELLS,
+                                               base == "boulder" and (kind(board[k]) == "boulder_red") != many, board[k][1], k))
+                score = (j not in PRIORITY_CELLS, 1, board[dst][1])
+            else:
+                continue
+            if best is None or score < best[0]:
+                best = (score, (m, dst, f"旋律幫小丑：{label(board[m])} → {label(board[dst])}"))
+    return best[1] if best else None
+
+
+def plan_melody_red(board, need, src, ok):
+    """旋律刷藍：跟一顆不同點數的紅巨石換點數，那顆會重抽紅藍（實測各一半）。
+    紅已經超過 MAX_REDS、或照還缺的巨石估會超過時才換；先挑點數最接近的，少把 7 點換成 1 點。
+    反過來一顆紅都沒有時，藍巨石沒有東西可打：拿一顆藍的去換，抽一顆紅回來。"""
+    if MAX_REDS <= 0:
         return None
-    target = MELODY_TARGET_REDS if target_reds is None else target_reds
-    src_set = set(allowed_src)
-    # 只用非扭曲格永久保留那顆旋律當來源：絕不拿扭曲格（0/3/10）的錯位旋律去換高星紅巨石，以免把扭曲格洗成 7 星卡死
-    ms = sorted((kept_melodies(board) & src_set), key=lambda i: (-board[i][1], i))
-    if not ms:
-        return None
-    m = ms[0]
-    pm = board[m][1]
-    ban_set = set(ban_dst) | {m}
-    # 只統計與交換「真正巨石格」上的紅／藍巨石：絕不拿高星旋律去換扭曲格（0/3/10）上的錯位巨石，以免把扭曲格洗成高星卡死
-    reds = [i for i, d in board.items() if WANT.get(i, "").startswith("boulder") and kind(d) == "boulder_red"]
-    blues = [i for i, d in board.items()
-             if WANT.get(i, "").startswith("boulder") and d[0] == "boulder" and d[2] in ("blue", "charged")]
-    if len(reds) > target:
-        cand = [r for r in reds if r not in ban_set and board[r][1] != pm]
-        if cand:
-            if avoid_red is not None and len(cand) > 1 and avoid_red in cand:
-                cand = [r for r in cand if r != avoid_red]
-            # 只能換不同點數：優先選最接近旋律點數的高星紅（7↔6↔7 互刷兼升星，不把 7 星紅砸成 1 星）
-            r = min(cand, key=lambda i: (abs(board[i][1] - pm), -board[i][1], i))
-            return (m, r, f"旋律刷藍 {label(board[m])} → {label(board[r])}（紅 {len(reds)}→≤{target}）")
-        # 所有可選紅巨石都與旋律同點數（如全 7 星紅＋旋律7）→ 找 1 顆不同星藍巨石換星破卡（滿藍 <3 顆時只用未充滿藍）
-        charged_n = sum(1 for i in blues if board[i][2] == "charged")
-        bridge = [b for b in blues if b not in ban_set and board[b][1] != pm
-                  and (board[b][2] == "blue" or charged_n >= 3)]
-        if bridge:
-            b = min(bridge, key=lambda i: (0 if board[i][2] == "blue" else 1,
-                                           0 if board[i][1] < pm else 1,
-                                           abs(board[i][1] - pm), -board[i][1], i))
-            return (m, b, f"旋律換星破卡 {label(board[m])} → {label(board[b])}（全紅同星）")
-        return None
-    all_reds = [i for i, d in board.items() if kind(d) == "boulder_red"]
-    has_unclear = any(d[0] in ("unknown", "empty", "blocked") for d in board.values())
-    if len(all_reds) == 0 and not has_unclear and len(blues) >= 2:
-        cand = [b for b in blues if b not in ban_set and board[b][1] != pm]
-        if not cand:
+    reds = red_cells(board)
+    if reds:
+        lack = sum(w.startswith("boulder") for w in need.values())
+        if len(reds) + MELODY_RED_MARGIN * lack <= MAX_REDS:
             return None
-        b = min(cand, key=lambda i: (0 if board[i][2] == "blue" else 1,
-                                     abs(board[i][1] - pm), -board[i][1], i))
-        return (m, b, f"旋律補紅 {label(board[m])} → {label(board[b])}（場上 0 紅）")
-    return None
+        pool, why = reds, "旋律刷藍"
+    else:
+        pool = [i for i, d in board.items() if d[0] == "boulder" and WANT[i].startswith("boulder")]
+        if len(pool) < 2 or any(d[0] in ("unknown", "blocked") for d in board.values()):
+            return None                         # 有格子沒讀到：說不定紅的就在那裡
+        why = "旋律補紅"
+    pairs = [(m, r) for m in src for r in pool if r in ok and board[r][1] != board[m][1]]
+    if not pairs:
+        return None
+    m, r = min(pairs, key=lambda p: (abs(board[p[0]][1] - board[p[1]][1]), p))
+    return (m, r, f"{why}：{label(board[m])} → {label(board[r])}（紅 {len(reds)} 顆）")
 
 
 def plan_transfer_layout(board, fodder, keepers=None):
@@ -2066,13 +2051,6 @@ def sync_coop_layout(img, wb):
     return c.ROWS_Y != mode_before
 
 
-def melody_farm_step(board, stable, fresh, km, ban, now, avoid_red=None):
-    """共用旋律刷藍規劃：來源旋律與目標紅／藍巨石皆須通過 is_stable(2 幀, 0.4 秒)。"""
-    mel_src = {i for i in km - ban if is_stable(stable, board, fresh, i, now, 2, 0.4)}
-    mel_ban = ban | {i for i in board if not is_stable(stable, board, fresh, i, now, 2, 0.4)}
-    return plan_melody_farm(board, mel_src, ban_dst=mel_ban, avoid_red=avoid_red)
-
-
 def loop_sleep(wb, critical, acts, idle):
     """共用主迴圈休眠節奏：王波全程 20 FPS、關鍵期 0.15s、單紅換位確認 0.06s、閒置漸進降頻。"""
     cap = IDLE_MAX_BOULDER if BOULDER_TRIGGER else IDLE_MAX
@@ -2093,6 +2071,7 @@ class LayoutRunner:
         self.last_transfer = 0.0
         self.last_sword = 0.0
         self.melody_wait = 0.0
+        self.melody_miss = 0.0  # 上次旋律拖了沒反應是什麼時候；換成功就歸零
         self.sword_victim = None
         self.up_i = 0
         self.last_move = None
@@ -2106,15 +2085,17 @@ class LayoutRunner:
         self.stuck_since = None  # 從什麼時候開始盤面滿、什麼都做不了
 
     def reset_transient(self):
-        self.last_move = self.decomp = self.sword_victim = self.stuck_since = None
+        """短暫看不到對戰畫面之後：還沒確認結果的動作作廢。魔劍鎖住的那格照樣鎖滿 10 秒，不清掉。"""
+        self.last_move = self.decomp = self.stuck_since = None
         self.pips.clear()
 
     def reset_match(self):
+        self.sword_victim = None
         self.banned.clear()
         self.joker_up.clear()
         self.helps = 0
         self.decomp_wait = 0.0
-        self.melody_wait = 0.0
+        self.melody_wait = self.melody_miss = 0.0
         self.reset_transient()
 
     def note_help(self, board, fresh, stable, fired, now):
@@ -2153,6 +2134,14 @@ class LayoutRunner:
                 out.add(i)
         return out
 
+    def no_trigger(self):
+        """巨石觸發要避開的格子 {格: 到什麼時候}：暫停中的，加上正被魔劍鎖住的。
+        鎖住的巨石拖了沒反應，白白浪費一發（2026-12-23 統計：513 次「沒反應」有 32 次是這個原因）。"""
+        if self.sword_victim is None:
+            return self.banned
+        i, _, until = self.sword_victim
+        return {**self.banned, i: max(until, self.banned.get(i, 0.0))}
+
     def expire_banned(self, now):
         for i in [i for i, t in self.banned.items() if now > t]:
             del self.banned[i]
@@ -2172,8 +2161,15 @@ class LayoutRunner:
 
     def step(self, img, clf, board, fresh, seen, stable, fired, acts, now, boss_crit,
              practice_sp=False, basic=False, allow_transfer=True, allow_sword_master=True):
-        """執行一輪排版期決策與操作（召喚→魔劍→小丑／合成／卡盤／旋律→分解→升級→拖曳）。
+        """執行一輪排版期決策與操作（召喚→魔劍→小丑／旋律／合成／卡盤→分解→升級→拖曳）。
         回傳更新後的 (img, board, fresh, now)。"""
+        def split():
+            keepers, fodder, need = split_board(board)
+            unstick_monocolor(board, keepers, fodder)
+            release_reds(board, keepers, fodder,
+                         {i for i in board if is_stable(stable, board, fresh, i, now, 2, 0.4)})
+            return keepers, fodder, need
+
         has_empty = any(d[0] == "empty" for d in board.values())
         can_summon = summon_ready(img)
         if (practice_sp and has_empty and not can_summon and now_sp_ok(img)
@@ -2189,10 +2185,7 @@ class LayoutRunner:
                 c.tap(*c.SUMMON)
             acts.append("召喚")
 
-        keepers, fodder, need = split_board(board)
-        unstick_monocolor(board, keepers, fodder)
-        ensure_melody_slot(board, keepers, fodder)
-        km = kept_melodies(board)
+        keepers, fodder, need = split()
         move = None
         if basic:
             move = plan_merge(board, {i for i, d in board.items() if d[0] not in ("empty", "blocked")}, max_pip=6)
@@ -2208,16 +2201,13 @@ class LayoutRunner:
                     acts.append(f"魔劍主人 {label(board[m])}")
                     c.sleep(0.3)
                     board, fresh = merge_board_reads(clf.read_board(c.screencap()), seen, stable, time.time())
-                    keepers, fodder, need = split_board(board)
-                    unstick_monocolor(board, keepers, fodder)
-                    ensure_melody_slot(board, keepers, fodder)
-                    km = kept_melodies(board)
+                    keepers, fodder, need = split()
             if self.sword_victim:
                 sv, sv_dice, sv_until = self.sword_victim
                 cur_sv = board.get(sv, ("unknown", 0, None))
                 # 魔劍紫色倒數光環偶爾會讓點數讀數抖動：只在時間到、該格變空、變成別種骰子或已放對時才解鎖
                 if (now >= sv_until or cur_sv[0] == "empty"
-                        or (cur_sv[0] != "unknown" and (cur_sv[0] != sv_dice[0] or fits(sv, cur_sv) or sv in km))):
+                        or (cur_sv[0] != "unknown" and (cur_sv[0] != sv_dice[0] or sv in keepers))):
                     self.sword_victim = None
             sword_lock = {self.sword_victim[0]} if self.sword_victim else set()
             self.note_help(board, fresh, stable, fired, now)
@@ -2236,6 +2226,9 @@ class LayoutRunner:
                 sword_pool = {i for i in fodder - fired - decomp_pending - sword_lock - set(self.banned)
                               if (not has_empty or board[i][1] >= 2)
                               and is_stable(stable, board, fresh, i, now, 2, 0.4)}
+                if self.melody_wait - now <= MELODY_AGAIN:       # 這顆旋律馬上要拿去刷顏色：換完再砍（一直換不動的照砍）
+                    spare = plan_melody_red(board, need, {i for i in board if melody_ready(board[i])}, set(board))
+                    sword_pool -= {spare[0]} if spare else set()
                 v = pick_sword_victim(board, sword_pool, keepers, fodder)
                 if v is not None:
                     res = sword_pick(v)
@@ -2257,10 +2250,7 @@ class LayoutRunner:
                     now = time.time()
                     board, fresh = merge_board_reads(clf.read_board(img), seen, stable, now)
                     has_empty = any(d[0] == "empty" for d in board.values())
-                    keepers, fodder, need = split_board(board)
-                    unstick_monocolor(board, keepers, fodder)
-                    ensure_melody_slot(board, keepers, fodder)
-                    km = kept_melodies(board)
+                    keepers, fodder, need = split()
             if allow_transfer and not move and TRANSFER_EVERY and now - self.last_transfer > TRANSFER_EVERY:
                 move = plan_transfer(board)
                 if move:
@@ -2272,14 +2262,19 @@ class LayoutRunner:
                 la, lb, da, db, lt = self.last_move
                 src_changed = la in fresh and board[la] != da
                 dst_changed = lb in fresh and board[lb] != db
-                # 合成／小丑複製成功時來源格 la 必定變化（消失或變身）；不因目標格 lb 短暫閃爍（IX10 跳點數、巨石充能）誤判成功而重複空拖
-                need_src = da[0] == "joker" or (da[0] != "transfer" and kind(da) == kind(db))
+                # 合成／小丑複製／旋律交換成功時來源格 la 必定變化（消失、變身、變暗）；不因目標格 lb 短暫閃爍（IX10 跳點數、巨石充能）誤判成功而重複空拖
+                need_src = da[0] in ("joker", "melody") or (da[0] != "transfer" and kind(da) == kind(db))
                 if src_changed or (not need_src and dst_changed):
                     self.last_move = None
+                    self.melody_miss = 0.0 if da[0] == "melody" else self.melody_miss
                 elif now - lt > 0.8:
                     # 僅在當幀真的確認至少一格仍未變化才封鎖；若全程被特效遮成 unknown 則直接清掉不誤封
                     if (la in fresh and board[la] == da) or (lb in fresh and board[lb] == db):
-                        if da[0] == "joker" and db[0] == "boulder":
+                        if da[0] == "melody" != db[0]:
+                            wait = MELODY_RETRY if now - self.melody_miss < 5 * MELODY_AGAIN else MELODY_AGAIN
+                            self.melody_wait, self.melody_miss = now + wait, now
+                            acts.append(f"{cell_zh(la)}旋律交換沒反應，{wait:.0f} 秒後再試")
+                        elif da[0] == "joker" and db[0] == "boulder":
                             self.banned[la] = now + 15   # 小丑複製巨石沒反應：只封小丑 15 秒，絕不誤封巨石影響打王觸發
                             acts.append(f"{cell_zh(la)}小丑複製沒反應，暫停 15 秒")
                         else:
@@ -2306,14 +2301,17 @@ class LayoutRunner:
             joker_ban = ban | {i for i, d in board.items()
                                if not is_stable(stable, board, fresh, i, now, *((3, 0.8) if d[0] == "boulder" else (2, 0.4)))}
             merge_skip = kept_swords(board, keepers, fodder) | (kept_transfers(board, keepers) if allow_transfer else set())
+            melodies = {i for i in sure_usable if melody_ready(board[i])} if now >= self.melody_wait else set()
+            swap_ok = set(board) - joker_ban
             move = (move
                     or (plan_transfer_layout(board, sure_usable, keepers) if allow_transfer else None)
-                    or plan_joker(board, sure_usable, need, joker_ban, allow_copy_melody=(now >= self.melody_wait))
+                    or plan_joker(board, sure_usable, need, joker_ban)
+                    or plan_melody_joker(board, need, melodies, swap_ok, touch=not boss_crit)
                     or (plan_merge(board, sure_usable - merge_skip) if (not has_empty or can_summon) else None))
             if (not move or move[2].startswith("巨石觸發")) and not has_empty:
                 move = plan_unstuck(board, keepers, sure_usable - wait_j, fodder) or move
-            if not move and KEEP_MELODY > 0 and not boss_crit and not fired and now >= self.melody_wait:
-                move = melody_farm_step(board, stable, fresh, km, ban, now)
+            if not move and not boss_crit:
+                move = plan_melody_red(board, need, melodies, swap_ok)
             if move or has_empty or pending_move or self.decomp or self.sword_victim:
                 self.stuck_since = None
             elif self.stuck_since is None:
@@ -2347,10 +2345,9 @@ class LayoutRunner:
             c.drag_cell(a, b)
             for i in (a, b):
                 self.pips.pop(i, None)          # 自己合成出來的點數變高，不是隊友幫忙打的
-            if msg.startswith("旋律"):
-                self.melody_wait = time.time() + MELODY_COOLDOWN   # 旋律同點互換可能仍為同色紅巨石，不進 last_move 防誤封紅格
-            else:
-                self.last_move = (a, b, board[a], board[b], time.time())
+            self.last_move = (a, b, board[a], board[b], time.time())
+            if board[a][0] == "melody" and board[b][0] != "melody":
+                self.melody_wait = time.time() + MELODY_SETTLE
             acts.append(msg)
             fired |= {a, b}
         return img, board, fresh, now
@@ -2491,11 +2488,10 @@ def main():
         now = time.time()
         lr.expire_banned(now)
         # 巨石觸發最優先：每輪一開始就把所有充滿的藍巨石各拖到一顆紅巨石（回合高時王前搖短，要快）
-        fired, acts, critical = wb.step(img, board, fresh, lr.banned, now, allow_trigger=not args.basic)
+        fired, acts, critical = wb.step(img, board, fresh, lr.no_trigger(), now, allow_trigger=not args.basic)
         boss_crit = wb.boss_critical()
         if STOP_WHEN_DONE and not args.dry:
-            km = kept_melodies(board)
-            if done.step(board, fresh, now, km) and (not melody_needed(board) or len(km) >= KEEP_MELODY):
+            if done.step(board, fresh, now) and not too_many_reds(board):
                 print(time.strftime("%H:%M:%S"), f"版面排完（15 格都維持 {STOP_CONFIRM:.0f} 秒以上），自動停止", flush=True)
                 break
         img, board, fresh, now = lr.step(img, clf, board, fresh, seen, stable, fired, acts, now, boss_crit,

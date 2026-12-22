@@ -5,14 +5,10 @@ import os as _os
 _os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")
 
 import core as c
-from bot import WANT, DICE, KEEP_MELODY
+from bot import WANT, DICE
 from vision import Classifier
 
 TARGET = dict(WANT)
-if KEEP_MELODY > 0 and "melody" in DICE:
-    non_warp = [i for i in range(14, -1, -1) if TARGET[i] != "warp"]
-    for i in non_warp[:KEEP_MELODY]:
-        TARGET[i] = "melody"
 WANT_NAME = {w: ("boulder" if w.startswith("boulder_") else w) for w in set(TARGET.values())}
 PALETTE = {w: DICE.index(n) for w, n in WANT_NAME.items()}   # 調色盤順序 = 牌組順序
 
