@@ -1,7 +1,7 @@
 """雷電模擬器 9 省資源最佳化工具（兼顧順跑 Random Dice，支援一鍵還原）。
 
 用法：
-    python -X utf8 optimize_ld.py                       # 套用即時生效的優化（宿主防干擾＋Android 安全精簡）
+    python -X utf8 optimize_ld.py                       # 套用即時生效的優化（宿主防干擾＋Android 安全精簡）＋磁碟當機修正
     python -X utf8 optimize_ld.py --apply-config        # 另外修改雷電設定檔（需先關閉模擬器，或搭配 --restart）
     python -X utf8 optimize_ld.py --apply-config --restart
     python -X utf8 optimize_ld.py --restore             # 還原 Android 精簡與雷電設定檔（搭配 --restart 自動重開）
@@ -9,6 +9,7 @@
 安全原則：
 - 絕不碰 Google Play 服務（gms／gsf）、Google Play 遊戲、Play 商店與 Random Dice，確保登入與存檔正常。
 - 模擬器保持 2 核心、30 FPS、ASTC 紋理快取開啟、540×960 原生解析度，確保遊戲順暢不掉幀、辨識準確。
+- 虛擬磁碟改用同步讀寫（ld_disk.py），修掉安卓當機、開機卡死；所有模擬器共用，下次開機生效。這是修錯，--restore 不會還原它。
 - 記憶體上限 4096 → 3072 MB（比實測峰值 1.6 GB 多留 1.4 GB 餘裕，防百回合閃退也防 page cache 膨脹）。
 """
 import os as _os
@@ -22,6 +23,7 @@ import time
 
 import bot as B
 import core as c
+import ld_disk
 
 CONFIG_PATH = os.path.join(os.path.dirname(c.LDCONSOLE), "vms", "config", f"leidian{c.LD_INDEX}.config")
 
@@ -183,7 +185,11 @@ def main():
             patch_ld_config(LD_RESTORE_CONFIG, restart=args.restart)
         return
 
+    ok, msg = ld_disk.ensure()
+    print(msg or "雷電虛擬磁碟：已是同步讀寫（不會當機的模式）")
     if _ld_running():
+        if ok and ld_disk.is_async(ld_disk.read_log()):
+            print("  目前這次開機還是舊模式，關掉重開一次雷電才會換過來")
         print("套用宿主防干擾設定：" + B.lower_priority())
         optimize_android()
     else:

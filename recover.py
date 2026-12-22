@@ -4,10 +4,14 @@
 1. 畫面凍結：對戰中畫面一定有動畫。縮小圖雜湊連續 FREEZE_SEC 秒完全不變 → 探測 adb：
    有回應：再用 adb 隔 1 秒截兩張，有變 = 只是視窗擷取卡住（重抓視窗）、沒變 = 遊戲當住（force-stop 再叫起）；
    沒回應 = 重開雷電。
-2. adb 探測：每 PROBE_EVERY 秒 `echo ok`，連續 PROBE_FAILS 次失敗 → 重開雷電。
+2. adb 探測：每 PROBE_EVERY 秒 `echo ok`，沒回應先重連再試，連續 PROBE_FAILS 次失敗 → 重開雷電。
    （視窗擷取在 Android 當掉時照樣有圖，不能只靠截圖成敗判斷。）
 3. 雷電沒在跑 → 啟動雷電。
 4. 遊戲不在前景超過 AWAY_SEC 秒 → 叫回遊戲。
+5. 雷電記憶體比基準多 MEM_LIMIT_MB → 不在對戰時重開雷電。
+6. 安卓核心當機後自己重開（虛擬機紀錄多一次重置）→ 重開雷電：這時畫面多半卡死，adb 卻還有回應，前面幾項都查不到。
+   根本原因是雷電預設的磁碟讀寫模式，ld_disk.py 會改掉；這項是保險。
+重開雷電時，開機途中或開機後又當機、或叫不起遊戲，都算這次開機失敗：關掉、等 QUIT_WAIT 秒再開，最多試 BOOT_TRIES 次。
 限制：1 小時內最多重開雷電 MAX_RESTARTS 次，超過只記 log、每 10 分鐘再檢查。
 """
 import json
@@ -16,6 +20,7 @@ import subprocess
 import time
 
 import core as c
+import ld_disk
 
 LD_AUTO_RESTART = True
 FREEZE_SEC = 20.0        # 對戰中畫面完全不變幾秒算凍結（縮短為 20 秒更早發現模擬器當機）
@@ -52,6 +57,7 @@ class Backend:
 
     def __init__(self):
         self._ld_procs = []   # 快取 Ld9BoxHeadless.exe 行程，免得每 60 秒掃描全系統 350 個行程（~500 ms）
+        self._old_log = None  # 開機前那份虛擬機紀錄的編號：新紀錄還沒產生時，不要把上一次的重置算進來
 
     def adb_alive(self, timeout=PROBE_TIMEOUT):
         try:
@@ -144,11 +150,27 @@ class Backend:
         except (OSError, ValueError):
             pass
 
+    def fix_disk(self):
+        """把雷電虛擬磁碟設成不會當機的模式（ld_disk.py）。有事要說才回傳文字。"""
+        return ld_disk.ensure()[1]
+
+    def disk_async(self):
+        """雷電正在跑，而且這次開機還在用會當機的磁碟模式。"""
+        return self.ld_running() and bool(ld_disk.is_async(ld_disk.read_log()))
+
+    def guest_resets(self):
+        """這次開機以來安卓自己重開過幾次。"""
+        log = ld_disk.read_log()
+        return 0 if ld_disk.log_id(log) == self._old_log else ld_disk.guest_resets(log)
+
     def ld_launch(self):
         self._ld_procs = []
         self._fix_ld_window_config()
-        subprocess.run([c.LDCONSOLE, "launch", "--index", str(c.LD_INDEX)],
-                       capture_output=True, timeout=60, creationflags=c.NOWIN)
+        self.fix_disk()
+        self._old_log = ld_disk.log_id(ld_disk.read_log())
+        # bot 自己是低優先權，子程序會繼承 → 明確指定一般優先權，雷電才不會跟著變慢
+        subprocess.run([c.LDCONSOLE, "launch", "--index", str(c.LD_INDEX)], capture_output=True, timeout=60,
+                       creationflags=c.NOWIN | getattr(subprocess, "NORMAL_PRIORITY_CLASS", 0))
 
     def adb_connect(self):
         c.reconnect()
@@ -246,6 +268,12 @@ class Watchdog:
         self.next_mem = t + MEM_EVERY
         self.mem_high = False
         self.off_since = None       # 連續不在對戰從什麼時候開始
+        self.resets = self.b.guest_resets()   # 安卓自己重開過幾次的基準（bot 啟動前的不算）
+        msg = self.b.fix_disk()
+        if msg:
+            self.log(msg)
+        if self.b.disk_async():
+            self.log("這次開機的雷電還在用舊的磁碟模式，可能突然當機卡死：有空時關掉重開一次雷電就會換成新模式")
 
     def log(self, msg):
         self._log(time.strftime("%H:%M:%S") + " " + msg)
@@ -274,7 +302,9 @@ class Watchdog:
         if self.battle_at_change and t - self.last_change >= FREEZE_SEC:
             self.log(f"畫面凍結超過 {int(t - self.last_change)} 秒，探測 adb")
             self.last_change = t
-            if self.b.adb_alive():
+            if self._guest_crashed():
+                return
+            if self._adb_ok():
                 moving = self.b.adb_moving()
                 if moving is True:
                     # 誤判保護：Android 畫面在動，只是視窗擷取拿到舊圖 → 重抓視窗，不要關遊戲（會掉整場）
@@ -306,7 +336,9 @@ class Watchdog:
                 self.log("雷電沒在跑：啟動雷電")
                 self.restart_ld("雷電沒在跑", quit_first=False)
                 return
-            if self.b.adb_alive():
+            if self._guest_crashed():
+                return
+            if self._adb_ok():
                 self.fails = 0
             else:
                 self.fails += 1
@@ -367,6 +399,25 @@ class Watchdog:
         else:
             self.sleep(3)
 
+    def _adb_ok(self):
+        """adb 有沒有回應；沒回應就先重連一次再判斷。
+        同一台模擬器在 adb 有兩個名稱（127.0.0.1:5557／emulator-5556），哪個活著會變；用到不在線的那個時模擬器其實好好的
+        （2026-12-22 實際發生：不在對戰、沒有點擊會觸發重連，探測連錯 3 次就把正常的模擬器重開了）。"""
+        if self.b.adb_alive():
+            return True
+        self.b.adb_connect()
+        return self.b.adb_alive()
+
+    def _guest_crashed(self):
+        """安卓在 bot 執行期間當機重開過就重開雷電。回傳有沒有當機。"""
+        n = self.b.guest_resets()
+        if n <= self.resets:
+            self.resets = n          # 使用者自己重開過雷電：紀錄換新檔、從 0 算起
+            return False
+        self.log("安卓當機、自己重開過（之後畫面多半卡死）")
+        self.restart_ld("安卓當機")  # 超過重開上限時不更新基準，之後再處理
+        return True
+
     # ---- 動作 ----
     def _relaunch_game(self):
         self.n_game += 1
@@ -378,6 +429,43 @@ class Watchdog:
             self.log(f"重開遊戲失敗：{e}")
         self.last_change = self.now()
         self.away_since = None
+
+    def _wait_boot(self):
+        """等開機完成。成功回空字串，失敗回原因。"""
+        t0 = self.now()
+        while True:
+            self.b.adb_connect()
+            if self.b.guest_resets():
+                return "開機途中安卓當機"
+            if self.b.booted():
+                self.log("雷電開機完成")
+                return ""
+            if self.now() - t0 >= BOOT_TIMEOUT:
+                return f"開機超過 {int(BOOT_TIMEOUT)} 秒沒好（卡死）"
+            self.sleep(BOOT_POLL)
+
+    def _start_game(self):
+        """開機後叫起遊戲，確認進前景且安卓沒有當機。成功回空字串，失敗回原因。"""
+        self.sleep(AFTER_BOOT_WAIT)
+        self.b.reset_capture()
+        # 2026-12-18 實測：開機完成 10 秒後送 LAUNCH 會被吃掉（停在桌面）→ 確認遊戲進前景，沒有就每 15 秒重送，最多 2 分鐘
+        t0 = self.now()
+        while True:
+            if self.b.guest_resets():
+                return "開機後安卓當機"
+            try:
+                self.b.shell(LAUNCH)
+            except (OSError, subprocess.SubprocessError):
+                self.b.adb_connect()
+            self.sleep(LAUNCH_RETRY)
+            if self.b.guest_resets():
+                return "開機後安卓當機"
+            if self.b.game_in_front(strict=True):
+                self.log("遊戲已在前景")
+                return ""
+            if self.now() - t0 > LAUNCH_TIMEOUT:
+                return f"開機後 {int(LAUNCH_TIMEOUT)} 秒叫不起遊戲"
+            self.b.adb_connect()
 
     def restart_ld(self, reason, quit_first=True):
         """重開（或啟動）雷電並等開機、叫起遊戲。回傳是否執行。"""
@@ -399,44 +487,18 @@ class Watchdog:
             if quit_first:
                 self.b.ld_quit()
                 self.sleep(QUIT_WAIT)
-            ok = False
+            why = ""
             for k in range(BOOT_TRIES):
                 if k:
-                    self.log(f"開機超過 {int(BOOT_TIMEOUT)} 秒沒好（卡死）：關掉、等 {int(QUIT_WAIT)} 秒再開（第 {k + 1} 次）")
+                    self.log(f"{why}：關掉、等 {int(QUIT_WAIT)} 秒再開（第 {k + 1} 次）")
                     self.b.ld_quit()
                     self.sleep(QUIT_WAIT)
                 self.b.ld_launch()
-                t0 = self.now()
-                while self.now() - t0 < BOOT_TIMEOUT:
-                    self.b.adb_connect()
-                    if self.b.booted():
-                        ok = True
-                        break
-                    self.sleep(BOOT_POLL)
-                if ok:
+                why = self._wait_boot() or self._start_game()
+                if not why:
                     break
-            self.log("雷電開機完成" if ok else f"試了 {BOOT_TRIES} 次雷電仍未開機完成，仍繼續嘗試叫起遊戲")
-            self.sleep(AFTER_BOOT_WAIT)
-            self.b.reset_capture()
-            # 2026-12-18 實測：開機完成 10 秒後送 LAUNCH 會被吃掉（停在桌面）→ 確認遊戲進前景，沒有就每 15 秒重送，最多 2 分鐘
-            t1 = self.now()
-            while True:
-                try:
-                    self.b.shell(LAUNCH)
-                except (OSError, subprocess.SubprocessError):
-                    self.b.adb_connect()
-                self.sleep(LAUNCH_RETRY)
-                try:
-                    in_front = self.b.game_in_front(strict=True)
-                except TypeError:
-                    in_front = self.b.game_in_front()
-                if in_front:
-                    self.log("遊戲已在前景")
-                    break
-                if self.now() - t1 > LAUNCH_TIMEOUT:
-                    self.log("叫不起遊戲（之後由前景檢查繼續處理）")
-                    break
-                self.b.adb_connect()
+            else:
+                self.log(f"{why}：試了 {BOOT_TRIES} 次都沒成功，之後由定期檢查繼續處理")
         except (OSError, subprocess.SubprocessError) as e:
             self.log(f"重開雷電過程出錯：{e}")
         t = self.now()
@@ -447,5 +509,6 @@ class Watchdog:
         self.next_probe = t + PROBE_EVERY
         self.mem_base, self.mem_from, self.mem_high = None, t, False   # 重開後重新記基準
         self.off_since = None
+        self.resets = 0              # 新的一次開機從 0 算；開機一直失敗時，下次定期檢查會再處理
         self.log("雷電恢復流程結束")
         return True

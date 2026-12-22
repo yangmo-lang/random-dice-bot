@@ -31,10 +31,14 @@ class FakeBackend:
         self.front = True
         self.moving = False           # adb 截圖畫面有沒有在動（True = 只是視窗擷取卡住）
         self.mem = 2000.0             # 雷電記憶體（MB）
+        self.resets = 0               # 安卓當機後自己重開過幾次（每次開機歸零）
+        self.crash_after = []         # 第 k 次開機後幾秒安卓當機（None = 不當機）
+        self.async_disk = False
+        self.stale = False            # adb 連線名稱過期（模擬器好好的，重連就會換成對的）
 
     def adb_alive(self, timeout=5):
         self.calls.append("probe")
-        return self.alive
+        return self.alive and not self.stale
 
     def ld_mem_mb(self):
         return self.mem
@@ -58,14 +62,29 @@ class FakeBackend:
         self.running = True
         self.alive = True
         self.launched_at = self.clk.now()
+        self.resets = 0
+        self.crash_at = self.crash_after.pop(0) if self.crash_after else None
+
+    def fix_disk(self):
+        self.calls.append("fix_disk")
+        return ""
+
+    def disk_async(self):
+        return self.async_disk
+
+    def guest_resets(self):
+        if self.launched_at is not None and self.crash_at is not None and self.clk.now() - self.launched_at >= self.crash_at:
+            return 1
+        return self.resets
 
     def adb_connect(self):
         self.calls.append("connect")
+        self.stale = False
 
     def booted(self):
         return self.launched_at is not None and self.clk.now() - self.launched_at >= self.booted_after
 
-    def game_in_front(self):
+    def game_in_front(self, strict=False):
         return self.front
 
     def reset_capture(self):
@@ -132,7 +151,7 @@ def t_boot_stuck():
 def t_launch_retry():
     clk, be, logs, wd = make()
     n = {"k": 0}
-    def front():
+    def front(strict=False):
         n["k"] += 1
         return n["k"] >= 3               # 前兩次確認時遊戲還沒進前景
     be.game_in_front = front
@@ -295,10 +314,204 @@ def t_ld_running_glitch_guard():
         be.adb_alive = old_alive
 
 
+def seq(be):
+    return [x for x in be.calls if x in ("quit", "launch")]
+
+
+def t_adb_stale_name():
+    clk, be, logs, wd = make()
+    be.stale = True
+    run(clk, wd, 200, battle=False)
+    check("adb 連線名稱過期、模擬器正常：重連就好，不重開雷電", wd.n_ld == 0 and wd.n_adb == 0 and be.calls.count("connect") == 1)
+    be.stale, be.moving = True, True
+    run(clk, wd, 25, frozen=True)
+    check("畫面凍結時遇到過期名稱：也是重連後再判斷", wd.n_ld == 0 and wd.n_cap == 1)
+
+
+def t_guest_crash_running():
+    clk, be, logs, wd = make()
+    run(clk, wd, 30)
+    be.resets = 1                          # 安卓當機重開：adb 還有回應、視窗也還有圖
+    run(clk, wd, 65, battle=False)
+    check("執行中安卓當機（adb 還有回應）：一分鐘內重開雷電", wd.n_ld == 1 and seq(be) == ["quit", "launch"]
+          and any("安卓當機" in x for x in logs))
+    n = len(be.calls)
+    run(clk, wd, 200)
+    check("重開後恢復正常：不再重開", wd.n_ld == 1 and "quit" not in be.calls[n:])
+
+
+def t_guest_crash_frozen():
+    clk, be, logs, wd = make()
+    run(clk, wd, 5)
+    be.resets, be.moving = 1, None         # 當機後畫面卡死、adb 截不到圖
+    run(clk, wd, 25, frozen=True)
+    check("對戰中當機、畫面凍結：20 秒就重開雷電，不等 adb 截圖", wd.n_ld == 1 and "adb_moving" not in be.calls)
+
+
+def t_guest_reset_before_start():
+    clk = Clock()
+    be = FakeBackend(clk)
+    be.resets = 2                          # bot 啟動前就重置過、現在正常
+    wd = recover.Watchdog(log=lambda m: None, backend=be, clock=clk.now, sleep=clk.sleep)
+    run(clk, wd, 130)
+    check("bot 啟動前的重置不算", wd.n_ld == 0)
+    be.resets = 0                          # 使用者自己重開雷電：紀錄換新檔
+    run(clk, wd, 65)
+    be.resets = 1
+    run(clk, wd, 65)
+    check("使用者自己重開後再當機：照樣抓得到", wd.n_ld == 1)
+
+
+def t_crash_after_boot():
+    for sec, name in ((0, "開機途中"), (5, "開機完成後 5 秒"), (20, "叫遊戲時")):
+        clk, be, logs, wd = make()
+        be.crash_after = [sec]
+        be.front = True
+        wd.restart_ld("測試")
+        check(f"{name}安卓當機：關掉再開一次就好", seq(be) == ["quit", "launch"] * 2 and wd.n_ld == 1
+              and any("第 2 次" in x for x in logs) and logs[-2].endswith("遊戲已在前景"))
+
+
+def t_crash_while_booting():
+    clk, be, logs, wd = make()
+    be.crash_after = [8]
+    be.booted = lambda: be.calls.count("launch") >= 2      # 第 1 次開到一半當機，永遠開不好
+    t0 = clk.now()
+    wd.restart_ld("測試")
+    check("開機途中當機：馬上關掉重開，不等滿 2 分鐘", seq(be) == ["quit", "launch"] * 2 and clk.now() - t0 < 90)
+
+
+def t_game_never_front():
+    clk, be, logs, wd = make()
+    be.game_in_front = lambda strict=False: be.calls.count("launch") >= 2
+    wd.restart_ld("測試")
+    check("開機後叫不起遊戲：關掉雷電再開（以前會放著空轉）", seq(be) == ["quit", "launch"] * 2
+          and any("叫不起遊戲" in x for x in logs) and any("遊戲已在前景" in x for x in logs))
+
+
+def t_boot_always_crash():
+    clk, be, logs, wd = make()
+    be.crash_after = [5] * 99
+    wd.restart_ld("測試")
+    check("每次開機都當機：試 3 次就停", be.calls.count("launch") == 3 and any("都沒成功" in x for x in logs))
+    run(clk, wd, 65, battle=False)
+    check("之後定期檢查會再處理", wd.n_ld == 2)
+    run(clk, wd, 500, battle=False)
+    check("但一小時最多 3 輪，超過就不再動", wd.n_ld == 3 and any("不再處理" in x for x in logs))
+
+
+def t_async_warning():
+    clk = Clock()
+    be = FakeBackend(clk)
+    logs = []
+    be.async_disk = True
+    recover.Watchdog(log=logs.append, backend=be, clock=clk.now, sleep=clk.sleep)
+    check("啟動時雷電還在用舊磁碟模式：提醒，不擅自重開", any("舊的磁碟模式" in x for x in logs) and not seq(be)
+          and "fix_disk" in be.calls)
+
+
+VBOX_LOG = """00:00:00.004 VirtualBox VM 6.1.34 r2905292600 win.amd64 release log
+00:00:00.004 Log opened 2026-12-22T0{h}:00:00.123456700Z
+00:00:00.067 [/Devices/virtio-scsi/0/LUN#0/AttachedDriver/Config/] (level 6)
+00:00:00.067   BlockCache <integer> = 0x000000000000000{m} ({m})
+00:00:00.067   UseNewIo   <integer> = 0x000000000000000{m} ({m})
+00:00:00.067   UseNewIo   <integer> = 0x000000000000000{m} ({m})
+"""
+
+
+def t_ld_disk():
+    import subprocess
+    import tempfile
+    import ld_disk as D
+    log = VBOX_LOG.format(h=1, m=1)
+    check("紀錄：看得出非同步模式", D.is_async(log) is True and D.is_async(VBOX_LOG.format(h=1, m=0)) is False
+          and D.is_async("") is None)
+    log += "00:00:26.1 PIIX3 ATA\n00:00:26.5 Reset initiated by ACPI\n"
+    check("紀錄：數得出安卓重開次數", D.guest_resets(log) == 1 and D.guest_resets("") == 0)
+
+    be, old_read = recover.Backend(), D.read_log
+    try:
+        D.read_log = lambda: log
+        check("平時：重置照算", be.guest_resets() == 1)
+        be._old_log = D.log_id(log)
+        check("剛開機、新紀錄還沒產生：不把上一次的重置算進來", be.guest_resets() == 0)
+        D.read_log = lambda: VBOX_LOG.format(h=2, m=0) + "00:00:16.6 Reset initiated by ACPI\n"
+        check("新紀錄產生後：重置照算", be.guest_resets() == 1)
+    finally:
+        D.read_log = old_read
+
+    # 假的虛擬機服務：啟動時讀設定檔、之後只改記憶體、自己從不寫檔（雷電改過的行為）
+    import xml.etree.ElementTree as ET
+    old_run, old_xml = subprocess.run, D.GLOBAL_XML
+    svc = {"mem": None, "set": 0}
+
+    def fake(cmd, **k):
+        if svc["mem"] is None:             # 服務沒在跑：被帶起來、讀設定檔（格式壞掉會直接出錯）
+            root = ET.parse(D.GLOBAL_XML).getroot() if os.path.exists(D.GLOBAL_XML) else ()
+            svc["mem"] = {e.get("name"): e.get("value") for e in (root.iter() if len(root) else ())
+                          if e.tag.endswith("ExtraDataItem")}
+        out = ""
+        if cmd[1] == "getextradata":
+            out = "".join(f"Key: {a}, Value: {b}\r\n" for a, b in svc["mem"].items())
+        else:
+            svc["set"] += 1
+            svc["mem"].pop(cmd[3], None) if len(cmd) < 5 else svc["mem"].__setitem__(cmd[3], cmd[4])
+
+        class R:
+            stdout = out.encode()
+        return R
+
+    def restart_service():
+        svc["mem"] = None
+    with tempfile.TemporaryDirectory() as td:
+        try:
+            D.GLOBAL_XML = os.path.join(td, "VirtualBox.xml")
+            subprocess.run = fake
+            fake(["", "getextradata"])     # 雷電開著、服務早就在跑，還沒有設定檔
+            ok, msg = D.ensure()
+            check("雷電開著時第一次設定：檔案與服務都設好、有說明", ok and "同步讀寫" in msg and D.file_ok()
+                  and not D.live_missing() and svc["set"] == 6)
+            check("已設好：不再改任何東西、不說話", D.ensure() == (True, "") and svc["set"] == 6)
+            restart_service()
+            check("電腦重開機：服務從設定檔讀回來", not D.live_missing() and svc["set"] == 6)
+            os.remove(D.GLOBAL_XML)
+            check("設定檔被刪掉：補回來", D.ensure()[0] and D.file_ok())
+            os.remove(D.GLOBAL_XML)
+            restart_service()
+            check("服務沒在跑、也沒有設定檔：寫檔後服務直接讀到", D.ensure()[0] and svc["set"] == 6)
+            with open(D.GLOBAL_XML, encoding="utf-8") as f:
+                s = f.read()
+            with open(D.GLOBAL_XML, "w", encoding="utf-8") as f:
+                f.write(s.replace("    <ExtraData>\n", '    <ExtraData>\n      <ExtraDataItem name="GUI/Other" value="x"/>\n')
+                        .replace('UseNewIo" value="0"', 'UseNewIo" value="1"'))
+            restart_service()
+            check("設定檔有別人的內容、值又被改掉：只改自己的六項", D.ensure()[0] and D.file_ok()
+                  and not D.live_missing() and svc["mem"].get("GUI/Other") == "x"
+                  and D._read_xml().count("virtio-scsi") == 6)
+            D.remove()
+            check("還原：六項都拿掉、別人的留著", len(D.live_missing()) == 6 and "virtio-scsi" not in D._read_xml()
+                  and "GUI/Other" in D._read_xml())
+            restart_service()
+            check("還原後的設定檔仍是正確格式", len(D.live_missing()) == 6)
+            with open(D.GLOBAL_XML, "w", encoding="utf-8") as f:
+                f.write("<VirtualBox/>")
+            check("看不懂的設定檔：不亂改、回報失敗", D.ensure()[0] is False and D._read_xml() == "<VirtualBox/>")
+            os.remove(D.GLOBAL_XML)
+
+            def boom(*a, **k):
+                raise FileNotFoundError("VBoxManage")
+            subprocess.run = boom
+            check("找不到 VBoxManage：回報失敗、不丟例外", D.ensure()[0] is False)
+        finally:
+            subprocess.run, D.GLOBAL_XML = old_run, old_xml
+
+
 if __name__ == "__main__":
     for f in (t_freeze_adb_alive, t_freeze_adb_dead, t_adb_three_fails, t_ld_not_running, t_limit,
               t_away, t_no_false_freeze, t_freeze_capture_stuck, t_freeze_adb_moving_none, t_launch_retry, t_boot_stuck,
               t_mem_restart_outside_battle, t_mem_below_limit, t_mem_no_base_before_battle,
-              t_defer_slow_in_critical, t_strict_game_in_front, t_ld_running_glitch_guard):
+              t_defer_slow_in_critical, t_strict_game_in_front, t_ld_running_glitch_guard,
+              t_adb_stale_name, t_guest_crash_running, t_guest_crash_frozen, t_guest_reset_before_start, t_crash_after_boot, t_crash_while_booting,
+              t_game_never_front, t_boot_always_crash, t_async_warning, t_ld_disk):
         f()
     print("全部通過")

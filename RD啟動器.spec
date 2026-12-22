@@ -35,6 +35,7 @@ a = Analysis(
         "vision",
         "pips",
         "recover",
+        "ld_disk",
     ],
     hookspath=[],
     hooksconfig={},
