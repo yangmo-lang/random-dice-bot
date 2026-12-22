@@ -147,8 +147,8 @@ def install(frames, cost, record_dir, mods):
         for name in ("_tee_log", "_prune_files", "_prune_logs"):
             if hasattr(m, name):
                 setattr(m, name, lambda: None)
-        if hasattr(m, "lower_priority"):
-            m.lower_priority = lambda: "模擬：不動優先權"
+        if hasattr(m, "tune_priority"):
+            m.tune_priority = lambda: "模擬：不動優先權"
         if hasattr(m, "Watchdog"):
             m.Watchdog = FakeWatchdog
         if hasattr(m, "LD_AUTO_RESTART"):

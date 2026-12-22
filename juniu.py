@@ -245,7 +245,7 @@ def main(argv=None):
     if not args.dry:
         _prune_logs()
         _tee_log()
-        print("省資源：" + B.lower_priority(), flush=True)
+        print("優先權：" + B.tune_priority(), flush=True)
     print(f"牌組：{B.DECK_NAME}（巨扭專用主程式）", flush=True)
 
     clf = Classifier(names=B.DICE)
@@ -298,6 +298,7 @@ def main(argv=None):
                 raise e
         ticks += 1
         inb = B.in_battle(img)
+        B.GAP.tick(time.time(), inb)
         if bb is not None:
             t_bb = time.time()
             bb.feed(img, t_bb)
@@ -324,7 +325,7 @@ def main(argv=None):
             wd.tick(img, inb, defer_slow=boss_crit and inb)    # 斷線／當機恢復（僅王波期間延後慢探測，45+ 偶數小怪波照常巡檢）
             rec_after = (getattr(wd, "n_ld", 0), getattr(wd, "n_game", 0), getattr(wd, "n_cap", 0))
             if rec_after[0] > rec_before[0]:
-                B.lower_priority()   # 雷電剛被重開：重新確認宿主防干擾設定
+                B.tune_priority()    # 雷電剛被重開：重新確認宿主防干擾設定
             if rec_after != rec_before:
                 _bb_dump(bb, "ldrecover", img, wb, maint)   # 緩衝不收凍結畫面 → 留的是凍結「之前」5 秒
         if not args.dry and not boss_crit and time.time() - health_at >= B.HEALTH_EVERY:

@@ -190,7 +190,7 @@ def main():
     if _ld_running():
         if ok and ld_disk.is_async(ld_disk.read_log()):
             print("  目前這次開機還是舊模式，關掉重開一次雷電才會換過來")
-        print("套用宿主防干擾設定：" + B.lower_priority())
+        print("套用宿主防干擾設定：" + B.tune_priority())
         optimize_android()
     else:
         print("雷電目前沒在跑，跳過即時 Android 精簡（啟動後再跑一次即可）")

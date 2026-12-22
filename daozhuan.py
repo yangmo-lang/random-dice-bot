@@ -1756,7 +1756,7 @@ def main(argv=None):
     if not args.dry:
         _prune_logs()
         _tee_log()
-        print("省資源：" + B.lower_priority(), flush=True)
+        print("優先權：" + B.tune_priority(), flush=True)
     print(f"牌組：{B.DECK_NAME}（倒轉殺專用主程式）｜特性 {'有' if cfg.TRAIT else '無'}｜隊友牌組 {cfg.PARTNER_DECK}", flush=True)
 
     clf = Classifier(names=B.DICE)
@@ -1813,6 +1813,7 @@ def main(argv=None):
         ticks += 1
         cur["img"] = img
         inb = B.in_battle(img)
+        B.GAP.tick(time.time(), inb)
         if bb is not None:
             t_bb = time.time()
             bb.feed(img, t_bb)
@@ -1828,7 +1829,7 @@ def main(argv=None):
             wd.tick(img, inb, defer_slow=busy_state and inb)
             rec_after = (getattr(wd, "n_ld", 0), getattr(wd, "n_game", 0), getattr(wd, "n_cap", 0))
             if rec_after[0] > rec_before[0]:
-                B.lower_priority()
+                B.tune_priority()
             if rec_after != rec_before and bb is not None:
                 d = bb.dump("ldrecover", img, info=_bb_info(brain))
                 if d:

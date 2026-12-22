@@ -168,7 +168,7 @@ class Backend:
         self._fix_ld_window_config()
         self.fix_disk()
         self._old_log = ld_disk.log_id(ld_disk.read_log())
-        # bot 自己是低優先權，子程序會繼承 → 明確指定一般優先權，雷電才不會跟著變慢
+        # 明確指定一般優先權，雷電不受 bot 自己的優先權影響
         subprocess.run([c.LDCONSOLE, "launch", "--index", str(c.LD_INDEX)], capture_output=True, timeout=60,
                        creationflags=c.NOWIN | getattr(subprocess, "NORMAL_PRIORITY_CLASS", 0))
 

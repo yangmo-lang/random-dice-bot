@@ -593,8 +593,33 @@ def t_monkey_leftover():
         c.socket, c.time, c.adb, c.reconnect, c.shell, c.DEVICE, c._MONKEY = old
 
 
+def t_priority():
+    """bot 不可以排在別的程式後面：2026-12-23 電腦滿載時 bot 停了 10.7 秒，漏怪輸掉。"""
+    import psutil
+    import bot as B
+    me = psutil.Process()
+    old = me.nice()
+    try:
+        msg = B.tune_priority()
+        check("bot 的優先權高於標準", me.nice() == psutil.ABOVE_NORMAL_PRIORITY_CLASS and "高於標準" in msg)
+        check("套過一次就不再重套", B.tune_priority() == "")
+    finally:
+        me.nice(old)
+
+
+def t_loop_gap():
+    import contextlib
+    import io
+    import bot as B
+    g, out = B.LoopGap(), io.StringIO()
+    with contextlib.redirect_stdout(out):
+        for t, battle in ((0, False), (60, True), (60.5, True), (62.4, True), (73.1, True), (73.2, False), (200, False), (260, True), (260.4, True)):
+            g.tick(t, battle)
+    check("對戰中停 10.7 秒記一次；大廳的空檔、1.9 秒內不算", g.n == 1 and abs(g.worst - 10.7) < 1e-6 and out.getvalue().count("停頓") == 1)
+
+
 if __name__ == "__main__":
-    for f in (t_monkey_leftover, t_freeze_adb_alive, t_freeze_adb_dead, t_adb_three_fails, t_ld_not_running, t_limit,
+    for f in (t_priority, t_loop_gap, t_monkey_leftover, t_freeze_adb_alive, t_freeze_adb_dead, t_adb_three_fails, t_ld_not_running, t_limit,
               t_away, t_no_false_freeze, t_freeze_capture_stuck, t_freeze_adb_moving_none, t_launch_retry, t_boot_stuck,
               t_mem_restart_outside_battle, t_mem_below_limit, t_mem_no_base_before_battle,
               t_defer_slow_in_critical, t_strict_game_in_front, t_ld_running_glitch_guard,

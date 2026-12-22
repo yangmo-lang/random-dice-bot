@@ -245,7 +245,9 @@ HEALTH_EVERY = 300.0     # 幾秒記一次健康狀況
 ERRORS = [0]             # 出錯重來的次數（__main__ 會加）
 
 
-BOT_LOW_PRIORITY = True  # bot 自己：低於標準優先權＋Windows 效率模式（開別的遊戲時讓 CPU）
+BOT_PRIORITY = True      # bot 自己：高於標準優先權＋Windows 效率模式。一輪只算十幾毫秒，整場約占一顆核心的 5%，搶不到別人的 CPU；
+                         # 以前是低於標準，電腦滿載時最久停過 10.7 秒沒動作，怪就漏了（2026-12-23 第 66 回合）
+STALL_LOG = 2.0          # 對戰中兩輪之間隔超過幾秒就記一行
 LD_LOW_PRIORITY = False  # 不降級雷電核心優先權：避免雙開或高負載時 Android 網路心跳逾時斷線
 LD_AFFINITY = None       # 絕不強制綁核（Intel 混合架構對 VirtualBox Ring-0 VT-x 硬鎖 E-core 易造成整機死當與 VM 當機）
 
@@ -355,10 +357,30 @@ def _resolve_affinity():
     return _ECORE_CACHE[1]
 
 
-def lower_priority():
-    """降低 bot CPU 優先權（啟動時套一次；若未來啟用雷電優先權／綁核則健康檢查時重套）。回傳說明字串。"""
+class LoopGap:
+    """量對戰中主迴圈兩輪之間隔多久：停頓要當場留紀錄，不然只能事後從截圖時間反推。"""
+
+    def __init__(self):
+        self.last = None         # 上一輪的時間；不在對戰中＝None
+        self.n, self.worst = 0, 0.0
+
+    def tick(self, now, battle):
+        gap = now - self.last if battle and self.last is not None else 0.0
+        self.last = now if battle else None
+        if gap > STALL_LOG:
+            self.n += 1
+            self.worst = max(self.worst, gap)
+            print(time.strftime("%H:%M:%S"), f"停頓：隔了 {gap:.1f} 秒才輪到下一輪（電腦太忙，或上一個動作卡住）", flush=True)
+        return gap
+
+
+GAP = LoopGap()
+
+
+def tune_priority():
+    """bot 自己調成高於標準優先權＋效率模式（啟動時套一次；若未來啟用雷電優先權／綁核則健康檢查時重套）。回傳說明字串。"""
     global _BOT_PRIO_DONE
-    if (_BOT_PRIO_DONE or not BOT_LOW_PRIORITY) and not LD_LOW_PRIORITY and not LD_AFFINITY:
+    if (_BOT_PRIO_DONE or not BOT_PRIORITY) and not LD_LOW_PRIORITY and not LD_AFFINITY:
         return ""
     out = []
     try:
@@ -366,14 +388,13 @@ def lower_priority():
     except ImportError:
         return "沒有 psutil，略過"
     aff = _resolve_affinity()
-    if BOT_LOW_PRIORITY and not _BOT_PRIO_DONE:
+    if BOT_PRIORITY and not _BOT_PRIO_DONE:
         try:
             me = psutil.Process()
-            if me.nice() != psutil.BELOW_NORMAL_PRIORITY_CLASS:
-                me.nice(psutil.BELOW_NORMAL_PRIORITY_CLASS)
+            me.nice(psutil.ABOVE_NORMAL_PRIORITY_CLASS)
             if aff:
                 me.cpu_affinity(aff)
-            out.append("bot 低優先" + ("＋效率模式" if _eco(me.pid) else ""))
+            out.append("bot 高於標準" + ("＋效率模式" if _eco(me.pid) else ""))
             _BOT_PRIO_DONE = True
         except (psutil.Error, OSError):
             pass
@@ -397,12 +418,13 @@ def health(ticks, since, errors_box):
     global _HEALTH_N
     now = time.time()
     _HEALTH_N += 1
-    lower_priority()                 # 雷電可能重開過，再套一次
+    tune_priority()                  # 雷電可能重開過，再套一次
     if _HEALTH_N % 6 == 0:           # 每 30 分鐘清一次除錯檔（啟動時已清過，省背景磁碟掃描）
         _prune_files()
     st = dict(c.STATS)
     msg = (f"健康：每秒 {ticks / max(1e-6, now - since):.1f} 輪｜截圖 視窗 {st['window']}（其中放大 {st.get('scaled', 0)}）、adb {st['adb']}"
            f"｜視窗還原 {st['restored']}、調大小 {st.get('resized', 0)}｜出錯重來 {errors_box[0]}"
+           f"｜停頓 {GAP.n} 次" + (f"（最長 {GAP.worst:.1f} 秒）" if GAP.n else "") +
            f"｜恢復：{WD.summary() if WD else '無'}")
     try:
         import psutil
@@ -2346,7 +2368,7 @@ def main():
     if not args.dry:
         _prune_files()
         _tee_log()
-        print("省資源：" + lower_priority(), flush=True)
+        print("優先權：" + tune_priority(), flush=True)
     if args.deck:
         apply_deck(args.deck)
     print(f"牌組：{DECK_NAME}", flush=True)
@@ -2386,6 +2408,7 @@ def main():
                 raise e
         ticks += 1
         battle_now = args.dry or in_battle(img)
+        GAP.tick(time.time(), battle_now)
         if not layout_init and battle_now:
             layout_init = True
             c.force_layout("practice" if restart_practice.screen_state(img) == "practice" else "coop")
@@ -2408,7 +2431,7 @@ def main():
             n_ld_before = getattr(WD, "n_ld", 0)
             WD.tick(img, battle_now, defer_slow=boss_crit and battle_now)
             if getattr(WD, "n_ld", 0) > n_ld_before:
-                lower_priority()     # 雷電剛被重開：重新確認宿主防干擾設定
+                tune_priority()      # 雷電剛被重開：重新確認宿主防干擾設定
         off = 0 if battle_now else off + 1
         if off and not paused and not args.dry and sword_close_n < 2 and "sword" in DICE and sword_menu_open(img):
             c.tap(c.UPGRADE_X[DICE.index("sword")], c.UPGRADE_Y)
