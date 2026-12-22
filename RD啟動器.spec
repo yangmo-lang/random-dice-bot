@@ -26,6 +26,7 @@ a = Analysis(
     hiddenimports=[
         "bot",
         "juniu",
+        "blackbox",
         "trial",
         "setup_layout",
         "restart_practice",

@@ -547,8 +547,15 @@ def _dispatch_subcommand(argv):
 
 
 if __name__ == "__main__":
-    if _dispatch_subcommand(sys.argv[1:]):
-        sys.exit(0)
+    try:
+        if _dispatch_subcommand(sys.argv[1:]):
+            sys.exit(0)
+    except Exception:
+        # 無主控台的 exe 遇到沒接住的例外會跳對話框卡住不退出，啟動器就一直顯示「執行中」→ 印出來直接結束
+        import traceback
+        if sys.stderr is not None:
+            traceback.print_exc()
+        sys.exit(1)
     try:   # 高 DPI 螢幕字不要糊
         import ctypes
         ctypes.windll.shcore.SetProcessDpiAwareness(1)

@@ -222,7 +222,8 @@ def _bb_dump(bb, reason, img, wb, maint, extra=""):
         print(stamp(), f"黑盒子：已存事故前 {blackbox.RING_SEC:.0f} 秒慢動作回放 → {os.path.relpath(d, HERE)}", flush=True)
 
 
-_BB_EVENT_KEYS = (("沒反應", "silence"), ("現身出口", "bossexit"), ("現身左路", "bossleft"), ("逾時：立刻", "timeout"))
+_BB_EVENT_KEYS = (("沒反應", "silence"), ("現身出口", "bossexit"), ("現身左路", "bossleft"), ("逾時：立刻", "timeout"),
+                  ("依橫幅推算", "waveocr"))
 
 
 def _bb_events(bb, acts, img, wb, maint):
@@ -546,7 +547,19 @@ def main(argv=None):
         B.loop_sleep(wb, critical, acts, idle)
 
 
+def _bb_flush():
+    if _BB is not None:
+        _BB.flush(3.0)       # 背景寫檔是 daemon 執行緒：結束前等一下，最後一份事故回放才不會只寫一半
+
+
 def run_forever():
+    try:
+        _run_forever()
+    finally:
+        _bb_flush()
+
+
+def _run_forever():
     import traceback
     crashes = []
     while True:

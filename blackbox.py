@@ -37,6 +37,7 @@ REASONS = {
     "bossexit": "boss 現身出口（出生偵測漏掉）",
     "bossleft": "boss 現身左路（出生偵測漏掉）",
     "timeout": "boss 出場逾時",
+    "waveocr": "回合數讀不到，依橫幅推算（之後補模板用）",
     "exception": "程式例外",
     "ldrecover": "雷電／遊戲恢復（凍結、adb 斷線）",
 }
@@ -184,10 +185,13 @@ class BlackBox:
             finally:
                 self.q.task_done()
 
-    def flush(self):
-        """等背景寫檔做完（測試、程式結束前用）。"""
-        if self.q is not None:
-            self.q.join()
+    def flush(self, timeout=None):
+        """等背景寫檔做完（測試、程式結束前用）；timeout 秒後放棄，寫檔卡住也不擋程式結束。"""
+        if self.q is None:
+            return
+        t0 = time.time()
+        while self.q.unfinished_tasks and (timeout is None or time.time() - t0 < timeout):
+            time.sleep(0.02)
 
     def _do(self, job):
         from PIL import Image

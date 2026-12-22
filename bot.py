@@ -1114,6 +1114,11 @@ class WaveBossTracker:
         self.is_late = False
         self.max_wave = 0
         self._last_wave = None
+        self._base_wave = None      # 橫幅推算用：最後一次讀到的 45+ 回合數
+        self._base_at = -1e9        # 上面那個數字何時變的
+        self._banner_at = -1e9      # 最後一次看到「回合 N」橫幅的時間
+        self._banner_edges = 0      # 上次讀到回合數之後又出現幾次橫幅（＝過了幾回合）
+        self._inferred = None
         self.knight_next = False
         self.boss_count = 0
         self.rematch_n = 0
@@ -1135,6 +1140,27 @@ class WaveBossTracker:
         此時暫停魔劍／分解／旋律／Watchdog 慢探測，避免第 2 隻王露頭時被 300–850 ms 操作卡住；
         45+ 回合偶數 pre 小怪波仍為 False，絕不鎖死旋律刷藍、排版恢復與監控。"""
         return self.wave_state == "boss" and (not self.boss_out or self.boss_active or self.is_late)
+
+    def _infer_wave(self, wave_no, banner, now):
+        """45+ 回合第二道保險：回合數讀不到時，用「上次讀到的回合數 ＋ 之後出現幾次回合橫幅」推算，回傳推算值或 None。
+        2026-12-21 實跑第 843 回合數字漏讀、+18 卡牌當時不認得 → 整波被當成小怪波，騎士轉掉盤面後輸掉；
+        1001+ 回合卡牌（+8／+24…）沒有模板，回合數是唯一依據，所以需要獨立的備援。
+        橫幅準度：該場錄影 600 張（每秒 1 張）38 次換回合抓到 31 次、誤報 0。"""
+        if banner:
+            # 同一次橫幅只算一次；數字比橫幅早一點換掉時（剛讀到新回合 5 秒內）那次橫幅不算
+            if now - self._banner_at >= 4.0 and now - self._base_at >= 5.0:
+                self._banner_edges += 1
+            self._banner_at = now
+        if wave_no is not None:
+            if wave_no != self._base_wave:
+                self._base_wave, self._base_at, self._banner_edges = wave_no, now, 0
+            elif now - self._banner_at >= 1.5:
+                self._banner_edges = 0      # 橫幅過了數字還是同一個：以讀到的為準
+            self._inferred = None
+            return None
+        if self._base_wave is None or not self._banner_edges:
+            return None
+        return self._base_wave + self._banner_edges
 
     def update_wave(self, img, now):
         """更新回合／boss／騎士狀態機，回傳 (acts, hold, boss_wave, keep)。"""
@@ -1171,6 +1197,8 @@ class WaveBossTracker:
             else:
                 self.rematch_n = 0
                 self.rematch_since = 0.0
+            if wave_no is not None and wave_no < 45 and late_now and self.max_wave >= 45:
+                wave_no = None          # 畫面是 45+ 版面卻讀到 <45：漏讀數字（如 843→43），當作讀不到
             if late_now or cb in (4, 6, 12, 18) or (wave_no is not None and wave_no >= 45):
                 self.is_late = True                 # 進 45 回合後鎖定雙王模式，僅開新局 reset_match() 才解除，絕不因 46–110 回合（cb=2）單幀 OCR 誤讀退回前期
             if wave_no is not None:
@@ -1179,9 +1207,17 @@ class WaveBossTracker:
                     if wave_no > self.max_wave:
                         self.max_wave = wave_no
                 self._last_wave = wave_no
+            inferred = None
+            if self.is_late and self.max_wave >= 45:
+                inferred = self._infer_wave(wave_no, wave_banner(img), now)
+                if inferred is not None and inferred != self._inferred:
+                    self._inferred = inferred
+                    acts.append(f"回合數讀不到，依橫幅推算為回合 {inferred}")
             if wave_no is not None and wave_no >= 45:
                 # 45 回合起永遠是「奇數＝雙 Boss、偶數＝Boss 前小怪」，覆蓋 500+（+6/+18）、1000+（+8/+24）、1500+（+10/+30）所有倍率
                 wr = "boss" if wave_no % 2 == 1 else "pre"
+            elif inferred is not None and cb not in (12, 18):
+                wr = "boss" if inferred % 2 == 1 else "pre"
             elif cb is None:
                 wr = self.wave_raw                  # 認不出來（被遮住、換畫面）：維持原判斷
             elif cb in (12, 18) or (cb in (3, 6) and self.max_wave <= 111):
