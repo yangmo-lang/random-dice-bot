@@ -6,18 +6,17 @@ import contextlib
 import io
 import os
 import sys
-import time
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, ROOT)
+sys.path.insert(0, os.path.join(ROOT, "tests"))
 os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")
-
-import numpy as np
 
 import bot as B
 import core as c
+import sim_layout as S
+from sim_layout import IMG, Clock
 
-IMG = np.zeros((960, 540, 3), np.uint8)
 B.apply_deck("巨扭")
 B.SAVE_DECOMP = False
 
@@ -26,22 +25,6 @@ def check(name, cond, detail=""):
     print(("通過 " if cond else "失敗 ") + name + (f"（{detail}）" if detail and not cond else ""))
     if not cond:
         raise SystemExit(1)
-
-
-class Clock:
-    """假時間：bot.time 換成這個，睡覺直接跳過。"""
-    strftime = staticmethod(time.strftime)
-
-    def __init__(self):
-        self.now = 1000.0
-
-    def time(self):
-        return self.now
-
-    monotonic = time
-
-    def sleep(self, s):
-        self.now += s
 
 
 def perfect(**cells):
@@ -55,15 +38,10 @@ def perfect(**cells):
 
 def play(board_at, secs, every=0.3):
     """每 every 秒跑一輪排版期；board_at(t) 給那一刻的盤面。回傳 [(秒, 訊息)]。"""
-    clock = Clock()
-    fakes = {(B, "time"): clock, (B, "summon_ready"): lambda im: False, (B, "decompose_ready"): lambda im: True,
-             (B, "upgrade_ok"): lambda im, k: False, (c, "drag_cell"): lambda *a: None, (c, "swipe"): lambda *a: None,
-             (c, "tap"): lambda *a: None}
-    old = {k: getattr(*k) for k in fakes}
-    for (m, k), v in fakes.items():
-        setattr(m, k, v)
-    out = []
-    try:
+    clock, out = Clock(), []
+    nop = lambda *a: None
+    with S.patched(B_time=clock, B_summon_ready=lambda im: False, B_decompose_ready=lambda im: True,
+                   B_upgrade_ok=lambda im, k: False, c_drag_cell=nop, c_swipe=nop, c_tap=nop):
         lr, seen, stable, t0 = B.LayoutRunner(), {}, {}, clock.now
         while clock.now - t0 < secs:
             clock.now += every
@@ -75,9 +53,6 @@ def play(board_at, secs, every=0.3):
                 seen.pop(i, None)
                 stable.pop(i, None)
             out += [(round(clock.now - t0, 1), a) for a in acts]
-    finally:
-        for (m, k), v in old.items():
-            setattr(m, k, v)
     return out
 
 
@@ -99,6 +74,32 @@ def t_joker_early_game():
     few = perfect(c13=("joker", 5, None), **{f"c{i}": ("transfer", 1, None) for i in (0, 1, 2, 3, 4, 5, 6)})
     cut = [t for t, a in play(lambda t: few, 10) if "分解 小丑5" in a]
     check("才排好 7 格時不等，照舊分解高點數的雜物", cut and cut[0] < 3, str(cut))
+
+
+def t_full_of_singles():
+    """排好 11 格、盤面滿、剩 4 顆合不起來的 1 點雜物：以前（未滿 12 格不分解 1 點）會永遠卡住。"""
+    with S.patched(B_SWORD_CLEAR=False):
+        singles = perfect(c1=("joker", 1, None), c2=("joker", 1, None), c6=("joker", 1, None), c7=("joker", 1, None))
+        cut = [t for t, a in play(lambda t: singles, 70) if "分解 小丑1" in a]
+        check("4 顆 1 點小丑：等完小丑保留時間就分解，不會永遠卡住", cut and cut[0] < B.JOKER_HOLD + B.STUCK_SEC + 3, str(cut[:2]))
+        odd = perfect(c0=("boulder", 1, "red"), c1=("transfer", 1, None), c2=("warp", 1, None), c6=("sword", 1, None))
+        cut = [t for t, a in play(lambda t: odd, 30) if "分解" in a]
+        check(f"4 顆都不同種的 1 點雜物：卡 {B.STUCK_SEC:.0f} 秒後分解一顆", cut and B.STUCK_SEC < cut[0] < B.STUCK_SEC + 3, str(cut[:2]))
+        pair = perfect(c0=("boulder", 1, "red"), c1=("transfer", 1, None), c2=("transfer", 1, None), c6=("sword", 1, None))
+        cut = [a for a in play(lambda t: pair, 12) if "分解" in a[1]]
+        check("還有得合成就先合成，不分解 1 點", not cut, str(cut[:2]))
+
+
+def t_random_games():
+    """隨機模擬整段收尾（tests/sim_layout.py）：不能有永遠卡住的局；有隊友打高小丑時要比較快。"""
+    B.apply_deck("巨扭（旋律）")
+    try:
+        t = [S.game(s, right=10)[0] for s in range(110)]       # 種子 19、31、61、87、92、102 以前會永遠卡住
+        check("排好 10 格開始 110 局：沒有一局卡超過 30 分鐘", max(t) < 1800, str([s for s, x in enumerate(t) if x >= 1800]))
+        new, old = ([S.game(s, right=13, help_gap=12.0, **k)[0] for s in range(100)] for k in ({}, dict(JOKER_HOLD_AT=99)))
+        check(f"隊友會打高小丑：保留小丑平均 {sum(new) / 100:.0f} 秒排好、不保留 {sum(old) / 100:.0f} 秒", sum(new) < 0.8 * sum(old))
+    finally:
+        B.apply_deck("巨扭")
 
 
 def t_misread_boulder():
@@ -132,6 +133,7 @@ def t_held_guard():
 
 
 if __name__ == "__main__":
-    for t in (t_joker_waits_for_partner, t_joker_gives_up, t_joker_early_game, t_misread_boulder, t_held_guard):
+    for t in (t_joker_waits_for_partner, t_joker_gives_up, t_joker_early_game, t_full_of_singles, t_random_games,
+              t_misread_boulder, t_held_guard):
         t()
     print("全部通過")

@@ -69,6 +69,7 @@ DECOMPOSE_CONFIRM = 3    # 分解前同一格要連續幾張讀到同一顆骰�
 DECOMPOSE_RETRY = 5.0    # 分解沒成功（冷卻計算有誤差）就等幾秒再試
 JOKER_HOLD_AT = 10       # 排好幾格以後，錯位的小丑先留著等隊友（倒轉殺）打高，升到同點就能複製
 JOKER_HOLD = 45.0        # 小丑剛出現、或剛升過點之後最多等幾秒；都沒再升才分解
+STUCK_SEC = 12.0         # 盤面滿、什麼都合不了幾秒（比魔劍冷卻久）→ 1 點雜物也拿去分解，不然會永遠卡住
 UNKNOWN_HOLD = 6.0       # 認不出來的格子沿用幾秒內的舊讀數
 SUMMON_TAPS = 2
 TICK = 0.5
@@ -1927,9 +1928,10 @@ def plan_transfer_layout(board, fodder, keepers=None):
     return None
 
 
-def pick_decompose(board, fodder, keepers=None, all_fodder=None):
+def pick_decompose(board, fodder, keepers=None, all_fodder=None, stuck=False):
     """分解目標（60 秒冷卻珍貴）：優先清 ≥2 點轉換與高星錯位（3–7 星）；
-    1 點轉換不會跟任何骰子換位，非收尾期（<12 格排好）絕不拿 60 秒分解去浪費在 1 點骰上。"""
+    1 點轉換不會跟任何骰子換位，非收尾期（<12 格排好）不拿 60 秒分解去浪費在 1 點骰上。
+    stuck = 盤面滿又完全沒事可做（例如排好 11 格、剩 4 顆 1 點小丑）：不限點數，總比永遠卡住好。"""
     if keepers is None or all_fodder is None:
         k2, f2, _ = split_board(board)
         keepers = k2 if keepers is None else keepers
@@ -1943,7 +1945,7 @@ def pick_decompose(board, fodder, keepers=None, all_fodder=None):
     pri = [i for i in cand if i in PRIORITY_CELLS and board[i][1] >= 2]
     if pri:
         return max(pri, key=lambda i: board[i][1])
-    if SWORD_CLEAR and "sword" in DICE and len(keepers) < SWORD_MID_AT:
+    if SWORD_CLEAR and "sword" in DICE and len(keepers) < SWORD_MID_AT and not stuck:
         # 前期（有魔劍的牌組）：只分解會亂換位的 ≥2 點轉換，或魔劍得砍很久的 ≥4 點高星雜物（絕不分解 1 點）
         cand = [i for i in cand if (board[i][0] == "transfer" and board[i][1] >= 2) or board[i][1] >= 4]
     else:
@@ -1951,7 +1953,7 @@ def pick_decompose(board, fodder, keepers=None, all_fodder=None):
         hi = [i for i in cand if board[i][1] >= 2]
         if hi:
             cand = hi
-        elif has_empty or len(keepers) < 12:
+        elif has_empty or (len(keepers) < 12 and not stuck):
             return None
         else:
             # 收尾卡最後 1–3 格全是 1 點：優先格或非小丑先分解
@@ -2055,9 +2057,10 @@ class LayoutRunner:
         self.decomp_wait = 0.0
         self.last_sp = 0.0
         self.joker_up = {}      # 小丑格 → (讀穩的點數, 從什麼時候開始是這個點數)
+        self.stuck_since = None  # 從什麼時候開始盤面滿、什麼都做不了
 
     def reset_transient(self):
-        self.last_move = self.decomp = self.sword_victim = None
+        self.last_move = self.decomp = self.sword_victim = self.stuck_since = None
 
     def reset_match(self):
         self.banned.clear()
@@ -2248,10 +2251,15 @@ class LayoutRunner:
                 move = plan_unstuck(board, keepers, sure_usable - wait_j, fodder) or move
             if not move and KEEP_MELODY > 0 and not boss_crit and not fired and now >= self.melody_wait:
                 move = melody_farm_step(board, stable, fresh, km, ban, now)
+            if move or has_empty or pending_move or self.decomp or self.sword_victim:
+                self.stuck_since = None
+            elif self.stuck_since is None:
+                self.stuck_since = now
             if DECOMPOSE and not boss_crit and now >= self.decomp_wait and not self.decomp and decompose_ready(img):
                 sure = {i for i in fodder - ban - wait_j
                         if is_stable(stable, board, fresh, i, now, DECOMPOSE_CONFIRM, 0.8)}
-                i = pick_decompose(board, sure, keepers, fodder)
+                stuck = self.stuck_since is not None and now - self.stuck_since > STUCK_SEC
+                i = pick_decompose(board, sure, keepers, fodder, stuck)
                 if i is not None and not (move and i in move[:2]):
                     if SAVE_DECOMP:
                         try:

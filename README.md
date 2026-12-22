@@ -14,7 +14,7 @@
 | `recover.py` | 斷線／當機恢復 `Watchdog`：畫面凍結、adb 無回應、雷電沒在跑、安卓當機、遊戲不在前景 → 重開遊戲或雷電（三個主程式每輪呼叫） |
 | `ld_disk.py` | 修掉雷電安卓當機、開機卡死：虛擬磁碟改用同步讀寫。bot 啟動時與開雷電前自動檢查，所有模擬器共用（見下方「模擬器當機」） |
 | `sim.py` | 離線模擬器：拿錄影資料夾（如 `mon4/`）的畫面當截圖、虛擬時鐘，跑 juniu 或 bot 主迴圈，不碰雷電、不連 adb |
-| `tests/` | 離線測試（`test_recover.py`、`test_juniu.py`、`test_trigger.py`、`test_rules.py`、`test_wave_infer.py`、`test_layout.py`、`test_daozhuan.py`、`test_launcher.py`），不碰模擬器 |
+| `tests/` | 離線測試（`test_recover.py`、`test_juniu.py`、`test_trigger.py`、`test_rules.py`、`test_wave_infer.py`、`test_layout.py`、`test_daozhuan.py`、`test_launcher.py`）與規則模擬（`sim_layout.py` 巨扭排版收尾、`sim_rewind.py` 倒轉殺），不碰模擬器 |
 | `core.py` | ADB、點擊（常駐 `monkey`，2 ms）、截圖（直接擷取雷電視窗，13 ms、不漏記憶體） |
 | `vision.py`、`pips.py` | 模板比對辨識骰子種類與點數（含磁碟快取加速啟動） |
 | `launcher.py`、`啟動器.bat` | 圖形啟動器（選牌組、模式） |
