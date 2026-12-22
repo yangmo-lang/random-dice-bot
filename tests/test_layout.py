@@ -98,6 +98,8 @@ def t_note_help():
     check("我們自己合成的那格升點：不算", count(lambda t: perfect(c3=("boulder", 5, "blue")) if t > 4.2 else low,
                                        fired_at=lambda t: {3} if 3.9 < t < 4.5 else set()) == 0)
     check("換成別種、點數比較高：不算", count(lambda t: perfect(c3=("joker", 5, None)) if t > 4 else low) == 0)
+    n = [S.game(s, right=0)[2] for s in range(30)]          # 整局從亂的開始，合成很多次，隊友完全沒幫忙
+    check("自己合成出同一種、多一點的骰子：不算隊友打高", max(n) == 0, f"30 局各算成 {n} 次")
 
 
 def t_joker_early_game():

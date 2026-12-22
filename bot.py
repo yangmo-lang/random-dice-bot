@@ -2323,6 +2323,8 @@ class LayoutRunner:
         if move:
             a, b, msg = move
             c.drag_cell(a, b)
+            for i in (a, b):
+                self.pips.pop(i, None)          # 自己合成出來的點數變高，不是隊友幫忙打的
             if msg.startswith("旋律"):
                 self.melody_wait = time.time() + MELODY_COOLDOWN   # 旋律同點互換可能仍為同色紅巨石，不進 last_move 防誤封紅格
             else:

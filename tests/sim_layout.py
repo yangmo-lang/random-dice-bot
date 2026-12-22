@@ -60,7 +60,7 @@ def patched(**names):
 
 
 def game(seed, right=13, help_gap=0.0, cap=1800.0, **settings):
-    """用目前的牌組跑一局，回傳 (秒數（到 cap 還沒排好就是 cap）, 最後盤面)。
+    """用目前的牌組跑一局，回傳 (秒數（到 cap 還沒排好就是 cap）, 最後盤面, 程式以為隊友打高幾次)。
     help_gap：隊友平均每幾秒打一發 +1（0 = 不幫忙）；settings：暫時改 bot 的參數，例如 JOKER_HOLD_AT=99。"""
     rnd, clock = random.Random(seed), Clock()
     want = {i: w.split("_")[0] for i, w in B.WANT.items()}
@@ -114,12 +114,15 @@ def game(seed, right=13, help_gap=0.0, cap=1800.0, **settings):
             b[i] = (b[i][0], b[i][1] + 1, b[i][2])
             ok_at["help"] = clock.now + help_gap * rnd.uniform(0.5, 1.5)
 
+    trig = set()                                        # 剛換位的兩格：主迴圈會放進 fired（動過的格子）
+
     def trigger():                                      # 藍巨石打紅巨石：一半機會兩顆換位
         blue, red = ([i for i in b if b[i][2] == k] for k in ("blue", "red"))
         ok_at["trigger"] = clock.now + 3.0
         if blue and red and rnd.random() < 0.5:
             i, j = rnd.choice(blue), rnd.choice(red)
             b[i], b[j] = b[j], b[i]
+            trig.update((i, j))
 
     fakes = dict(B_time=clock, B_SAVE_DECOMP=False, B_SWORD_CLEAR=False, B_KEEP_MELODY=0, B_USE_SWORD_MASTER=False,
                  B_summon_ready=lambda im: clock.now >= ok_at["summon"], B_upgrade_ok=lambda im, k: False,
@@ -135,14 +138,15 @@ def game(seed, right=13, help_gap=0.0, cap=1800.0, **settings):
                 trigger()
             board, fresh = B.merge_board_reads(dict(b), seen, stable, clock.now)
             lr.expire_banned(clock.now)
-            fired = set()
+            fired = set(trig)
+            trig.clear()
             lr.step(IMG, None, board, fresh, seen, stable, fired, [], clock.now, False)
             for i in fired:
                 seen.pop(i, None)
                 stable.pop(i, None)
             if all(b[i][0] == want[i] for i in b):
-                return clock.now - t0, b
-    return cap, b
+                return clock.now - t0, b, lr.helps
+    return cap, b, lr.helps
 
 
 def _job(a):
