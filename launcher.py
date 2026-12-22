@@ -13,6 +13,7 @@ import json
 import os
 import queue
 import re
+import shutil
 import subprocess
 import sys
 import threading
@@ -510,6 +511,22 @@ class App:
         self.root.destroy()
 
 
+def _clean_old_unpack():
+    """exe 每次啟動都解壓一份到 %TEMP%\\_MEI…（約 80 MB），正常關閉會自己刪掉，被強制結束或當機就一直留著。
+    這裡把以前留下的清掉：只認裡面有 templates_boss 的（我們自己的）；改得了資料夾名稱 = 沒有程式在用，才刪。"""
+    mine = getattr(sys, "_MEIPASS", None)
+    if not mine:
+        return
+    for d in glob.glob(os.path.join(os.path.dirname(mine), "_MEI*")):
+        if os.path.normcase(d) == os.path.normcase(mine) or not os.path.isdir(os.path.join(d, "templates_boss")):
+            continue
+        try:
+            os.rename(d, d + "_old")
+        except OSError:
+            continue            # 還有程式在用（例如開了兩個啟動器）
+        shutil.rmtree(d + "_old", ignore_errors=True)
+
+
 def _dispatch_subcommand(argv):
     """打包成 exe 時，啟動器／trial.py 用 `exe --run <script.py> [args...]` 呼叫子腳本。"""
     if len(argv) < 2 or argv[0] != "--run":
@@ -566,6 +583,7 @@ if __name__ == "__main__":
         ctypes.windll.shcore.SetProcessDpiAwareness(1)
     except (AttributeError, OSError):
         pass
+    threading.Thread(target=_clean_old_unpack, daemon=True).start()
     root = tk.Tk()
     app = App(root)
     # 命令列直接開跑：launcher.py --mode 練習測試 --secs 300

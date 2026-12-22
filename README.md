@@ -14,7 +14,7 @@
 | `recover.py` | 斷線／當機恢復 `Watchdog`：畫面凍結、adb 無回應、雷電沒在跑、安卓當機、遊戲不在前景 → 重開遊戲或雷電（三個主程式每輪呼叫） |
 | `ld_disk.py` | 修掉雷電安卓當機、開機卡死：虛擬磁碟改用同步讀寫。bot 啟動時與開雷電前自動檢查，所有模擬器共用（見下方「模擬器當機」） |
 | `sim.py` | 離線模擬器：拿錄影資料夾（如 `mon4/`）的畫面當截圖、虛擬時鐘，跑 juniu 或 bot 主迴圈，不碰雷電、不連 adb |
-| `tests/` | 離線測試（`test_recover.py`、`test_juniu.py`、`test_trigger.py`、`test_rules.py`、`test_wave_infer.py`、`test_daozhuan.py`），不碰模擬器 |
+| `tests/` | 離線測試（`test_recover.py`、`test_juniu.py`、`test_trigger.py`、`test_rules.py`、`test_wave_infer.py`、`test_layout.py`、`test_daozhuan.py`、`test_launcher.py`），不碰模擬器 |
 | `core.py` | ADB、點擊（常駐 `monkey`，2 ms）、截圖（直接擷取雷電視窗，13 ms、不漏記憶體） |
 | `vision.py`、`pips.py` | 模板比對辨識骰子種類與點數（含磁碟快取加速啟動） |
 | `launcher.py`、`啟動器.bat` | 圖形啟動器（選牌組、模式） |
@@ -46,7 +46,7 @@ python -X utf8 sim.py compare mon4  # 離線模擬：用錄影比較 juniu 與 b
 - 雷電每次 Android `screencap` 漏約 2.3 MB 記憶體 → 改擷取視窗。
 - `input tap/swipe` 每次約 300 ms → 常駐 `monkey` 後 2–75 ms。
 - 巨石觸發換位率約 50%，拖曳快慢不影響；同點數觸發不會合成。
-- boss：靠路面背景相減偵測出生、扭曲範圍；合作第 3 隻（第 15 回合）是騎士，出生約 1 秒就轉盤面，要立刻放巨石。
+- boss：靠路面背景相減偵測出生、扭曲範圍；出生就放巨石。合作的第一隻 boss 是固定 9 隻輪替（見 `boss圖鑑.md`），騎士在第 15、51、69、87…回合，出生約 1 秒就轉盤面。
 - 45 回合後每 2 回合一次雙 boss，上方顯示只剩一顆圓點。
 
 ## 模擬器當機、卡 94%（2026-12-22 找到原因）
