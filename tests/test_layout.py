@@ -94,10 +94,39 @@ def t_random_games():
     """隨機模擬整段收尾（tests/sim_layout.py）：不能有永遠卡住的局；有隊友打高小丑時要比較快。"""
     B.apply_deck("巨扭（旋律）")
     try:
-        t = [S.game(s, right=10)[0] for s in range(110)]       # 種子 19、31、61、87、92、102 以前會永遠卡住
+        t = [S.game(s, right=10)[0] for s in range(110)]       # 種子 2、31、58、87、102 以前會永遠卡住
         check("排好 10 格開始 110 局：沒有一局卡超過 30 分鐘", max(t) < 1800, str([s for s, x in enumerate(t) if x >= 1800]))
         new, old = ([S.game(s, right=13, help_gap=12.0, **k)[0] for s in range(100)] for k in ({}, dict(JOKER_HOLD_AT=99)))
         check(f"隊友會打高小丑：保留小丑平均 {sum(new) / 100:.0f} 秒排好、不保留 {sum(old) / 100:.0f} 秒", sum(new) < 0.8 * sum(old))
+    finally:
+        B.apply_deck("巨扭")
+
+
+def t_done_watch():
+    """月劍系排完自動停：有格子常被特效遮住也要停得下來；有一格是錯的就不能停。"""
+    B.apply_deck("月劍魂")
+    try:
+        good = {i: (B.WANT[i], 7, None) for i in range(15)}
+        bad = dict(good)
+        bad[6] = ("moon", 1, None)
+
+        def stop_at(board, fresh_at, secs=60.0, every=1.6):
+            w, t = B.DoneWatch(), 0.0
+            while t < secs:
+                if w.step(board(t), fresh_at(round(t / every)), 100.0 + t):
+                    return round(t, 1)
+                t += every
+            return None
+
+        every_cell = set(range(15))
+        t = stop_at(lambda t: good, lambda n: every_cell)
+        check("全部看得清楚：3 秒多就停", t is not None and B.STOP_CONFIRM <= t < B.STOP_CONFIRM + 2, str(t))
+        t = stop_at(lambda t: good, lambda n: every_cell - {n % 15, (n + 4) % 15, (n + 8) % 15})
+        check("每張圖都有 3 格被特效遮住：照樣停得下來", t is not None and t < 10, str(t))
+        check("有一格是錯的：不停", stop_at(lambda t: bad, lambda n: every_cell) is None)
+        check("錯的那格多半被遮住、偶爾才看到：不停", stop_at(lambda t: bad, lambda n: every_cell - ({6} if n % 4 else set())) is None)
+        t = stop_at(lambda t: bad if 3.0 < t < 5.0 else good, lambda n: every_cell)
+        check("中途讀錯一次：那格重新計時", t is not None and t >= 5.0 + B.STOP_CONFIRM - 0.3, str(t))
     finally:
         B.apply_deck("巨扭")
 
@@ -134,6 +163,6 @@ def t_held_guard():
 
 if __name__ == "__main__":
     for t in (t_joker_waits_for_partner, t_joker_gives_up, t_joker_early_game, t_full_of_singles, t_random_games,
-              t_misread_boulder, t_held_guard):
+              t_done_watch, t_misread_boulder, t_held_guard):
         t()
     print("全部通過")

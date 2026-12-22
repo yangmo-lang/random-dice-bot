@@ -105,7 +105,7 @@ KNIGHT_HOLD_DOTS = 3    # 上方 boss 進度圓點白了幾顆（= 再幾回合�
 IDLE_MAX = 2.0         # 一直沒事做（只剩升級）時，截圖間隔慢慢拉長到這麼久，省模擬器資源
 IDLE_MAX_BOULDER = 0.8 # 有巨石觸發的牌組：回合高時王前搖短，不能睡太久
 STOP_WHEN_DONE = False   # 版面 15 格都排對就自動停止（月劍扭／月劍魂用）
-STOP_CONFIRM = 3.0       # 要連續全對幾秒才停（避免一張誤讀就停）
+STOP_CONFIRM = 3.0       # 每格都要維持讀對幾秒才停（避免一張誤讀就停）
 DICE = ["boulder", "warp", "transfer", "joker", "sword"]  # 牌組順序 = 練習模式調色盤順序 = 底部升級鈕順序
 DECK_NAME = "巨扭"
 # ====================
@@ -909,6 +909,24 @@ def die_held(img):
         return False                        # 魔劍選主人選單也會蓋掉 SP 圖示，另外處理
     return (wave_number(img) is not None and (card_bonus(img) is not None or late_mode(img))
             or restart_practice.screen_state(img) == "practice")
+
+
+class DoneWatch:
+    """「版面排完」的判斷（STOP_WHEN_DONE）：每格從上次讀錯以來，都讀對 ≥ 2 次、維持 ≥ STOP_CONFIRM 秒。
+    只看種類，也不要求 15 格在同一張圖都讀得出來：滿版時特效多，月劍魂的錄影有六成五的畫面至少一格被遮住，
+    以前要連續幾張全部清楚才算，三次實跑都在排完後又等了 40–113 秒才停。"""
+
+    def __init__(self):
+        self.right = {}         # 格 → (讀對幾次, 從什麼時候開始)
+
+    def step(self, board, fresh, now, keep=()):
+        for i in fresh:
+            if fits(i, board[i]) or i in keep:
+                n, since = self.right.get(i, (0, now))
+                self.right[i] = (n + 1, since)
+            else:
+                self.right.pop(i, None)
+        return len(self.right) == 15 and all(n >= 2 and now - t >= STOP_CONFIRM for n, t in self.right.values())
 
 
 class HeldGuard:
@@ -2315,7 +2333,7 @@ def main():
     stable = {}            # 格 → (骰子, 連續幾張都讀到它)
     idle = 0               # 連續沒事做的輪數（拿來拉長截圖間隔）
     paused = False
-    done_since = None      # 版面全對從什麼時候開始（STOP_WHEN_DONE 用）
+    done = DoneWatch()     # 版面排完了沒（STOP_WHEN_DONE 用）
     ticks, health_at = 0, time.time()
     errors_box = ERRORS
     off = 0                # 連續幾張不是對戰畫面
@@ -2411,10 +2429,12 @@ def main():
                 lr.reset_transient()
             seen.clear()
             stable.clear()                 # 連續讀數也作廢（換場後同一格可能剛好同樣讀數）
+            done = DoneWatch()
         if sync_coop_layout(img, wb):
             print(f"盤面座標切換 → {c.ROWS_Y}", flush=True)
             seen.clear()
             stable.clear()
+            done = DoneWatch()
         tnow = time.time()
         board, fresh = merge_board_reads(clf.read_board(img), seen, stable, tnow)
         if args.dry:
@@ -2427,17 +2447,15 @@ def main():
         boss_crit = wb.boss_critical()
         if STOP_WHEN_DONE and not args.dry:
             km = kept_melodies(board)
-            full = ((not melody_needed(board) or len(km) >= KEEP_MELODY)
-                    and all(i in fresh and (fits(i, board[i]) or i in km) for i in range(15)))
-            done_since = (done_since or now) if full else None
-            if done_since and now - done_since >= STOP_CONFIRM:
-                print(time.strftime("%H:%M:%S"), f"版面排完（15/15 連續 {STOP_CONFIRM:.0f} 秒），自動停止", flush=True)
+            if done.step(board, fresh, now, km) and (not melody_needed(board) or len(km) >= KEEP_MELODY):
+                print(time.strftime("%H:%M:%S"), f"版面排完（15 格都維持 {STOP_CONFIRM:.0f} 秒以上），自動停止", flush=True)
                 break
         img, board, fresh, now = lr.step(img, clf, board, fresh, seen, stable, fired, acts, now, boss_crit,
                                          practice_sp=args.practice_sp, basic=args.basic)
         for i in fired:            # 動過的格子：舊讀數作廢，下次要重新看到才算
             seen.pop(i, None)
             stable.pop(i, None)
+            done.right.pop(i, None)
         if acts:
             print(time.strftime("%H:%M:%S"), "；".join(acts), flush=True)
         if args.seconds and time.time() - start > args.seconds:
