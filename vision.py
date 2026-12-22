@@ -110,6 +110,8 @@ def joker_star(crop):
          + s[y0, x0 + 1] * (1 - fy) * fx + s[y0 + 1, x0 + 1] * fy * fx)
     out = v < 0.55 * top
     ext = np.where(out.any(axis=1), _RAY_R[out.argmax(axis=1)], _RAY_R[-1])
+    if ext.min() < 2.0:             # 中央被白球反光蓋住（正常的圓點、星星每個方向都 ≥ 3）：量不出來。以前 7 點因此被改判成 1 點
+        return None
     return float((ext * np.cos(5 * _RAY_A)).sum() / ext.sum() * 2)
 
 

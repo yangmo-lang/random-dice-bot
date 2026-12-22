@@ -935,14 +935,17 @@ class HeldGuard:
 
     def __init__(self):
         self.since = None
+        self.said = False
 
     def holding(self, img, battle, now):
         """battle = in_battle(img)。回傳 True = 還按著，這輪跳過。"""
         if battle or not die_held(img):
-            self.since = None
+            self.since, self.said = None, False
             return False
         if self.since is None:
             self.since = now
+        if not self.said and now - self.since > 1.0:        # bot 自己拖去分解也會暗零點幾秒，不用印
+            self.said = True
             print(time.strftime("%H:%M:%S"), "有骰子被按住（手動操作中？），先不動作", flush=True)
         if self.since < 0:
             return False                    # 已經補放開過還是一樣：照離開對戰處理

@@ -3,6 +3,7 @@
 跑法：OPENBLAS_NUM_THREADS=1 python -X utf8 tests/test_layout.py
 """
 import contextlib
+import glob
 import io
 import os
 import sys
@@ -12,9 +13,12 @@ sys.path.insert(0, ROOT)
 sys.path.insert(0, os.path.join(ROOT, "tests"))
 os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")
 
+import numpy as np
+
 import bot as B
 import core as c
 import sim_layout as S
+import vision
 from sim_layout import IMG, Clock
 
 B.apply_deck("巨扭")
@@ -183,12 +187,31 @@ def t_held_guard():
         check("隔很久再按住：重新計時，15 秒後補一次放開、之後照離開對戰處理",
               again == [True] * 17 + [False] * 3 and len(ups) == 1, f"{again} {ups}")
         check("只印一次提示", buf.getvalue().count("先不動作") == 2)
+        with contextlib.redirect_stdout(io.StringIO()) as buf:
+            state["held"] = False
+            g.holding(IMG, True, 200.0)
+            state["held"] = True
+            short = [g.holding(IMG, False, 201.0 + k * 0.3) for k in range(3)]
+        check("bot 自己拖去分解、暗不到 1 秒：照樣跳過這幾輪，但不印提示", all(short) and not buf.getvalue(), buf.getvalue())
     finally:
         B.die_held, c.release = old
 
 
+def t_joker_star_covered():
+    """小丑 7 點的星星正中央被白球反光蓋住：量不出形狀就維持原判，不能改判成 1 點。"""
+    n = bad = 0
+    for f in sorted(glob.glob(os.path.join(vision.TPL_DIR, "joker_7_*.npy"))):
+        crop = np.load(f).copy()
+        if vision.joker_star(crop) is None:
+            continue
+        crop[24:27, 24:27] = 235                    # 只蓋 3x3：星星其餘部分還在，量得到顏色、但從中心往外量是 0
+        n += 1
+        bad += vision.joker_star(crop) is not None or vision.joker_pip(crop, 7) != 7
+    check(f"小丑 7 點中央反光：維持 7 點（{n} 張模板）", n >= 5 and not bad, f"{bad} 張錯")
+
+
 if __name__ == "__main__":
     for t in (t_joker_waits_for_partner, t_joker_gives_up, t_joker_early_game, t_note_help, t_full_of_singles, t_random_games,
-              t_done_watch, t_misread_boulder, t_held_guard):
+              t_done_watch, t_misread_boulder, t_held_guard, t_joker_star_covered):
         t()
     print("全部通過")
