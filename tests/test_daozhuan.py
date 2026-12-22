@@ -3,7 +3,9 @@
 
 跑法：OPENBLAS_NUM_THREADS=1 python -X utf8 tests/test_daozhuan.py
 """
+import collections
 import glob
+import inspect
 import json
 import os
 import random
@@ -48,7 +50,14 @@ def pb(text):
             for i, t in enumerate(toks)}
 
 
-CFG = D.Cfg()
+# 手算題用固定的參數（調參前的預設值），之後再調 DEFAULTS 也不會讓手算題失效；整局模擬一律用現在的 DEFAULTS
+HAND = dict(W_S=0.4, W_V0=3.0, S_CAP=14.0, W_BLK=0.6, W_BLK_M=0.2, NEED_K=3.0,
+            T_NEED=20.0, BLK_N=4.0, BLK_MAX=2.0, W_T1=2.5, W_T2=0.8, W_ET=1.5,
+            KAPPA=0.85, KAPPA_T=0.9, MU=0.8, S1=0.5, SDEC=0.6, W_NOW_NEAR=0.5,
+            W_NOW_FAR=1.0, THETA_FULL=0.05, THETA_OPEN=0.6, ALPHA_T=30.0, THETA_DEC=0.3, SAVE_FULL=2.0,
+            SAVE_FULL_DECAY=0.04, SAVE_LATE=2.0, SAVE_EARLY=5.0, LATE_SEC=20.0, OMEGA=0.5, WAIT_COST=0.02,
+            WAIT_FILL=0.4, V_REF0=4.0, STUCK_SEC=6.0, STUCK_LONG=15.0)
+CFG = D.Cfg(**HAND)
 LAY = D.partner_layout("巨扭")
 S.LAYOUT = ["W" if n == "warp" else "R" for n in LAY]      # 模擬器的隊友盤面也用我們畫面上看到的方向
 Z15 = [0] * 15
@@ -68,16 +77,18 @@ try:
 except SystemExit:
     bad = True
 check("rewind 區塊型別錯誤報錯", bad)
-check("Cfg 覆蓋預設", D.Cfg(SAVE_MIN_SHOTS=6, TRAIT=False).SAVE_MIN_SHOTS == 6 and not D.Cfg(TRAIT=False).TRAIT)
-check("Cfg 預設值 = 規格", (CFG.SEC_PER_PIP, CFG.CD, CFG.CD_TICK, CFG.CD_PER_PIP, CFG.CHARGE_MAX, CFG.SAVE_MIN_SHOTS,
-                          CFG.SAVE_PATIENCE, CFG.SILENCE_SEC, CFG.SHOT_FLY, CFG.KEEP_ASSASSIN, CFG.KEEP_TIME, CFG.DRAG_MS)
-      == (3.0, 100.0, 10.0, 1.6, 2, 4, 20.0, 0.3, 1.7, 5, 2, 80) and CFG.UPGRADE == ["timewinder", "echo"])
-for nm, trait in (("倒轉殺（有特性）", True), ("倒轉殺（無特性）", False)):
+check("Cfg 覆蓋預設", D.Cfg(SAVE_FULL=3.0, TRAIT=False).SAVE_FULL == 3.0 and not D.Cfg(TRAIT=False).TRAIT)
+cl = D.Cfg(SAVE_MIN_SHOTS=4, SAVE_PATIENCE=20.0, KEEP_ASSASSIN=5, KEEP_TIME=2, KEEP_ECHO=2, SEC_PER_PIP=3.0, SEC_PER_PIP_INIT=1.0, ENABLE_SAVE=True)
+check("已停用的舊鍵（SAVE_MIN_SHOTS、KEEP_*、SEC_PER_PIP… 舊牌組檔還可能有）讀到就忽略、不報錯", cl.TRAIT is True and not hasattr(cl, "SAVE_MIN_SHOTS"))
+check("Cfg 預設值 = 規格", (CFG.CD, CFG.CD_TICK, CFG.CD_PER_PIP, CFG.CHARGE_MAX, CFG.SILENCE_SEC, CFG.SHOT_FLY, CFG.DRAG_MS, CFG.MOVE_SEC, CFG.SAVE_GAP)
+      == (100.0, 10.0, 1.6, 2, 0.3, 1.7, 48, 0.115, 0.08) and CFG.UPGRADE == ["timewinder", "echo"]
+      and CFG.UPGRADE_PLAN == ["timewinder", "echo", "echo", "timewinder", "echo", "echo"])
+for nm, trait in (("倒轉殺（有特性）", True), ("倒轉殺（無特性）", False), ("倒轉殺（第二台）", True)):
     dk = D.load_deck(nm)
     cf = D.Cfg.from_deck(dk)
-    check(f"牌組檔 {nm}：strategy=rewind、五顆骰子順序、TRAIT={trait}",
-          dk["strategy"] == "rewind" and dk["dice"] == ["assassin", "echo", "joker", "timewinder", "metastasis"]
-          and cf.TRAIT is trait and cf.PARTNER_DECK == "巨扭")
+    check(f"牌組檔 {nm}：strategy=rewind、五顆骰子（第二台順序不同）、TRAIT={trait}、rewind 只有 TRAIT／PARTNER_DECK／UPGRADE／DRAG_MS（舊版 exe 不認得新鍵）",
+          dk["strategy"] == "rewind" and sorted(dk["dice"]) == sorted(["assassin", "echo", "joker", "timewinder", "metastasis"])
+          and cf.TRAIT is trait and set(dk["rewind"]) == {"TRAIT", "PARTNER_DECK", "UPGRADE", "DRAG_MS"} and cf.DRAG_MS == 48)
     old = (B.DICE, B.DECK_NAME, dict(B.ZH))
     B.apply_deck(nm)
     check(f"bot.apply_deck 接受 {nm}（dice、中文名）", B.DICE == dk["dice"] and B.DECK_NAME == nm
@@ -123,145 +134,77 @@ check("隊友才排好 9 格：不打小丑", D.helpful_jokers(few, LAY) == set(
 done[3] = ("joker", 7, None)
 check("小丑已經 7 點：不打", D.helpful_jokers(done, LAY) == set())
 
-# ============================================================ plan_burst ============================================================
-print("── plan_burst ──")
-need = [0] * 15
-need[0] = 5
-mv = D.plan_burst(bd("A2 A2 . . . | . . . . . | . . . . ."), set(), need, CFG)
-check("有特性：方向選到 need 最大的格（dst=第 1 格）", mv == [(1, 0, 1)])
-need = [0] * 15
-need[0] = 1
-need[1] = 3
-mv = D.plan_burst(bd("A2 A2 . . . | . . . . . | . . . . ."), set(), need, CFG)
-check("有特性：兩格都有 need 時選 need 大的", mv == [(0, 1, 1)])
-mv = D.plan_burst(bd("A2 A2 . . . | . . . . . | . . . . ."), set(), Z15, CFG)
-check("沒有任何 need 的格就不打", mv == [])
-need = [4] * 15
-mv = D.plan_burst(bd("E2 A2 . . . | . . . . . | . . . . ."), {0}, need, CFG)
-check("回音(ready)＋暗殺同點 = 2 發", len(mv) == 1 and mv[0][2] == 2 and set(mv[0][:2]) == {0, 1})
-check("回音冷卻中不能合", D.plan_burst(bd("E2 A2 . . . | . . . . . | . . . . ."), set(), need, CFG) == [])
-check("回音點數不同不能配", D.plan_burst(bd("E3 A2 . . . | . . . . . | . . . . ."), {0}, need, CFG) == [])
-check("暗殺＋暗殺 = 1 發", D.plan_burst(bd("A2 A2 . . . | . . . . . | . . . . ."), set(), need, CFG)[0][2] == 1)
-need = [1] * 15
-mv = D.plan_burst(bd("E2 A2 . . . | . . . . . | . . . . ."), {0}, need, CFG)
-check("有特性不超打：目的格只差 1 點不用回音＋暗殺（會白打 1 發）", mv == [])
-need = [3] * 15
-mv = D.plan_burst(bd("A2 A2 A2 A2 A2 | A3 A3 E3 . . | . . . . ."), {7}, need, CFG)
-cells = [x for m in mv for x in m[:2]]
-check("不重疊、結果配對最大化（5 顆 A2 → 2 對、A3A3E3 → 回音＋暗殺 2 發＋剩 1 顆）",
-      len(cells) == len(set(cells)) and D.eff_shots(mv, need) == 4)
-mv = D.plan_burst(bd("A2 A2 A2 A2 . | A3 A3 E3 . . | . . . . ."), {7}, [3] * 15, CFG)
-check("A2×4＋A3×2＋E3 → 兩對 A2（2 發）＋ 回音＋暗殺 3（2 發）= 4 發", D.eff_shots(mv, [3] * 15) == 4 and
-      len({x for m in mv for x in m[:2]}) == 2 * len(mv))
-need = [0] * 15
-need[9] = 2
-mv = D.plan_burst(bd("A1 A1 . . . | . . . . . | . . . . ."), set(), need, CFG)
-check("目的格必須有 need（只有第 2 行第 5 列要，但配對在第 1 行 → 不打）", mv == [])
-need = [0] * 15
-need[0] = 3
-mv = D.plan_burst(bd("J1 . A1 . . | A1 . . . . | . . . . ."), set(), need, CFG)
-check("小丑複製暗殺：兩顆暗殺本身打不到 need，但小丑格 need>0 → 複製成暗殺湊對", mv in ([(0, 2, 0)], [(0, 5, 0)]))
-mv = D.plan_burst(bd("J1 . . . . | A1 A1 . . . | . . . . ."), set(), [0, 0, 0, 0, 0, 2, 2, 0, 0, 0, 0, 0, 0, 0, 0], CFG)
-check("已有有效對時小丑不亂動（沒第三顆可湊）", all(m[2] > 0 for m in mv) and len(mv) == 1)
-# 無特性
-cfg_nt = D.Cfg(TRAIT=False)
-need = [0] * 15
-need[0] = 2
-b6 = bd("A2 A2 A3 A3 A4 | A4 A5 A5 . . | . . . . .")
-mv = D.plan_burst(b6, set(), need, cfg_nt)
-check("無特性：總發數不超過總 need（need 總和 2 → 最多 2 發）", sum(m[2] for m in mv) == 2)
-mv = D.plan_burst(b6, set(), [9] * 15, cfg_nt)
-check("無特性：need 夠就全部打（4 對 4 發）", sum(m[2] for m in mv) == 4)
-mv = D.plan_burst(bd("E2 A2 . . . | . . . . . | . . . . ."), {0}, [1] + [0] * 14, cfg_nt)
-check("無特性：只剩 1 發額度時不用 2 發的回音對", sum(m[2] for m in mv) <= 1)
-mv = D.plan_burst(bd("A7 A7 . . . | . . . . . | . . . . ."), set(), [3] * 15, CFG)
-check("7 點的暗殺不能合", mv == [])
-# 效能
-rng = random.Random(5)
-boards = []
-for _ in range(200):
-    kinds = [rng.choice("AAAEJTM") for _ in range(15)]
-    boards.append(bd(" ".join(k + str(rng.choice((1, 1, 2, 2, 3))) for k in kinds)))
-needs = [[rng.choice((0, 2, 4, 6)) for _ in range(15)] for _ in range(200)]
-t0 = time.perf_counter()
-for b_, n_ in zip(boards, needs):
-    D.plan_burst(b_, {i for i, d in b_.items() if d[0] == "echo"}, n_, CFG, prio=[1.0] * 15)
-ms = (time.perf_counter() - t0) / 200 * 1000
-print(f"  plan_burst 平均 {ms:.2f} ms（200 張隨機盤面）")
-check("plan_burst < 5 ms", ms < 5)
-worst = bd("A2 A2 A2 A2 A2 | A2 A2 A2 A2 A2 | A2 A2 A2 A2 A2")
-t0 = time.perf_counter()
-mv = D.plan_burst(worst, set(), [6] * 15, CFG)
-ms2 = (time.perf_counter() - t0) * 1000
-check(f"最壞情況（15 格全 A2）{ms2:.1f} ms < 20 ms、配成 7 對", ms2 < 20 and len(mv) == 7)
 
-# ============================================================ plan_save ============================================================
-print("── plan_save ──")
-need = [4] * 15
-b_ = bd("T2 T2 A2 A2 A3 | A3 A4 A4 . . | . . . . .")
-check("沒有召回次數不存", D.plan_save(b_, set(), need, 0, 0, CFG) is None)
-check("隊友全滿 7 不存", D.plan_save(b_, set(), Z15, 2, 0, CFG) is None)
-sv = D.plan_save(b_, set(), need, 1, 0, CFG, sec_per_pip=3.0)
-check("有次數＋時光對＋後續爆發夠多 → 存（V=3 對 3 發 < 4 → 不存）", sv is None)
-b_ = bd("T2 T2 A2 A2 A3 | A3 A4 A4 A5 A5 | . . . . .")
-sv = D.plan_save(b_, set(), need, 1, 0, CFG, sec_per_pip=3.0)
-check("後續爆發 4 發 → 存（V=4、時光 2 點）", sv is not None and sv[2] == 4 and sv[3] == 2 and {sv[0], sv[1]} == {0, 1})
-b_ = bd("T2 T2 A2 A2 A3 | A3 A4 A4 . . | . . . . .")
-check("門檻 4 湊不到 → 等超過 20 秒降為 2 發就存", D.plan_save(b_, set(), need, 1, 25, CFG, sec_per_pip=3.0) is not None
-      and D.plan_save(b_, set(), need, 1, 10, CFG, sec_per_pip=3.0) is None)
-b_ = bd("T1 T1 T3 T3 A2 | A2 A3 A3 A4 A4 | A5 A5 . . .")
-sv1 = D.plan_save(b_, set(), need, 1, 0, CFG, sec_per_pip=0.8)
-check("倒數不夠打完（1 點×0.8 秒 < 手數×0.15+0.4）→ 挑點數高的（3 點）", sv1 is not None and sv1[3] == 3)
-sv3 = D.plan_save(b_, set(), need, 1, 0, CFG, sec_per_pip=3.0)
-check("倒數夠 → 挑點數最低的（1 點 3 秒 ≥ 手數×0.35+1）", sv3 is not None and sv3[3] == 1)
-nd_ = [0] * 15
-nd_[0] = 4
-nd_[1] = 1
-b_ = bd("T2 T2 A2 A2 A3 | A3 A4 A4 A5 A5 | . . . . .")
-sv = D.plan_save(b_, set(), [9] + [1] + [4] * 13, 1, 0, CFG, sec_per_pip=3.0)
-check("dst 選 need 最低的格", sv is not None and sv[1] == 1 and sv[0] == 0)
-nd_ = [0] * 15
-nd_[2] = nd_[4] = 1
-check("只剩 2 點 need 時門檻自動降到 2（不要求 4 發）",
-      D.plan_save(bd("T2 T2 A2 A2 A3 | A3 . . . . | . . . . ."), set(), nd_, 1, 0, CFG, sec_per_pip=3.0) is not None)
-check("usable 沒有時光就不存", D.plan_save(b_, set(), need, 1, 0, CFG, usable={2, 3, 4}) is None)
+# ============================================================ 盤面價值函數 ============================================================
+print("── cell_values／class_value／U ──")
+Z3 = (0, 0, 0)
+nd_ = D.partner_need(pb("W1 R1 R1 W1 R7 | R1 R1 R1 R1 R1 | W1 R1 R1 R1 R1"), None, LAY)
+g_, sb_ = D.cell_values(pb("W1 R1 R1 W1 R7 | R1 R1 R1 R1 R1 | W1 R1 R1 R1 R1"), nd_, LAY)
+check("cell_values：放對且還差很多 → 2、7 點 → 0、放錯的格（第 1 行第 4 列該是巨石）= 還沒就位 → 2", g_[0] == 2 and g_[4] == 0 and g_[3] == 2 and not sb_)
+p1 = pb("W6 R1 . . . | . . . . . | . . . . .")
+n1 = D.partner_need(p1, None, LAY)
+check("cell_values：只差 1 點 → 1；空格（之後會就位）→ 2；沒有版面時空格 → 1",
+      D.cell_values(p1, n1, LAY)[0][0] == 1 and D.cell_values(p1, n1, LAY)[0][5] == 2
+      and D.cell_values(p1, D.partner_need(p1), None)[0][5] == 1)
+check("cell_values：沒有隊友盤面 → 全 2", D.cell_values(None, [0] * 15)[0] == [2] * 15)
+alld = pb("W7 R7 R7 R7 R7 | R7 R7 R7 R7 R7 | W7 R7 R7 W7 R7")
+alld[3] = ("boulder", 7, None)
+alld[13] = ("boulder", 7, None)
+alld = {i: (LAY[i], 7, None) for i in range(15)}
+g7, sb7 = D.cell_values(alld, D.partner_need(alld, None, LAY), LAY)
+check("15 格都就位而且全 7 → 全 0、待命", g7 == [0] * 15 and sb7)
+gn, _ = D.cell_values(pb("W1 R1 . . . | . . . . . | . . . . ."), [6] * 15, None, (), trait=False)
+check("無特性：還有 need → 全 2", gn == [2] * 15)
+cfg0 = CFG
+cv = lambda *a: D.class_value(*a, cfg0)
+check("class_value 手算：回音(g2)＋暗殺(g2) = max(2,2) = 2.0", abs(cv(1, (0, 0, 1), (0, 0, 1), Z3, 0) - 2.0) < 1e-9)
+check("class_value 手算：暗殺＋暗殺（g0、g2）= min(1,2) = 1.0", abs(cv(1, (1, 0, 1), Z3, Z3, 0) - 1.0) < 1e-9)
+check("class_value 手算：暗殺 g0 ×2 配不出價值（g=0 的暗殺沒用），只剩單顆 2×0.3 = 0.6", abs(cv(1, (2, 0, 0), Z3, Z3, 0) - 0.6) < 1e-9)
+check("class_value 手算：兩小丑＋一轉移 = 小丑配轉移 0.8 ＋ 剩一隻小丑單顆 0.6 = 1.4", abs(cv(1, Z3, Z3, (0, 0, 2), 1) - 1.4) < 1e-9)
+check("class_value 手算：回音＋回音不配，單顆 2×0.55 = 1.1", abs(cv(1, Z3, (0, 0, 2), Z3, 0) - 1.1) < 1e-9)
+check("class_value：7 點只剩單顆（極低價）", cv(7, (0, 0, 2), Z3, Z3, 0) < 0.06)
+V1 = D.Valuer(cfg0, 1.0)
+twp = [("timewinder", 1, 2), ("timewinder", 1, 2)]
+twd = [("timewinder", 1, 2), ("timewinder", 2, 2)]
+check("U：有同點時光對 > 沒有（差 ≈ W_T1）", V1.U(twp) - V1.U(twd) > 1.5)
+check("U：沒有同點時光對、但有回音＋同點時光 → 比單純沒有高", V1.U([("timewinder", 1, 2), ("echo", 1, 2)]) > V1.U([("timewinder", 1, 2), ("echo", 2, 2)]) + 1.0)
+check("U：g=0 的盤面暗殺沒價值（2 顆暗殺 g=0 < g=2）", V1.U([("assassin", 1, 0)] * 2) < V1.U([("assassin", 1, 2)] * 2) - 0.3)
+check("U：緊迫度低（次數 0、冷卻剛開始）時時光對值較少", D.Valuer(cfg0, 0.4).U(twp) < V1.U(twp))
+check("U：小丑可代替一顆時光湊對", V1.U(twp[:1] + [("joker", 1, 0)]) > V1.U(twp[:1] + [("joker", 2, 0)]) + 1.0)
 
-# ============================================================ plan_build ============================================================
-print("── plan_build ──")
-need = [4] * 15
-mv = D.plan_build(bd("T1 . J1 . . | . . . . . | . . . . ."), set(), need, 0, False, True, CFG)
-check("(a) 沒有時光對時小丑複製同點時光", mv is not None and mv[0] == 2 and mv[1] == 0)
-mv = D.plan_build(bd("T1 T1 J1 . . | . . . . . | . . . . ."), set(), need, 0, False, True, CFG)
-check("已有時光對就不複製時光", mv is None or mv[2] != "小丑複製時光")
-mv = D.plan_build(bd("M2 M2 A1 A1 A2 | A2 E3 E4 J2 T3 | T4 T5 E5 . ."), set(), need, 0, False, True, CFG)
-check("(b) 沒滿且 SP 夠 → 不合轉移", mv is None or "轉移" not in mv[2])
-mv = D.plan_build(bd("M2 M2 A1 A1 A2 | A2 E3 E4 J2 T3 | T4 T5 E5 E6 J6"), set(), need, 0, True, True, CFG)
-check("(b) 盤滿 → 轉移＋轉移", mv is not None and mv[2].startswith("轉移") and set(mv[:2]) == {0, 1})
-mv = D.plan_build(bd("M2 M2 A1 A1 A2 | . E3 E4 J2 T3 | T4 T5 E5 . J6"), set(), need, 0, False, False, CFG)
-check("(b) SP 不足 → 轉移＋轉移", mv is not None and mv[2].startswith("轉移"))
+# ============================================================ burst_plan ============================================================
+print("── burst_plan ──")
+nd = [4] * 15
+val, mv = D.burst_plan(bd("E2 A2 . . . | . . . . . | . . . . ."), {0}, nd, 10, CFG)
+check("回音(可用)＋暗殺 = 2 發有效", abs(val - 2.0) < 1e-9 and len(mv) == 1 and mv[0][2] == 2)
+nd1 = [0] * 15
+nd1[1] = 1
+val, mv = D.burst_plan(bd("E2 A2 . . . | . . . . . | . . . . ."), {0}, nd1, 10, CFG)
+check("超打允許：目的格只差 1 點也打 2 發，價值只算有效的 1", mv and mv[0][2] == 2 and abs(val - 1.0) < 1e-9 and mv[0][1] == 1)
+val, mv = D.burst_plan(bd("E2 A2 . . . | . . . . . | . . . . ."), set(), nd, 10, CFG)
+check("回音還在冷卻 → 不能用", mv == [] and val == 0)
+val, mv = D.burst_plan(bd("A1 A1 A2 A2 A3 | A3 . . . . | . . . . ."), set(), nd, 2, CFG)
+check("手數上限：n_moves=2 → 最多 2 手", len(mv) == 2)
+val, mv = D.burst_plan(bd("A1 A1 A2 A2 A3 | A3 . . . . | . . . . ."), set(), nd, 10, CFG)
+cells_ = [x for m in mv for x in m[:2]]
+check("三對暗殺 = 3 發、格子不重疊", abs(val - 3.0) < 1e-9 and len(set(cells_)) == len(cells_) == 6)
+val, mv = D.burst_plan(bd("E1 E1 J1 A1 . | . . . . . | . . . . ."), {0, 1}, nd, 10, CFG)
+check("兩顆回音、一顆暗殺、一顆小丑：小丑先複製暗殺（排最前面），再兩對回音＋暗殺，價值 4 發，花 3 手、格子不重疊",
+      mv and mv[0][3] == "小丑複製暗殺" and mv[0][2] == 0 and len(mv) == 3 and abs(val - 4.0) < 1e-9
+      and sum(1 for m in mv if m[2] == 2) == 2 and len({x for m in mv[1:] for x in m[:2]}) == 4)
+val, mv = D.burst_plan(bd("M1 M1 A2 A2 . | . . . . . | . . . . ."), set(), nd, 10, CFG)
+tags_ = [m[3] for m in mv]
+check("轉移＋轉移 = 1 次觸發（MU）、暗殺對 1 發；價值 = 1 + 0.8", abs(val - 1.8) < 1e-9 and "轉移合成（換 SP）" in tags_)
+val, mv = D.burst_plan(bd("T1 T1 A2 A2 . | . . . . . | . . . . ."), set(), nd, 10, CFG)
+check("爆發中絕不合時光", all(m[3] != "合時光" and {m[0], m[1]} != {0, 1} for m in mv))
+val, mv = D.burst_plan(bd("A1 A1 . . . | . . . . . | . . . . ."), set(), [0] * 15, 10, CFG)
+check("沒有任何 need：不打", mv == [] and val == 0)
 nd_ = [0] * 15
-nd_[3] = 3
-mv = D.plan_build(bd("A1 . . J1 . | . . . . . | . . . . ."), set(), nd_, 0, False, True, CFG)
-check("(c) 小丑所在格 need>0 時複製同點暗殺", mv is not None and mv[0] == 3 and mv[1] == 0)
-nd_ = [0] * 15
-mv = D.plan_build(bd("A1 . . J1 . | . . . . . | . . . . ."), set(), nd_, 0, False, True, CFG)
-check("全隊友滿 7（總 need=0）→ 不養盤", mv is None)
-b_ = bd("A1 A1 A2 A2 A3 | A3 E1 E2 M6 T3 | T4 T5 E5 E6 J6")
-mv = D.plan_build(b_, set(), need, 0, True, True, CFG)
-check("盤滿但暗殺只有 6 顆 > KEEP(5) → 合暗殺重擲、方向看 need", mv is not None and "暗殺" in mv[2])
-b_ = bd("A1 A1 A2 E1 E2 | T3 E1 E2 J3 T3 | T4 T5 E6 E5 J5")
-mv = D.plan_build(b_, {3, 4, 6, 7}, need, 0, True, True, CFG)
-check("(d) 多餘回音對（ready 的回音 4 顆 > 2）→ 合回音", mv is not None and mv[2] == "合回音重擲")
-b_ = bd("T3 T3 A1 E5 E6 | M3 E1 E2 J2 T4 | T4 T5 E5 A6 J5")
-mv = D.plan_build(b_, set(), need, 2, True, True, CFG)
-check("時光不在養盤時合（合時光 = 存檔，只由 plan_save 決定）", mv is None or mv[2] != "合時光重擲")
-mv = D.plan_build(bd("T1 T1 A1 . . | . . . . . | . . . . ."), set(), need, 0, False, True, CFG)
-check("沒滿也沒其他事 → 不動（等召喚）", mv is None)
-mv = D.plan_build(bd("A1 A2 A3 A4 A5 | A6 E1 E2 E3 J6 | M1 M2 M3 M4 T5"), set(), [4] * 9 + [0] + [4] * 5, 0, True, True, CFG)
-check("盤滿但完全沒有同點對 → None（交給分解）", mv is None)
-check("plan_decompose：先分解轉移，其次小丑", D.plan_decompose(bd("A1 A2 A3 A4 A5 | A6 E1 E2 E3 J6 | M1 M2 M3 M4 T5"), set()) in (10, 11, 12, 13))
-check("沒有召回的模擬（ENABLE_SAVE=False）時光當一般材料",
-      D.plan_build(bd("T1 T1 A2 A3 A4 | A5 A6 E1 E2 E3 | J3 M1 M2 M3 M4"), set(), need, 0, True, True, D.Cfg(ENABLE_SAVE=False)) is not None)
+nd_[0] = 5
+val, mv = D.burst_plan(bd("A2 A2 . . . | . . . . . | . . . . ."), set(), nd_, 10, CFG)
+check("有特性：方向選到 need 最大的格（dst = 第 1 格）", mv and mv[0][1] == 0 and mv[0][0] == 1)
+val, mv = D.burst_plan(bd("A2 A2 . . . | . . . . . | . . . . ."), set(), nd, 10, CFG, trait=False, h=0.5)
+check("無特性：價值乘命中率 h", abs(val - 0.5) < 1e-9)
 
 # ============================================================ 冷卻與動畫偵測（合成圖）============================================================
 print("── 回音冷卻、金色動畫（合成圖）──")
@@ -283,6 +226,97 @@ img3 = img.copy()
 img3[560:568, 200:260] = (240, 210, 60)        # 「+1.6」小字大小
 check("小字大小的金色不算動畫", not D.recall_anim(img3, [513, 573, 633]))
 
+# ============================================================ 升級等級、召回次數、7 點覆核 ============================================================
+print("── 升級等級、召回次數、7 點覆核（只用版本庫內的模板與合成圖）──")
+LV_T = np.load(os.path.join(B.BOSS_DIR, "level_labels.npy"))
+
+
+def lv_img(levels, fill=200):
+    """把等級模板（5 × 357，已減平均、除以長度）還原成灰階小圖，貼到 960×540 的 y=875:896、x=UPGRADE_X[k]+3:+20。"""
+    im = np.full((960, 540, 3), fill, np.uint8)
+    for k, lv in enumerate(levels):
+        g = LV_T[lv - 1].reshape(21, 17)
+        g = 60 + (g - g.min()) / (g.max() - g.min()) * 170
+        im[875:896, c.UPGRADE_X[k] + 3:c.UPGRADE_X[k] + 20] = g.astype(np.uint8)[:, :, None]
+    return im
+
+
+LV_WANT = {k: lv for k, lv in zip(D.KINDS, (1, 2, 3, 4, 5))}
+for lvs in ((1, 2, 3, 4, 5), (5, 4, 3, 2, 1), (3, 3, 1, 5, 2)):
+    want = dict(zip(D.KINDS, lvs))
+    im = lv_img(lvs)
+    check(f"read_levels：五顆骰子等級 {lvs} 全部讀對", D.read_levels(im, D.KINDS) == want)
+    check(f"read_levels：整張乘 0.3（按鈕變暗）仍全對 {lvs}", D.read_levels((im * 0.3).astype(np.uint8), D.KINDS) == want)
+    check(f"read_levels：整張往右移 1 像素仍全對 {lvs}", D.read_levels(np.roll(im, 1, axis=1), D.KINDS) == want)
+    check(f"read_levels：整張往下移 1 像素仍全對 {lvs}", D.read_levels(np.roll(im, 1, axis=0), D.KINDS) == want)
+check("read_levels：全白的圖回傳空字典", D.read_levels(np.full((960, 540, 3), 255, np.uint8), D.KINDS) == {})
+
+CH_T = np.load(os.path.join(B.BOSS_DIR, "charge_digits.npy"))
+
+
+def ch_img(slot, digit, dx=0, dy=0):
+    """把次數數字遮罩（20×16）貼在讀數字的位置：遮罩為真填黃、其餘填暗紅。"""
+    im = np.zeros((960, 540, 3), np.uint8)
+    cx, cy = c.UPGRADE_X[slot] - 29 + dx, 857 + dy
+    reg = np.zeros((20, 16, 3), np.uint8)
+    reg[:] = (120, 20, 20)
+    reg[CH_T[digit] > 0.5] = (250, 220, 30)
+    im[cy - 10:cy + 10, cx - 7:cx + 9] = reg
+    return im
+
+
+for dx in (0, 1):
+    for dg in (0, 1, 2):
+        got = D.read_charges(ch_img(3, dg, dx), 3)[0]
+        check(f"read_charges：數字 {dg}、按鈕位移 dx={dx}{'（回歸：升級過的按鈕停在右 1 像素，以前「0」讀不到）' if dx else ''} → 讀到 {got}", got == dg)
+check("read_charges：換按鈕（slot 0）也讀得到", D.read_charges(ch_img(0, 2), 0)[0] == 2)
+check("read_charges：全黑的圖回 (None, None)", D.read_charges(np.zeros((960, 540, 3), np.uint8), 3) == (None, None))
+
+
+def tpl(kind, pip):
+    return [np.load(f) for f in sorted(glob.glob(os.path.join(c.res_dir("templates"), f"{kind}_{pip}_*.npy")))]
+
+
+n_ok = n_all = 0
+for kind in D.KINDS:
+    t7, t1 = tpl(kind, 7), tpl(kind, 1)
+    check(f"fix_seven：{kind} 的 {len(t7)} 張 7 點模板一張都不能被改掉", t7 and all(D.fix_seven(t, (kind, 7, None)) == (kind, 7, None) for t in t7))
+    ok = sum(D.fix_seven(t, (kind, 7, None))[1] == 1 for t in t1)
+    check(f"fix_seven：{kind} 的 1 點模板假裝讀成 7，改回 1 的比例 {ok}/{len(t1)} ≥ 80%", t1 and ok / len(t1) >= 0.8)
+    n_ok, n_all = n_ok + ok, n_all + len(t1)
+    check(f"fix_seven：{kind} 讀成 1–6 點原樣回傳", all(D.fix_seven(t1[0], (kind, p, None)) == (kind, p, None) for p in range(1, 7)))
+check(f"fix_seven：五種合計 {n_ok}/{n_all} ≥ 90%", n_ok / n_all >= 0.9)
+check("fix_seven：種類是 empty／unknown 時原樣回傳", all(D.fix_seven(tpl("assassin", 1)[0], (k, 7, None)) == (k, 7, None) for k in ("empty", "unknown")))
+
+
+class FakeClf:
+    """read_board 回傳全部 empty、只有 cell 那格是 (assassin, 7)。"""
+
+    def __init__(self, cell):
+        self.cell = cell
+
+    def read_board(self, img):
+        b_ = {i: ("empty", 0, None) for i in range(15)}
+        b_[self.cell] = ("assassin", 7, None)
+        return b_
+
+
+def own_img(cell, crop):
+    im = np.zeros((960, 540, 3), np.uint8)
+    for i, x, y in c.cells():
+        if i == cell:
+            im[y - 26:y + 26, x - 26:x + 26] = crop
+    return im
+
+
+CELL_T = 7
+raw1, _ = D.read_own(FakeClf(CELL_T), own_img(CELL_T, tpl("assassin", 1)[0]))
+check("read_own：讀成 7 點的格貼 1 點模板 → 經過 fix_seven 改成 1 點", raw1[CELL_T] == ("assassin", 1, None))
+raw7, _ = D.read_own(FakeClf(CELL_T), own_img(CELL_T, tpl("assassin", 7)[0]))
+check("read_own：貼 7 點模板 → 維持 7 點", raw7[CELL_T] == ("assassin", 7, None))
+check("read_own：其他格（empty）不受影響", all(raw1[i] == ("empty", 0, None) for i in range(15) if i != CELL_T))
+
+
 # ============================================================ RecallClock ============================================================
 print("── RecallClock ──")
 clk = D.RecallClock(CFG, 0.0)
@@ -297,24 +331,39 @@ for k in range(1, 101):
     clk.update(k * 0.1, 3, False)      # 10 秒、時光點數總和 3
 check("場上時光每 10 秒 CD 再減 1.6×點數總和（10 秒：100-10-4.8）", abs(clk.cd_left - (100 - 10 - 4.8)) < 0.6)
 clk = D.RecallClock(CFG, 0.0)
+check("倒數 = 點數 + 0.5×升級次數：1 點升 0／2／4 級 = 1.0／2.0／3.0 秒、3 點升 2 級 = 4.0 秒（不是相乘）",
+      [clk.countdown(1)] == [1.0] and (clk.set_up(2), clk.countdown(1))[1] == 2.0 and (clk.set_up(4), clk.countdown(1))[1] == 3.0
+      and (clk.set_up(2), clk.countdown(3))[1] == 4.0)
+clk = D.RecallClock(CFG, 0.0)
 clk.charges = 2.0
+clk.set_up(1)
 clk.save(5.0, 2)
-check("存檔：進爆發、次數 -1、預期召回 = 存檔 + 每點秒數×點數", clk.state == "burst" and clk.charges == 1.0
-      and abs(clk.expect_at - (5.0 + CFG.SEC_PER_PIP_INIT * 2)) < 1e-9)
-clk.update(9.0, 0, True)
-check("動畫出現 → recall，並依實測 4 秒/2 點更新每點秒數 = 2.0", clk.state == "recall" and abs(clk.sec_per_pip - 2.0) < 1e-6)
+check("存檔：進爆發、次數 -1、預期召回 = 存檔 + 0.14 + 倒數（2 + 0.5）", clk.state == "burst" and clk.charges == 1.0
+      and abs(clk.expect_at - (5.0 + 0.14 + 2.5)) < 1e-9)
+clk.update(5.0 + 0.14 + 2.5 + 0.3, 0, True)
+check("動畫出現 → recall", clk.state == "recall" and clk.up == 1)
 clk.update(9.5, 0, True)
 clk.update(10.0, 0, False)
 check("動畫結束 → silence", clk.state == "silence")
 clk.update(10.0 + CFG.SILENCE_SEC / 2, 0, False)
 check("沉默中不回 build", clk.state == "silence")
 clk.update(12.2, 0, False)
-check("沉默 2 秒後回 build", clk.state == "build")
+check("沉默後回 build", clk.state == "build")
+clk = D.RecallClock(CFG, 0.0)
+clk.charges = 1.0
+clk.save(0.0, 2)           # 記的是 0 級（倒數 2 秒），實際升了 2 級（3 秒）→ 動畫在 ≈3.4 秒出現
+clk.update(3.4, 0, True)
+clk.update(4.0, 0, False)
+clk.update(6.0, 0, False)
+clk.charges = 1.0
+clk.save(10.0, 2)
+clk.update(13.4, 0, True)
+check("沒有 levels：連續 2 次實測都跟記的不同 → 採用實測值（升 2 級）", clk.up == 2 and clk.up_sure)
 clk = D.RecallClock(CFG, 0.0)
 clk.charges = 1.0
 clk.save(0.0, 1)
-clk.update(0.4, 0, True)
-check("動畫提早出現（0.4 秒）也正確進 recall，每點秒數夾在 0.8", clk.state == "recall" and clk.sec_per_pip == 0.8)
+clk.update(1.4, 0, True)
+check("實測跟記的一樣（0 級）→ 確認", clk.up == 0 and clk.up_sure)
 clk = D.RecallClock(CFG, 0.0)
 logs = []
 clk.log = logs.append
@@ -324,18 +373,26 @@ t = 10.0
 while clk.state == "burst" and t < 40:
     t += 0.1
     clk.update(t, 0, False)
-check("沒次數誤存：預設每點秒數還沒實測時，逾時 = 3.0×2+2.5 = 8.5 秒 → 回 build、次數 0、CD 剩 20 秒",
-      clk.state == "build" and clk.charges == 0 and abs(clk.cd_left - 20.0) < 0.3 and 8.4 < t - 10.0 < 8.8 and logs)
-print("  逾時秒數", round(t - 10.0, 1), "｜log：", logs[-1][:40])
+check("沒次數誤存：升級次數還沒確認時，逾時 = 0.14 + 2 + 2 + 2.5 = 6.64 秒 → 回 build、次數 0、CD 剩 20 秒",
+      clk.state == "build" and clk.charges == 0 and abs(clk.cd_left - 20.0) < 0.3 and 6.5 < t - 10.0 < 6.9 and logs)
 clk = D.RecallClock(CFG, 0.0)
 clk.charges = 1.0
-clk.measured.append(1.0)
+clk.set_up(0)
 clk.save(0.0, 2)
 t = 0.0
 while clk.state == "burst" and t < 40:
     t += 0.1
     clk.update(t, 0, False)
-check("有實測過：逾時 = 預期 + 2.5 秒", abs(t - (2.0 + 2.5)) < 0.3)
+check("升級次數確認過：逾時 = 0.14 + 倒數 2 + 2.5", abs(t - (0.14 + 2.0 + 2.5)) < 0.3)
+clk = D.RecallClock(CFG, 0.0)
+logs = []
+clk.log = logs.append
+clk.update(1.0, 0, True)
+check("不是自己的金色特效：log 說明、進 recall 等它過去", clk.state == "recall" and any("不是自己的召回" in m for m in logs))
+clk = D.RecallClock(CFG, 0.0)
+clk.sync(1, 0.5)
+check("t_next：(1-進度)×100 ÷ (1+1.6×時光點數總和/10)；次數滿 = 0",
+      abs(clk.t_next(0) - 50.0) < 1e-9 and abs(clk.t_next(5) - 50.0 / 1.8) < 1e-9 and (clk.sync(2, 1.0), clk.t_next(3))[1] == 0.0)
 
 # ============================================================ ShotLedger ============================================================
 print("── ShotLedger ──")
@@ -396,6 +453,7 @@ led = D.ShotLedger(CFG)
 led.hits, led.misses = 1, 6
 check("樣本不到 8 發不下判斷", led.trait_ok())
 
+
 # ============================================================ Brain 情境 ============================================================
 print("── Brain 情境 ──")
 logs = []
@@ -422,14 +480,16 @@ class Rig:
         self.b, self.board, self.partner = brain, dict(board), partner
         self.seen, self.stable, self.t, self.log = {}, {}, 0.0, []
 
-    def run(self, secs, anim_fn=lambda t: False, can_summon=True, ready=()):
+    def run(self, secs, anim_fn=lambda t: False, can_summon=True, ready=(), charge=(None, None), up_ok=None, apply=True):
         end = self.t + secs
         while self.t < end:
             self.t += 0.15
             bd2, fr = B.merge_board_reads(self.board, self.seen, self.stable, self.t)
             before = self.b.clock.state
-            acts_now = self.b.step(self.t, bd2, fr, self.stable, set(ready), self.partner, can_summon, anim_fn(self.t))
-            apply_acts(self.board, acts_now)
+            acts_now = self.b.step(self.t, bd2, fr, self.stable, set(ready), self.partner, can_summon, anim_fn(self.t),
+                                   up_ok=up_ok, charge=charge)
+            if apply:
+                apply_acts(self.board, acts_now)
             after = self.b.clock.state
             self.log += [(self.t, before if before == after else before + ">" + after, a) for a in acts_now]
         return self.log
@@ -440,171 +500,266 @@ PART = pb("W1 R1 R1 W1 R1 | R1 R1 R1 R1 R1 | W1 R1 R1 R1 R1")
 br = D.Brain(D.Cfg(), 0.0, layout=LAY, log=logs.append)
 br.clock.charges = 1.0
 rig = Rig(br, GOOD, PART)
-rig.run(3.0)
+rig.run(3.0, ready=(12,))
 saves = [a for _, _, a in rig.log if a[0] == "drag" and a[3] == "存檔"]
 check("好盤面＋有次數 → 存檔一次（拖時光對）", len(saves) == 1 and set(saves[0][1:3]) == {0, 1})
 check("存檔後進爆發期、並打出暗殺", br.clock.state == "burst" and any(a[0] == "drag" and a[4] > 0 for _, _, a in rig.log))
 _i = next(k for k, (_, _, a) in enumerate(rig.log) if a[0] == "drag" and a[3] == "存檔")
 burst_acts = [a for _, st_, a in rig.log[_i + 1:] if st_.endswith("burst") and a[0] != "wait"]
-check("爆發中：不召喚、不分解、不再存檔（不合時光）、只有暗殺／小丑複製／轉移",
-      burst_acts and all(a[0] == "drag" and a[3] in ("暗殺", "小丑複製暗殺", "轉移合成（換 SP）") for a in burst_acts))
+check("爆發中：不召喚、不分解、不升級、不再存檔（不合時光）、只有暗殺／小丑複製／轉移",
+      burst_acts and all(a[0] == "drag" and (a[3].startswith("小丑複製") or a[3] in ("暗殺", "轉移合成（換 SP）")) for a in burst_acts))
+check("存檔那輪：合時光 → wait(SAVE_GAP) → 整批連發", rig.log[_i + 1][2] == ("wait", CFG.SAVE_GAP))
+check("log：存檔#1 時光2點倒數 2.0 秒｜爆發 N 手：暗殺 N 發、轉移 N 次（次數剩 0）", any(m.startswith("存檔#1：時光2點、倒數 2.0 秒｜爆發") and "次數剩 0" in m for m in logs))
 # 沒次數誤存：Brain 以為有次數，但畫面一直沒有召回動畫
 br = D.Brain(D.Cfg(), 0.0, layout=LAY, log=logs.append)
 br.clock.charges = 1.0
 rig = Rig(br, GOOD, PART)
-rig.run(14.0)
+rig.run(14.0, ready=(12,))
 check("沒次數誤存：之後沒動畫 → Brain 回 build、次數歸 0、log 記下", br.clock.state == "build" and br.clock.charges == 0.0
       and any("沒有召回次數" in m for m in logs))
 check("誤存期間（爆發）絕不召喚／分解／再存檔", not any(a[0] in ("summon", "decompose") or (a[0] == "drag" and a[3] == "存檔")
                                              for _, st_, a in rig.log if st_ == "burst")
       and sum(1 for _, _, a in rig.log if a[0] == "drag" and a[3] == "存檔") == 1)
+# 拖曳一直沒反應（掉幀漏手）→ 這場改用慢的；設定本身不變，下一場重新開始
+cfg_fast = D.Cfg()
+br = D.Brain(cfg_fast, 0.0, layout=LAY, log=logs.append)
+Rig(br, GOOD, PART).run(90.0, can_summon=False, ready=(12,), charge=(0, 0.1), apply=False)
+check("拖曳常常沒反應 → 這場改用 80 毫秒，設定本身不變", (br.cfg.DRAG_MS, br.cfg.MOVE_SEC) == D.SLOW_DRAG and cfg_fast.DRAG_MS == 48)
+br = D.Brain(D.Cfg(), 0.0, layout=LAY)
+for k in range(200):
+    br._note_drag(k % 8 != 0)
+check("偶爾沒反應（每 8 手 1 次）不會改慢", br.cfg.DRAG_MS == 48)
 # 動畫提早
 br = D.Brain(D.Cfg(), 0.0, layout=LAY, log=logs.append)
 br.clock.charges = 1.0
 rig = Rig(br, GOOD, PART)
-rig.run(1.0)
+rig.run(1.0, ready=(12,))
 check("（準備）已存檔進爆發", br.clock.state == "burst")
 n0 = len(rig.log)
-t_anim = rig.t
-rig.run(1.2, anim_fn=lambda t: True)
-check("動畫提早 1 秒出現 → 進 recall、動畫中零動作", br.clock.state == "recall" and len(rig.log) == n0
-      and abs(br.clock.sec_per_pip - 0.8) < 1e-9)
+rig.run(1.2, anim_fn=lambda t: True, ready=(12,))
+check("動畫出現 → 進 recall、動畫中零動作", br.clock.state == "recall" and len(rig.log) == n0)
 rig.run(2.0)
-check("動畫結束後沉默 2 秒內零動作", len(rig.log) == n0 or br.clock.state == "build")
+check("動畫結束後沉默期零動作", len(rig.log) == n0 or br.clock.state == "build")
 rig.run(3.0)
 check("沉默結束回 build，繼續養盤", br.clock.state == "build")
-del t_anim
 
+
+def one_step(brain, board, partner, t, ready=(), charge=(None, None), can_summon=False, up_ok=None, sp=None, cost=None, levels=None, stable=None, seen=None):
+    seen, stable = (seen if seen is not None else {}), (stable if stable is not None else {})
+    for k in range(4):                      # 先讀幾張讓格子穩定
+        bd2, fr = B.merge_board_reads(board, seen, stable, t - 0.9 + 0.3 * k)
+    return brain.step(t, bd2, fr, stable, set(ready), partner, can_summon, False, up_ok=up_ok, charge=charge,
+                      sp=sp, cost=cost, levels=levels)
+
+
+# ---- 等或存 ----
+WAITB = bd("T1 T1 A1 A1 A1 | A1 A1 E1 . . | . . . . .")
+PALL = pb("R1 R1 R1 R1 R1 | R1 R1 R1 R1 R1 | R1 R1 R1 R1 R1")
+CFGW = D.Cfg(**{**HAND, "V_REF0": 40.0})
+
+
+def wait_case(charge):
+    b_ = D.Brain(CFGW, 0.0, layout=None)
+    b_.echo_seen[7] = (1, 100.0 - 29.0)          # 回音 5 秒後冷卻完
+    return one_step(b_, WAITB, PALL, 100.0, ready=(), charge=charge)
+
+
+a2 = wait_case((2, 1.0))
+a1 = wait_case((1, 0.0))
+check("次數 2：不為小利等（等 5 秒要多花一次召回的錢）→ 立刻存檔", any(a[0] == "drag" and a[3] == "存檔" for a in a2))
+check("次數 1、離下一次還很久：回音 5 秒後好、爆發價值差很多 → 等（這輪不存）", not any(a[0] == "drag" and a[3] == "存檔" for a in a1))
+low = bd("T1 T1 A1 . . | . . . . . | . . . . .")
+check("門檻：W 太低（只有 1 顆暗殺）→ 次數 2 也不存", not any(a[0] == "drag" and a[3] == "存檔" for a in
+      one_step(D.Brain(CFG, 0.0), low, PALL, 100.0, charge=(2, 1.0))))
+# 每顆都比時光值錢的情況：存檔候選含「回音＋時光」
+ET = bd("E1 T1 A1 A1 A2 | A2 A3 A3 A4 A4 | . . . . .")
+a_et = one_step(D.Brain(CFG, 0.0), ET, PALL, 100.0, ready=(0,), charge=(2, 1.0))
+check("存檔候選含（可用回音，同點時光）：只有回音＋時光一對也能存", any(a[0] == "drag" and a[3] == "存檔" and set(a[1:3]) == {0, 1} for a in a_et))
+a_et0 = one_step(D.Brain(CFG, 0.0), ET, PALL, 100.0, ready=(0,), charge=(0, 0.1))
+check("次數 0：回音＋時光不會被當成存檔（離下一次還遠時才當普通合成，這裡價值不夠就不動）",
+      not any(a[0] == "drag" and a[3] == "存檔" for a_ in (a_et0,) for a in a_))
+nosv = bd("E1 T1 . . . | . . . . . | . . . . .")
+check("次數 ≥1：時光＋時光、回音＋時光不能當普通合成（會觸發存檔）", not any(
+      a[0] == "drag" and a[3] == "合併" for a in one_step(D.Brain(CFG, 0.0), bd("T1 T1 T2 E1 . | . . . . . | . . . . ."), PALL, 100.0, ready=(3,), charge=(1, 0.0))))
+# ---- 盤滿、待命、升級 ----
+FULLB = bd("A1 A1 J3 M2 T3 | E2 J4 T5 M4 J2 | M5 J5 T6 M3 J6")
+full_acts = []
+b_ = D.Brain(CFG, 0.0, layout=LAY)
+rg = Rig(b_, FULLB, PART)
+rg.run(12.0, can_summon=False, charge=(0, 0.2), up_ok={"timewinder": False, "echo": False})
+check("盤滿、只有一對暗殺：養盤合暗殺打出去（盤滿會動，不發呆）", any(a[0] == "drag" and a[3] == "暗殺" for _, _, a in rg.log))
+STAND = {i: (LAY[i], 7, None) for i in range(15)}
+b_ = D.Brain(CFG, 0.0, layout=LAY)
+rg = Rig(b_, GOOD, STAND)
+rg.run(20.0, can_summon=True, charge=(2, 1.0))
+check("隊友全 7：待命模式不合成、不存檔（只召喚補滿和升級）", not any(a[0] in ("drag", "decompose") for _, _, a in rg.log))
+b_ = D.Brain(CFG, 0.0, layout=LAY)
+EMPTYB = dict(FULLB)
+EMPTYB[14] = ("empty", 0, None)
+acts_e = one_step(b_, EMPTYB, STAND, 50.0, can_summon=True, charge=(0, 0.2), up_ok={"timewinder": True, "echo": True})
+check("有空格、召喚鈕亮：召喚；這一輪不升級", ("summon",) in acts_e and not any(a[0] == "upgrade" for a in acts_e))
+b_ = D.Brain(CFG, 0.0, layout=LAY)
+acts_f = one_step(b_, FULLB, STAND, 50.0, can_summon=False, charge=(0, 0.2), up_ok={"timewinder": True, "echo": True})
+check("盤滿（沒有召喚）才升級，照 UPGRADE_PLAN：先升時光", ("upgrade", "timewinder") in acts_f)
+b_.ups["timewinder"] = 1
+acts_f2 = one_step(b_, FULLB, STAND, 60.0, can_summon=False, charge=(0, 0.2), up_ok={"timewinder": True, "echo": True})
+check("時光升過一級 → 下一項是回音", ("upgrade", "echo") in acts_f2)
+b_ = D.Brain(CFG, 0.0, layout=LAY)
+acts_g = one_step(b_, FULLB, STAND, 50.0, can_summon=False, charge=(0, 0.2), up_ok={"timewinder": False, "echo": True})
+check("下一項（時光）升不起：等，不跳過去升回音", not any(a[0] == "upgrade" for a in acts_g))
+b_.up_blocked = (0, 0.0)
+acts_g2 = one_step(b_, FULLB, STAND, 60.0, can_summon=False, charge=(0, 0.2), up_ok={"timewinder": False, "echo": True})
+check("同一項 UP_TIME_GIVEUP 秒都升不動、別種卻升得動 → 當作已滿、跳下一項", ("upgrade", "echo") in acts_g2)
+b_ = D.Brain(CFG, 0.0, layout=LAY)
+check("levels 有給就用它判斷已升幾級（時光已 2 級 → 下一項回音）", ("upgrade", "echo") in one_step(
+      b_, FULLB, STAND, 50.0, can_summon=False, charge=(0, 0.2), up_ok={"timewinder": True, "echo": True}, levels={"timewinder": 2, "echo": 1}))
+b_ = D.Brain(D.Cfg(UPGRADE=["echo"]), 0.0, layout=LAY)
+check("UPGRADE 不含的種類從計畫略過（只留回音）", ("upgrade", "echo") in one_step(
+      b_, FULLB, STAND, 50.0, can_summon=False, charge=(0, 0.2), up_ok={"timewinder": True, "echo": True}))
+# ---- 拖曳驗證 ----
+b_ = D.Brain(CFG, 0.0, layout=LAY, log=logs.append)
+jb = bd("J2 E2 . . . | . . . . . | . . . . .")
+acts_ = []
+b_._drag(acts_, 10.0, jb, 0, 1, "小丑複製回音", 0)
+seen_, st_ = {}, {}
+for k in range(3):
+    bd2, fr = B.merge_board_reads(jb, seen_, st_, 10.5 + 0.4 * k)
+    b_.step(10.5 + 0.4 * k, bd2, fr, st_, set(), None, False, False)
+check("小丑複製 1 秒後小丑那格還是小丑 → 沒反應、封鎖 4 秒", b_._banned(12.0, 0, 1) and not b_._banned(16.0, 0, 1))
+b_ = D.Brain(CFG, 0.0, layout=LAY, log=logs.append)
+b_._drag(acts_, 10.0, jb, 0, 1, "小丑複製回音", 0)
+jb2 = dict(jb)
+jb2[0] = ("assassin", 2, None)          # 讀數有變，但沒變成目標種類（回音）
+seen_, st_ = {}, {}
+for k in range(3):
+    bd2, fr = B.merge_board_reads(jb2, seen_, st_, 10.5 + 0.4 * k)
+    b_.step(10.5 + 0.4 * k, bd2, fr, st_, set(), None, False, False)
+check("小丑複製：讀數有變但沒變成目標種類 → 仍判失敗", b_._banned(12.0, 0, 1))
+b_ = D.Brain(CFG, 0.0, layout=LAY)
+secs = [b_._fail(0.0, 3, 4), b_._fail(1.0, 3, 4), b_._fail(2.0, 4, 3), b_._fail(3.0, 3, 4)]
+check("同一配對重複失敗：封鎖 4 → 15 → 60 秒（之後維持 60）", secs == [4.0, 15.0, 60.0, 60.0])
+b_ = D.Brain(CFG, 0.0, layout=LAY, log=logs.append)
+mb = bd("A2 A2 . . . | . . . . . | . . . . .")
+acts_ = []
+b_._drag(acts_, 10.0, mb, 0, 1, "暗殺", 1)
+b_.ban_n[(0, 1)] = 2
+mb2 = dict(mb)
+mb2[0] = ("empty", 0, None)
+seen_, st_ = {}, {}
+for k in range(3):
+    bd2, fr = B.merge_board_reads(mb2, seen_, st_, 10.5 + 0.4 * k)
+    b_.step(10.5 + 0.4 * k, bd2, fr, st_, set(), None, False, False)
+check("合成成功 → 失敗次數歸零", (0, 1) not in b_.ban_n and not b_.pend)
+# ---- 版面不符退路 ----
+b_ = D.Brain(CFG, 0.0, layout=LAY, log=logs.append)
+wrong = {i: ("boulder" if LAY[i] == "warp" else "warp", 2, None) for i in range(10)}
+wrong.update({i: ("empty", 0, None) for i in range(10, 15)})
+for k in range(40):
+    b_.step(150.0 + k, GOOD, set(range(15)), {}, set(), wrong, False, False)
+check("開局 150 秒後：隊友 ≥8 格有骰子、放對的不到一半、連續 20 秒 → 不用版面（log 一次）",
+      b_.layout_on is False and sum("版面可能不對" in m for m in logs) == 1)
+okp = {i: (LAY[i], 1, None) for i in range(10)}
+okp.update({i: ("empty", 0, None) for i in range(10, 15)})
+b_.step(200.0, GOOD, set(range(15)), {}, set(), okp, False, False)
+check("放對比例回到 ≥60% → 恢復使用版面", b_.layout_on is True)
+b_ = D.Brain(CFG, 0.0, layout=LAY)
+for k in range(40):
+    b_.step(10.0 + k, GOOD, set(range(15)), {}, set(), wrong, False, False)
+check("開局 150 秒內不啟動退路", b_.layout_on is True)
+
+
+# ============================================================ 舊迷你遊戲模擬（SP 不限）============================================================
+print("── 舊 Sim：落點驗證、隊友全 7、小丑、雜訊 ──")
+SEEDS = (1, 2, 3)
 # 落點不符自動切換（Sim：實際沒特性，Brain 以為有）
-sim = S.Sim(seed=11, trait=False, spp=2.0, partner_pips=(1, 2))
+sim = S.Sim(seed=11, trait=False, up=2, partner_pips=(1, 2))
 br, sim = S.run(lambda sm: D.Brain(D.Cfg(TRAIT=True), 0.0, layout=LAY), sim, 420.0)
 check(f"落點不符：實際沒特性 → Brain 自動改用無特性（hits={br.ledger.hits} misses={br.ledger.misses}）", br.trait is False)
-sim = S.Sim(seed=11, trait=True, spp=2.0, partner_pips=(1, 2))
+sim = S.Sim(seed=11, trait=True, up=2, partner_pips=(1, 2))
 br, sim = S.run(lambda sm: D.Brain(D.Cfg(TRAIT=True), 0.0, layout=LAY), sim, 420.0)
 check(f"實際有特性 → 維持有特性（hits={br.ledger.hits} misses={br.ledger.misses}）", br.trait is True)
-# 合併沒反應 → 封鎖
-br = D.Brain(D.Cfg(ENABLE_SAVE=False), 0.0, layout=LAY, log=logs.append)
-board3 = bd("A2 A2 . . . | . . . . . | . . . . .")
-seen, stable = {}, {}
-fired_at = None
-fires = []
-tt = 0.0
-for k in range(80):
-    tt += 0.15
-    bd2, fr = B.merge_board_reads(board3, seen, stable, tt)
-    for a in br.step(tt, bd2, fr, stable, set(), pb("W1 W1 R1 R1 R1 | R1 R1 R1 R1 R1 | R1 R1 R1 R1 R1"), False, False):
-        if a[0] == "drag":
-            fires.append(tt)
-check("拖了兩格都沒變：1 秒後判定沒反應並封鎖數秒（只重試少數次、不是每輪狂拖）", 2 <= len(fires) <= 4 and any("沒反應" in m for m in logs))
-
-# ============================================================ 迷你遊戲模擬 ============================================================
-print("── 迷你遊戲模擬（虛擬 10 分鐘）──")
-SEEDS = (1, 2, 3)
-
-
-def run_sim(seed, save=True, trait=True, pp=(3, 5), gap=0.0, secs=600.0, cfg_trait=None):
-    sim = S.Sim(seed=seed, trait=trait, spp=2.0, partner_pips=pp, recall=save, summon_gap=gap)
-    br_, sm = S.run(lambda s_: D.Brain(D.Cfg(ENABLE_SAVE=save, TRAIT=trait if cfg_trait is None else cfg_trait), 0.0, layout=LAY),
-                    sim, secs)
-    return br_, sm
-
-
-t0 = time.time()
-rs = [run_sim(sd) for sd in SEEDS]
-print(f"  （3 局 × 600 秒 用了 {time.time() - t0:.0f} 秒）")
-for sd, (br_, sm) in zip(SEEDS, rs):
-    left = sum(7 - p_[1] for p_ in sm.partner.values())
-    print(f"  有特性 seed={sd}：有效 {sm.eff} 發／打出 {sm.fired}（浪費 {sm.waste}）｜存檔 {sm.saves}｜召回 {sm.recalls}｜"
-          f"對方還差 {left} 點｜誤存 {br_.clock.n_false}")
-check("從不在爆發中合時光", all(sm.tw_merge_in_burst == 0 for _, sm in rs))
-check("從不在爆發中召喚", all(sm.summon_in_burst == 0 for _, sm in rs))
-check("從不在爆發中分解", all(sm.decomp_in_burst == 0 for _, sm in rs))
-check("動畫／沉默期間零動作", all(sm.acts_in_silence == 0 for _, sm in rs))
-check("沒有無效拖曳", all(sm.bad_moves == 0 for _, sm in rs))
-fired = sum(sm.fired for _, sm in rs)
-waste = sum(sm.waste for _, sm in rs)
-print(f"  有特性浪費率 {waste}/{fired} = {waste / max(1, fired):.1%}")
-# 只差最後一兩點、湊不到位置時會故意打在已滿的格換骰子（沒壞處）→ 只檢查「缺口還大時不浪費」
-early = []
-for sd in SEEDS:
-    sm = S.Sim(seed=sd, trait=True, spp=2.0, partner_pips=(1, 1))
-    S.run(lambda s_: D.Brain(D.Cfg(), 0.0, layout=LAY), sm, 90.0)
-    early.append((sm.eff, sm.waste))
-print("  對方全 1 點、前 90 秒（有效, 浪費）：", early)
-check("有特性：缺口還大時浪費率 < 10%", all(w <= 0.1 * (e + w) and e > 10 for e, w in early))
-check("有存檔、召回與預估一致（存檔次數 = 召回次數）", all(abs(sm.saves - sm.recalls) <= 1 for _, sm in rs))
-check("每次存檔都有召回次數（沒有誤存）", all(br_.clock.n_false == 0 for br_, _ in rs))
-total_need0 = sum(7 - p for p in [S.Sim(seed=sd, partner_pips=(3, 5)).partner[i][1] for sd in SEEDS for i in range(15)])
-left_all = sum(7 - p_[1] for _, sm in rs for p_ in sm.partner.values())
-print(f"  10 分鐘後對方盤面總共還差 {left_all} 點（起始總共差 {total_need0} 點）→ 完成 {1 - left_all / total_need0:.0%}")
-check("10 分鐘內補完 85% 以上的點數", 1 - left_all / total_need0 >= 0.85)
-
-# 對方最後全 7：拉長到 30 分鐘
-done_t = []
-for sd in SEEDS:
-    sim = S.Sim(seed=sd, trait=True, spp=2.0, partner_pips=(3, 5))
-    br_ = D.Brain(D.Cfg(), 0.0, layout=LAY)
-    seen, stable = {}, {}
-    t_done = None
-    while sim.t < 1800.0:
-        sim.advance(0.15)
-        board, fr = B.merge_board_reads(sim.board(), seen, stable, sim.t)
-        for a in br_.step(sim.t, board, fr, stable, sim.ready(), sim.partner_board(), sim.can_summon(), sim.anim(),
-                          can_decompose=sim.t >= sim.decomp_ok):
-            sim.act(a)
-        if sim.done():
-            t_done = sim.t
-            break
-    done_t.append(t_done)
-print("  補到全 7 的虛擬時間（30 分鐘內）：", [None if x is None else f"{x:.0f} 秒" for x in done_t])
-check("拉長到 30 分鐘，對方盤面最後全 7（至少 2/3 局）", sum(x is not None for x in done_t) >= 2)
-
-# 對方全 7 之後：不存檔、不合暗殺（只維持盤面）
-sim = S.Sim(seed=4, trait=True, spp=2.0, partner_pips=(7, 7))
+# 對方最後全 7：不存檔、不合暗殺（只維持盤面）
+sim = S.Sim(seed=4, trait=True, up=2, partner_pips=(7, 7))
 br_, sim = S.run(lambda s_: D.Brain(D.Cfg(), 0.0, layout=LAY), sim, 120.0)
 check("對方全 7：不存檔、不合暗殺（0 發、0 次存檔），盤面補滿", sim.fired == 0 and sim.saves == 0 and
       all(d is not None for d in sim.own.values()))
-
-# 有召回 vs 關掉存檔
 print("── 隊友只差一顆小丑 ──")
 t7 = []
 for seed in range(1, 13):
     cell = seed * 7 % 15
-    sim = S.Sim(seed=seed, trait=True, spp=3.0, partner_pips=(7, 7), charges0=2)
+    sim = S.Sim(seed=seed, trait=True, up=4, partner_pips=(7, 7), charges0=2)
     sim.partner[cell] = ["joker", 1]
     S.run(lambda sm: D.Brain(D.Cfg(TRAIT=True), 0.0, layout=LAY), sim, 300.0)
     t7.append(sim.partner[cell][1])
 check(f"其他 14 格都 7 點、最後一格是 1 點小丑：300 秒內多半打得到 7 點（{t7.count(7)}/12 局）", t7.count(7) >= 9)
-print("── 有召回 vs 關掉存檔 ──")
-rows = []
-for gap in (0.0, 8.0):
-    a_ = [run_sim(sd, True, pp=(1, 4), gap=gap)[1].eff for sd in SEEDS]
-    b_ = [run_sim(sd, False, pp=(1, 4), gap=gap)[1].eff for sd in SEEDS]
-    ratio = statistics.mean(a_) / max(1.0, statistics.mean(b_))
-    rows.append((gap, statistics.mean(a_), statistics.mean(b_), ratio))
-    label_ = "SP 不限" if gap == 0 else f"每 {gap:.0f} 秒才能召喚 1 顆"
-    print(f"  {label_}：有召回有效 {statistics.mean(a_):.1f} 發｜關掉存檔（時光當一般材料、無召回）{statistics.mean(b_):.1f} 發｜倍率 {ratio:.2f}")
-check("SP 受限時（每 8 秒召喚 1 顆）有召回 ≥ 1.2 倍", rows[1][3] >= 1.2)
-nosave_strict = [run_sim(sd, False, pp=(1, 4))[1] for sd in SEEDS[:1]]
-check("關掉存檔時不會開始任何召回", all(sm.saves == 0 for sm in nosave_strict))
-
-# 無特性
-print("── 無特性模擬 ──")
-sim_nt = []
-for sd in SEEDS:
-    br_, sm = run_sim(sd, True, trait=False, pp=(2, 4))
-    sim_nt.append(sm)
-    left = sum(7 - p_[1] for p_ in sm.partner.values())
-    print(f"  無特性 seed={sd}：有效 {sm.eff}／打出 {sm.fired}（浪費 {sm.waste}）｜存檔 {sm.saves}｜還差 {left} 點")
-check("無特性：爆發中也不召喚／不合時光", all(sm.summon_in_burst == 0 and sm.tw_merge_in_burst == 0 and sm.acts_in_silence == 0 for sm in sim_nt))
-check("無特性：打出的發數不超過需求太多（總打出 ≤ 起始總需求 × 4；隨機落點、最後幾點只能碰運氣）", all(sm.fired <= 4 * sum(7 - p_[1] for p_ in S.Sim(seed=sd, partner_pips=(2, 4)).partner.values())
-                                                      for sd, sm in zip(SEEDS, sim_nt)))
-
 # 讀數雜訊（有些格 unknown）：不誤動
-sim = S.Sim(seed=2, trait=True, spp=2.0, partner_pips=(3, 5))
+sim = S.Sim(seed=2, trait=True, up=2, partner_pips=(3, 5))
 br_, sim = S.run(lambda s_: D.Brain(D.Cfg(), 0.0, layout=LAY), sim, 300.0, noise=0.08)
 check(f"8% 的格每輪讀不到：仍零違規（有效 {sim.eff}）", sim.tw_merge_in_burst == 0 and sim.summon_in_burst == 0
       and sim.acts_in_silence == 0 and sim.bad_moves == 0)
+
+# ============================================================ CoopSim（照 2026-12-22 實戰校正）============================================================
+print("── CoopSim 回歸（6 個種子 × 12 分鐘）──")
+COOP_SEEDS = (1, 2, 3, 4, 5, 6)
+OLD_GAP = 3.3485           # 改前程式（HEAD 6f2c33a，拖曳 80 ms）在這 6 個種子的 avg_gap 平均（2026-12-22 用 tests/sim_rewind.py 量）
+
+
+ORDER = collections.Counter()
+
+def coop(seed, cfg=None, trait=True, **kw):
+    sim = S.CoopSim(seed=seed, trait=trait, **kw)
+    t0_ = time.perf_counter()
+
+    def factory(s_):
+        b = D.Brain(cfg or D.Cfg(TRAIT=trait), 0.0, layout=LAY)
+        step = b.step
+
+        def watched(*a, **k):                                # 召喚後太快拖，遊戲可能不理 → 召喚一定排在最後，存檔那輪不召喚
+            acts = step(*a, **k)
+            kinds = [x[0] for x in acts]
+            ORDER["輪"] += "summon" in kinds and "drag" in kinds
+            ORDER["錯"] += "summon" in kinds and (kinds[-1] != "summon" or any(x[0] == "drag" and x[3] == "存檔" for x in acts))
+            return acts
+        watched.__signature__ = inspect.signature(step)      # run_coop 會看 step 收哪些參數
+        b.step = watched
+        return b
+    br_, sim = S.run_coop(factory, sim, 720.0, noise=True)
+    return br_, sim, time.perf_counter() - t0_
+
+
+runs = [coop(sd) for sd in COOP_SEEDS]
+gaps = [sm.stats()["avg_gap"] for _, sm, _ in runs]
+print(f"  新程式 avg_gap 平均 {statistics.mean(gaps):.3f}（各局 {[round(g_, 2) for g_ in gaps]}）｜改前 {OLD_GAP:.3f}｜比例 {statistics.mean(gaps) / OLD_GAP:.1%}")
+check("avg_gap 平均 ≤ 改前基準的 85%", statistics.mean(gaps) <= 0.85 * OLD_GAP)
+check("倒數中召喚＝0、倒數中合時光＝0、沉默中動作＝0、沒有無效拖曳",
+      all(sm.summon_in_burst == 0 and sm.tw_merge_in_burst == 0 and sm.acts_in_silence == 0 and sm.bad_moves == 0 for _, sm, _ in runs))
+check("沒有誤存（每次存檔都有召回次數）", all(br_.clock.n_false == 0 for br_, _, _ in runs))
+steps_t = []
+for sd in (1, 2):
+    sim = S.CoopSim(seed=sd)
+    brn = D.Brain(D.Cfg(), 0.0, layout=LAY)
+    orig_step, acc = brn.step, [0, 0.0]
+
+    def timed(*a, _o=orig_step, _acc=acc, **k):
+        t1 = time.perf_counter()
+        r_ = _o(*a, **k)
+        _acc[0] += 1
+        _acc[1] += time.perf_counter() - t1
+        return r_
+    brn.step = timed
+    S.run_coop(lambda s_: brn, sim, 360.0)
+    steps_t.append(acc[1] / acc[0] * 1000)
+print(f"  step 平均 {statistics.mean(steps_t):.2f} ms")
+check("step 平均 < 15 ms", statistics.mean(steps_t) < 15.0)
+nt = [coop(sd, trait=False) for sd in COOP_SEEDS[:3]]
+print(f"  無特性 avg_gap 平均 {statistics.mean(sm.stats()['avg_gap'] for _, sm, _ in nt):.3f}")
+check("無特性：零違規", all(sm.summon_in_burst == 0 and sm.tw_merge_in_burst == 0 and sm.acts_in_silence == 0 for _, sm, _ in nt))
+
+hk = [coop(sd, cd_per_pip=2.5) for sd in (1, 21)]          # 時光階級較高的帳號；這兩局在修之前各誤存 2 次
+check("時光階級較高（冷卻縮得更快）：次數 0 合時光不會剛好觸發存檔",
+      all(br_.clock.n_false == 0 and sm.summon_in_burst == 0 and sm.tw_merge_in_burst == 0 and sm.acts_in_silence == 0 for br_, sm, _ in hk))
+
+check(f"召喚一定排在拖曳之後，存檔那輪不召喚（同一輪又拖又召喚 {ORDER['輪']} 次）", ORDER["輪"] > 20 and ORDER["錯"] == 0)
 
 # ============================================================ mon4 上方盤面 ============================================================
 print("── mon4 上方盤面辨識／金色動畫 ──")

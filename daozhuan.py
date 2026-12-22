@@ -13,8 +13,8 @@
 - 時光＋時光（同點、有召回次數）→ 把「合併後的盤面」存檔，倒數後盤面還原：存檔後的爆發期內合掉的骰子都會回來，
   對方被 +1 的點數保留 → 白賺。所以平時養盤面、等到爆發一次能打很多發才存檔。
 
-結構：決策全是純函式／純類別（不呼叫 adb、不讀畫面）：target_need、plan_burst、plan_save、plan_build、RecallClock、
-ShotLedger、Brain；主迴圈 main() 只負責讀圖與執行動作。重用 bot.py 的盤面合併（merge_board_reads／is_stable）、
+結構：決策全是純函式／純類別（不呼叫 adb、不讀畫面）：target_need、cell_values、盤面價值函數（class_value／Valuer／Eval）、
+burst_plan、RecallClock、ShotLedger、Brain；主迴圈 main() 只負責讀圖與執行動作。重用 bot.py 的盤面合併（merge_board_reads／is_stable）、
 core 的點擊與截圖、vision 的辨識、recover 的斷線恢復與 blackbox 的事故存證。
 """
 import os as _os
@@ -43,62 +43,97 @@ KINDS = ("assassin", "echo", "joker", "timewinder", "metastasis")
 ZHK = {"assassin": "暗殺", "echo": "回音", "joker": "小丑", "timewinder": "時光", "metastasis": "轉移"}
 PARTNER_ROWS = [177, 237, 297]      # 合作畫面上方隊友盤面每一行的中心 y（x 跟自己的盤面一樣）
 PIP_MAX = 7
+SLOW_DRAG = (80, 0.15)              # 拖曳常常沒反應時，這場改用的 (DRAG_MS, MOVE_SEC)：2026-12-22 以前一直用的速度
 JOKER_HELP_AT = 10                  # 隊友放對幾格以後，才幫忙把錯位的小丑打到 7 點（見 helpful_jokers）
 
-# 預設參數；牌組檔的 "rewind": {...} 區塊可以覆蓋（沒列在這裡的鍵會報錯）
+# 預設參數；牌組檔的 "rewind": {...} 區塊可以覆蓋（沒列在這裡、也不在 LEGACY_KEYS 的鍵會報錯）
 DEFAULTS = dict(
     TRAIT=True,               # 暗殺有「目標瞄準」特性（落點 = 合併目的格的對應格）
-    PARTNER_DECK="巨扭",       # 隊友牌組：用它的 dice 篩模板、用它的 layout 判斷哪些骰子放對位置
-    SEC_PER_PIP=3.0,          # 時光召回倒數：每點幾秒（滿級約 3 秒，未強化約 1 秒）
-    SEC_PER_PIP_INIT=1.0,     # 啟動時先假設的每點秒數（保守）；之後用實測「存檔 → 金色動畫」的秒數自動更新
+    PARTNER_DECK="巨扭",        # 隊友牌組：用它的 dice 篩模板、用它的 layout 判斷哪些骰子放對位置
     CD=100.0,                 # 召回次數冷卻
     CD_TICK=10.0,             # 場上時光每幾秒讓冷卻再縮短一次
-    CD_PER_PIP=1.6,           # 每次縮短 = 1.6 × 場上時光點數總和
+    CD_PER_PIP=1.6,           # 每次縮短 = 1.6 × 場上時光點數總和（跟時光階級有關：12 階 1.6，第一台那顆 2.5）
+    CD_PER_PIP_MAX=3.0,       # 判斷「現在合時光會不會剛好觸發存檔」用的保守值：不管哪個階級都不會誤存
     CHARGE_MAX=2,             # 最多疊幾次
-    SAVE_MIN_SHOTS=4,         # 存檔門檻：存檔後盤面預估一輪爆發至少要有幾發有效
-    SAVE_PATIENCE=20.0,       # 有次數卻湊不到門檻，等超過這麼久就降為 2 發
-    SILENCE_SEC=0.3,          # 金色動畫／鎖鏈消失後再等幾秒（實測鎖鏈本身就是沉默期，整段都有金色）
     SHOT_FLY=1.7,             # 暗殺飛行時間（飛行中的發數要從目標需求扣掉）
-    KEEP_ASSASSIN=5,          # 盤滿時暗殺超過這個數才拿去重擲
-    KEEP_TIME=2,              # 時光不超過這個數就不當材料
-    KEEP_ECHO=2,              # 盤滿時回音超過這個數才合回音對重擲
-    UPGRADE=["timewinder", "echo"],   # 升級順序（骰子種類名）
-    DRAG_MS=80,               # 拖曳毫秒
-    ENABLE_SAVE=True,         # False = 不用時光存檔（模擬比較用：平時有暗殺對就直接打）
-    MOVE_SEC=0.15,            # 估計每一手合併要幾秒（拖曳 80 ms ＋ 放開等待；存檔後整批連發、不重讀圖）
+    ECHO_CD=34.0,             # 回音冷卻（每升一級 −3 秒）
+    UPGRADE=["timewinder", "echo"],# 允許升級的骰子種類（不在裡面的會從 UPGRADE_PLAN 略過）
+    UPGRADE_PLAN=["timewinder", "echo", "echo", "timewinder", "echo", "echo"],# 升級順序（每項 = 升一次）
+    UP_TIME_GIVEUP=40.0,      # 同一項升級這麼久都升不動、別種卻升得動 → 當作已滿、跳下一項
+    DRAG_MS=48,               # 拖曳毫秒（2026-12-22 實測：48 ms＋放開後 0.04 秒，每手 0.113 秒、連續 6 手全成；放開只等 0.025 秒會漏手）
+    MOVE_SEC=0.115,           # 估計每一手合併要幾秒（拖曳 48 ms ＋ 放開等待；存檔後整批連發、不重讀圖）
     SAVE_GAP=0.08,            # 合時光後等幾秒才開始連發（讓存檔先成立）
-    UP_TIME_LEVELS=4,         # 時光升幾次到 MAX（每級每點 +0.5 秒，1 → 3 秒）；升滿前不升別的
-    UP_TIME_GIVEUP=40.0,      # 時光這麼久都升不動、別顆卻升得動 → 當它已經 MAX（中途開跑）
-    BAN_SEC=4.0,              # 合併沒反應（被沉默？）封鎖該配對幾秒
+    BURST_MARGIN=0.05,        # 預期召回前這麼久就不再開新的合併（2026-12-22 實測：真正的召回比公式再晚 0.12–0.21 秒）
     STABLE_N=2,               # 合併前兩格要連續幾張讀到同一顆
     STABLE_SEC=0.25,          # 且持續幾秒
-    UPGRADE_EVERY=5.0,        # 平時幾秒試一次升級
     ANIM_TIMEOUT=2.5,         # 存檔後超過「預期召回 + 這麼久」都沒金色動畫 → 判定其實沒有次數
-    BURST_CUTOFF=0.4,         # 預期召回前這麼久就不再開新的合併
+    SILENCE_SEC=0.3,          # 金色動畫／鎖鏈消失後再等幾秒（鎖鏈本身就是沉默期，整段都有金色）
     PARTNER_EVERY=0.3,        # 讀隊友盤面的最短間隔（秒）
     TRAIT_MIN_SAMPLES=8,      # 驗證特性：至少幾發有效樣本才下判斷
     TRAIT_MIN_RATE=0.3,       # 命中率低於這個就判定沒有特性
     REFILL_WINDOW=40.0,       # 用最近幾秒（有空格的時間）量「補一顆骰子要幾秒」
     REFILL_DEFAULT=4.0,       # 還沒量到之前先假設的補骰秒數
-    REFILL_CHEAP=2.5,         # 補一顆不到這麼久 = SP 充足：有暗殺對就直接打，不等召回
-    SAVE_GAIN=8.0,            # 存檔划算門檻（秒）：有效發數 × 補骰秒數 ≥ 這個才存（召回要沉默幾秒，SP 充足時反而慢）
-    HOARD_MAX=9999.0,         # 有次數卻一直湊不到能存的盤面，等超過這麼久就先打
-    CLOG_TIME=4,              # 時光塞到這麼多顆就存檔順便清掉
-    MULTI_MOVES=3,            # SP 充足時一輪最多幾手養盤合併
-    STUCK_CHEAP=0.6,          # 盤滿沒事做多久就解卡（SP 充足時）
-    STUCK_SEC=8.0,            # 盤滿沒事做多久就解卡（SP 不足時：等回音冷卻、等召回次數）
     ENABLE_DECOMPOSE=True,    # 盤滿又完全沒事可做時，分解價值最低的骰子（爆發中絕不分解）
     DECOMPOSE_COOLDOWN=60.0,  # 分解冷卻
+    JOKER_COPY_WAIT=0.0,      # 小丑複製後要等幾秒才能合（2026-12-22 實測：約 0.1 秒後就能合，下一手本來就晚這麼久）
+    LAYOUT_AFTER=150.0,       # 開局這麼久之後才檢查「版面對不上」
+    LAYOUT_BAD_SEC=20.0,      # 放對的不到一半連續這麼久 → 不用版面
+    # ---- 盤面價值函數（以下到最後的數字是 2026-12-22 用 tests/sim_rewind.py 的 CoopSim 自動調出來的，改了要重跑模擬比較）----
+    W_S=0.36,                 # 場上每 1 點時光的價值（時光點數總和）
+    W_V0=1.9,                 # 時光價值 = W_S × 時光點數 × (W_V0 + 囤貨發數)/(W_V0 + 6)：囤貨少時多存也打不出東西
+    S_CAP=15.0,               # 時光點數總和超過這個就不再加值（時光對供不上那麼快的次數）
+    W_BLK=0.87,               # 時光壓在「隊友還缺點」的格：那格永遠打不到，扣分（缺的格越少扣越重）
+    W_BLK_M=0.17,             # 轉移壓在缺點格（很快會合掉，扣得少）
+    T_NEED=26.0,              # 未來總需求（還沒就位的格算 5）低於這個，時光價值按比例降：剩沒幾發，多幾次召回也沒用
+    BLK_N=4.4,                # 壓格扣分 × BLK_N ÷ 缺點格數（上限 BLK_MAX）
+    BLK_MAX=1.9,
+    NEED_K=5.6,               # 快收尾時：立刻打的價值至少 NEED_K ÷ 剩餘總需求
+    W_T1=2.0,                 # 湊出第 1 對同點時光（可存檔）的價值
+    W_T2=0.67,                # 第 2 對
+    W_ET=1.1,                 # 沒有時光對、但有「回音＋同點時光」可存檔的價值
+    KAPPA=0.72,               # 小丑複製回音（要冷卻）的折扣
+    KAPPA_T=0.74,             # 小丑當一顆時光湊對的折扣
+    MU=0.2,                   # 一次轉移觸發（換 SP）的價值
+    S1=0.38,                  # 沒配到的單顆 1 點骰子的價值
+    SDEC=0.47,                # 點數每高 1 點，單顆價值乘這個
+    W_NOW_NEAR=0.25,          # 立刻打出 1 發有效的價值（有召回次數時：反正等不到更好）
+    W_NOW_FAR=0.69,           # 沒次數、離下一次很久時
+    W_NOW_SPAN=45.0,          # 離下一次這麼多秒以上就用 W_NOW_FAR
+    THETA_FULL=0.015,         # 盤滿時，養盤一手 gain 超過這個才做
+    THETA_OPEN=0.41,          # 盤沒滿時的門檻
+    THETA_DEC=0.17,           # 分解的門檻
+    ALPHA_T=18.0,             # 補骰折扣：預計補得到的時間 / 這個
+    MULTI_MOVES=3,            # 一輪最多幾手互不重疊的養盤合併
+    # ---- 存檔 ----
+    SAVE_FULL=2.8,            # 次數滿 2：爆發價值 W ≥ 這個就存
+    SAVE_FULL_DECAY=0.024,    # 次數滿後每多等 1 秒，門檻降這麼多
+    SAVE_FULL_MIN=1.0,        # 門檻最低
+    SAVE_LATE=1.0,            # 次數 1 而且快好第 2 次時的門檻
+    SAVE_EARLY=5.0,           # 次數 1、離第 2 次還很久時的門檻
+    SAVE_EARLY_FRAC=0.85,     # 或 W ≥ 這個比例 × 回音全可用時的 W
+    LATE_SEC=21.0,            # 離下一次次數 +1 不到這麼久 = 快好
+    OMEGA=0.62,               # 存檔候選的「永久損失」（拿掉那兩顆本身的價值）權重
+    V_REF0=3.8,               # 最近存檔 W 的平均（初值）
+    WAIT_COST=0.0072,         # 每等 1 秒的成本
+    WAIT_FILL=0.46,           # 等待期間補骰的價值係數
+    STUCK_SEC=11.0,           # 盤滿沒事做多久就解死結
+    STUCK_LONG=13.0,          # 次數 0、等召回時，多久才解死結
 )
+
+# 舊版 Cfg 的鍵：牌組檔還可能有，讀到就忽略（舊版 exe 讀到不認得的鍵會停掉，所以牌組檔不能加新鍵）
+LEGACY_KEYS = frozenset("""SEC_PER_PIP SEC_PER_PIP_INIT SAVE_MIN_SHOTS SAVE_PATIENCE KEEP_ASSASSIN KEEP_TIME KEEP_ECHO ENABLE_SAVE
+UP_TIME_LEVELS BAN_SEC UPGRADE_EVERY BURST_CUTOFF REFILL_CHEAP SAVE_GAIN HOARD_MAX CLOG_TIME STUCK_CHEAP""".split())
 
 
 class Cfg:
-    """本玩法參數。Cfg() = 預設；Cfg(TRAIT=False) 覆蓋；Cfg.from_deck(deck) 讀牌組檔的 "rewind" 區塊（未知鍵報錯）。"""
+    """本玩法參數。Cfg() = 預設；Cfg(TRAIT=False) 覆蓋；Cfg.from_deck(deck) 讀牌組檔的 "rewind" 區塊（舊鍵忽略、未知鍵報錯）。"""
 
     def __init__(self, **kw):
         for k, v in DEFAULTS.items():
             setattr(self, k, copy.deepcopy(v))
         for k, v in kw.items():
+            if k in LEGACY_KEYS:
+                continue
             if k not in DEFAULTS:
                 raise SystemExit(f"牌組設定檔 rewind 區塊有不認得的設定：{k}")
             d = DEFAULTS[k]
@@ -181,19 +216,92 @@ def read_charges(img, slot):
     t = _CHARGE_T[0]
     if t is None:
         return None, None
-    cx, cy = c.UPGRADE_X[slot] - 29, 857
-    u = np.asarray(img)[cy - 10:cy + 10, cx - 7:cx + 9, :3].astype(np.int16)
-    m = ((u[:, :, 0] > 200) & (u[:, :, 1] > 170) & (u[:, :, 2] < 90)).astype(np.float32)
-    d = np.abs(t - m).sum(axis=(1, 2))
-    k = int(d.argmin())
-    if d[k] > 25:
+    a, best = np.asarray(img), None
+    for dy in (0, -1, 1):            # 升級過的按鈕會一直停在往右 1 像素的位置（2026-12-22：沒對準時「0」讀不到，次數 0 還去存檔）
+        for dx in (0, 1, -1):
+            cx, cy = c.UPGRADE_X[slot] - 29 + dx, 857 + dy
+            u = a[cy - 10:cy + 10, cx - 7:cx + 9, :3].astype(np.int16)
+            m = ((u[:, :, 0] > 200) & (u[:, :, 1] > 170) & (u[:, :, 2] < 90)).astype(np.float32)
+            d = np.abs(t - m).sum(axis=(1, 2))
+            k = int(d.argmin())
+            if best is None or d[k] < best[0]:
+                best = (float(d[k]), k, cx, cy)
+    d, k, cx, cy = best
+    if d > 25:
         return None, None
     red = 0
     for j in range(36):              # 數字外圍一圈取樣：紅＝已冷卻的部分
         th = np.deg2rad(j * 10 + 5)
-        px = np.asarray(img)[int(round(cy - 9.5 * np.cos(th))), int(round(cx + 9.5 * np.sin(th))), :3].astype(int)
+        px = a[int(round(cy - 9.5 * np.cos(th))), int(round(cx + 9.5 * np.sin(th))), :3].astype(int)
         red += px[0] > 150 and px[1] < 90 and px[2] < 90
     return k, red / 36.0
+
+
+_LEVEL_T = []
+LEVEL_MIN, LEVEL_LEAD = 0.6, 0.15   # 79 個樣本最低 0.66、領先第二名至少 0.23；被倒數字蓋住的最高 0.44
+
+
+def _level_feat(img, x, dy=0, dx=0):
+    a = np.asarray(img)[875 + dy:896 + dy, x + 3 + dx:x + 20 + dx, :3].astype(np.float32).min(axis=2)
+    a = a - a.mean()
+    return (a / (np.sqrt((a * a).sum()) + 1e-6)).ravel()
+
+
+def read_levels(img, dice):
+    """讀底部升級鈕的等級：{骰子種類: 1–5}（5 = MAX），認不出的不放。
+    比「LV.N」最後一個字，先減平均再比 → SP 不夠、鈕變暗也讀得到。倒數秒數要靠時光等級算，自己數點了幾次會因為沒點成而數錯。"""
+    if not _LEVEL_T:
+        p = os.path.join(B.BOSS_DIR, "level_labels.npy")
+        _LEVEL_T.append(np.load(p) if os.path.exists(p) else None)
+    t, out = _LEVEL_T[0], {}
+    if t is None:
+        return out
+    for k, name in enumerate(dice):
+        x = c.UPGRADE_X[k]
+        s = np.max([t @ _level_feat(img, x, dy, dx) for dy in (-1, 0, 1) for dx in (-1, 0, 1)], axis=0)
+        o = np.argsort(-s)
+        if s[o[0]] >= LEVEL_MIN and s[o[0]] - s[o[1]] >= LEVEL_LEAD:
+            out[name] = int(o[0]) + 1
+    return out
+
+
+_ANG = np.deg2rad(np.arange(0, 360, 6))        # 從骰面中心往 60 個方向量圖案伸多遠
+_RAY = np.arange(0, 10.01, 0.25)
+_RAY_DY, _RAY_DX = -np.outer(np.cos(_ANG), _RAY), np.outer(np.sin(_ANG), _RAY)
+_RAD = np.hypot(*(np.mgrid[0:28, 0:28] - 13.5))
+STAR_FLAT, STAR_R = 0.03, 6.5       # 沒有尖角、又沒伸太遠 = 圓點；150 張真 7 點沒有一張這樣（被泡泡蓋住的平均半徑都 ≥ 7.3）
+
+
+def center_shape(crop):
+    """骰面中央的暗色圖案：(五角星成分, 平均半徑)；對比太低回 None。星星約 0.14–0.23，圓點約 0。
+    用最暗的色頻、不看顏色：時光、回音的點又暗又不鮮豔，小丑用的彩度量法（vision.joker_star）量不到。"""
+    x = np.asarray(crop)[12:40, 12:40, :3].astype(np.float32).min(axis=2)
+    lo, hi = float(np.median(x[11:16, 11:16])), float(np.percentile(x[(_RAD > 7.5) & (_RAD < 12.5)], 75))
+    if hi - lo < 35:
+        return None
+    v = np.clip((x - lo) / (hi - lo), 0, 1)
+    yy, xx = np.nonzero((v < 0.5) & (_RAD < 5.0))
+    if len(yy) < 15:
+        return None
+    y, x_ = float(yy.mean()) + _RAY_DY, float(xx.mean()) + _RAY_DX
+    y0, x0 = np.clip(np.floor(y).astype(int), 0, 26), np.clip(np.floor(x_).astype(int), 0, 26)
+    fy, fx = y - y0, x_ - x0
+    w = (v[y0, x0] * (1 - fy) * (1 - fx) + v[y0 + 1, x0] * fy * (1 - fx)
+         + v[y0, x0 + 1] * (1 - fy) * fx + v[y0 + 1, x0 + 1] * fy * fx)
+    out = w >= 0.5
+    ext = np.where(out.any(axis=1), _RAY[out.argmax(axis=1)], _RAY[-1])
+    if ext.sum() <= 0:                  # 正中央剛好是反光：量不出來
+        return None
+    return float((ext * np.cos(5 * _ANG)).sum() / ext.sum() * 2), float(ext.mean())
+
+
+def fix_seven(crop, d):
+    """讀成 7 點、中央卻是圓點 → 其實是 1 點。骰子攻擊時圓點會放大一下，那幾張常被讀成 7
+    （2026-12-22 練習連續錄影：約 2–4% 的畫面），害「連續兩張讀到同一顆」中斷、能合的對子漏掉。"""
+    if d[1] != PIP_MAX or d[0] not in KINDS:
+        return d
+    s = center_shape(crop)
+    return (d[0], 1, d[2]) if s is not None and s[0] < STAR_FLAT and s[1] <= STAR_R else d
 
 
 def read_rows(clf, img, rows):
@@ -211,6 +319,8 @@ def read_own(clf, img):
     raw = clf.read_board(img)
     ready = {}
     for i, x, y in c.cells():
+        if raw[i][1] == PIP_MAX:
+            raw[i] = fix_seven(c.crop_cell(img, x, y), raw[i])
         if raw[i][0] == "echo":
             ready[i] = not echo_cooling(c.crop_cell(img, x, y))
     return raw, ready
@@ -316,29 +426,6 @@ def target_prio(partner, layout=None):
         out.append(w)
     return out
 
-
-def _eff(shots, dst_need):
-    return min(shots, dst_need)
-
-
-def _pair_edge(board, a, b, need, prio, trait):
-    """a、b 兩顆（暗殺／已就緒回音）合併的最佳方向。回傳 (權重, src, dst, 發數) 或 None。"""
-    ka, kb = board[a][0], board[b][0]
-    if ka == "echo" and kb == "echo":
-        return None
-    shots = 2 if "echo" in (ka, kb) else 1
-    if not trait:
-        return (shots * 1000, a, b, shots)
-    best = None
-    for src, dst in ((a, b), (b, a)):
-        if shots > need[dst]:
-            continue                   # 不超打：回音＋暗殺打在只差 1 點的格會浪費 1 發
-        w = shots * 1000 + need[dst] * 10 + prio[dst]
-        if best is None or w > best[0]:
-            best = (w, src, dst, shots)
-    return best
-
-
 def _match(nodes, edges):
     """nodes: 節點清單；edges: {(i,j): (權重, src, dst, shots)}（i<j 為 nodes 的索引）。
     回傳最大權重不重疊配對。節點 ≤12 用位元遮罩 DP（精確），更多就依權重貪婪。"""
@@ -376,284 +463,436 @@ def _match(nodes, edges):
     return list(best((1 << n) - 1)[1])
 
 
-def eff_shots(moves, need, trait=True, cap=None):
-    """一組 plan_burst 結果的「有效發數」。有特性：每手 min(發數, 目的格 need)；無特性：總數不超過 cap（預設 need 總和）。"""
-    if trait:
-        return sum(min(s, need[d]) for _, d, s in moves if s > 0)
-    cap = sum(need) if cap is None else cap
-    return min(cap, sum(s for _, _, s in moves))
+
+def partner_need(partner, pending=None, layout=None, jokers=()):
+    """每格還差幾點到 7（扣掉飛行中）。有版面 = target_need；沒版面（退路）只算扭曲／巨石。"""
+    if layout is not None:
+        return target_need(partner, pending, layout, jokers)
+    pending = pending or [0] * 15
+    out = []
+    for i in range(15):
+        d = (partner or {}).get(i)
+        out.append(max(0, PIP_MAX - d[1] - pending[i]) if d is not None and d[0] in ("warp", "boulder") and d[1] > 0 else 0)
+    return out
 
 
-def plan_burst(board, ready, need, cfg, usable=None, prio=None, trait=None, cap=None):
-    """爆發規劃：回傳不重疊的 [(src, dst, shots)]，shots=0 是小丑複製（為了湊出下一對）。
-    可用配對：回音(ready)＋暗殺同點 = 2 發、暗殺＋暗殺同點 = 1 發。
-    有特性：src/dst 方向選到 need 最大的格、不超打（發數 ≤ 目的格 need）、沒有 need 就不打。
-    無特性：方向不拘，總發數不超過 cap（預設總 need）。
-    usable = 允許動的格（讀得穩、沒被封鎖）；None = 全部。"""
-    trait = cfg.TRAIT if trait is None else trait
+def cell_values(partner, need, layout=None, jokers=(), trait=True):
+    """每格 g∈{0,1,2} =「之後打這格最多還有幾發有效」。回傳 (g 清單, 待命?)。
+    有版面：放對種類 → min(2, need)（7 點 0）；幫忙的小丑格同理；其餘（空格、認不出、放錯、還沒就位）→ 2（之後會就位，值得留著）。
+    沒版面：扭曲／巨石照 need，其餘 1。沒有隊友盤面 → 全 2。無特性：還有 need 或還有沒就位的格 → 全 2，否則全 0。
+    隊友 15 格都就位而且全 7 → 全 0 且待命（不合成、不存檔，只召喚補滿和升級）。"""
+    if partner is None:
+        return [2] * 15, False
+    placed = []
+    for i in range(15):
+        d = partner.get(i)
+        ok = (d is not None and d[1] > 0 and d[0] not in ("empty", "unknown", "blocked")
+              and ((layout[i] == d[0]) if layout is not None else d[0] in ("warp", "boulder")))
+        placed.append(ok)
+    if all(placed[i] and partner[i][1] >= PIP_MAX for i in range(15)):
+        return [0] * 15, True
+    if not trait:
+        return ([2] * 15 if (sum(need) > 0 or not all(placed)) else [0] * 15), False
+    g = []
+    for i in range(15):
+        if placed[i]:
+            g.append(0 if partner[i][1] >= PIP_MAX else min(2, need[i]))
+        elif i in jokers:
+            g.append(min(2, need[i]))
+        else:
+            g.append(2 if layout is not None else 1)
+    return g, False
+
+
+# ---------------------------------------------------------------- 盤面價值函數 ----------------------------------------------------------------
+# 一顆骰子 = (種類, 點數, g)。同點數的暗殺／回音／小丑／轉移互相湊對，價值只跟「各 g 有幾顆」有關 → 用數量遞迴＋記憶，跟格子無關。
+# 盤面 = 7 個點數、每個點數一個 11 格的數量組：暗殺 g0–g2、回音 g0–g2、小丑 g0–g2、轉移、時光。
+_ZERO = (0,) * 11
+_IDX = {"assassin": 0, "echo": 3, "joker": 6, "metastasis": 9, "timewinder": 10}
+
+
+def _single(cfg, p, t, g):
+    """沒配到的單顆：點數越高越難等到下一個同點，所以越低價。"""
+    base = cfg.S1 * cfg.SDEC ** (p - 1)
+    if t == 3:
+        return base * 0.24
+    return base * (1.0, 1.1, 1.2)[t] * (0.6 + 0.2 * g)
+
+
+def _pair(cfg, ti, x, tj, y, ha, he, hm):
+    """一對的價值。ti、tj：0 暗殺 1 回音 2 小丑 3 轉移；x、y 是兩格的 g；ha／he／hm：這個點數有沒有暗殺／回音／轉移可複製。"""
+    if ti > tj:
+        ti, x, tj, y = tj, y, ti, x
+    m = max(x, y)
+    if ti == 0:
+        if tj == 0:
+            return min(1, m)
+        if tj == 1:
+            return m
+        if tj == 2:
+            return cfg.KAPPA * m if he else min(1, m)
+        return 0.0
+    if ti == 1:
+        if tj == 2:
+            return m if ha else 0.0
+        if tj == 3:
+            return 2 * cfg.MU
+        return 0.0
+    if ti == 2:
+        if tj == 2:
+            if ha and he:
+                return cfg.KAPPA ** 2 * m
+            return min(1, m) if ha else (cfg.MU if hm else 0.0)
+        return cfg.MU
+    return cfg.MU
+
+
+def class_value(p, A, E, J, M, cfg):
+    """同一個點數那一類（p）的價值：A、E、J = 暗殺／回音／小丑按 g 分的數量 (n0,n1,n2)；M = 轉移數量。"""
+    ha, he, hm = sum(A) > 0, sum(E) > 0, M > 0
+    memo = {}
+
+    def tg(i):
+        return (3, 0) if i == 9 else (i // 3, i % 3)
+
+    def best(st):
+        i = next((k for k in range(10) if st[k]), -1)
+        if i < 0:
+            return 0.0
+        v0 = memo.get(st)
+        if v0 is not None:
+            return v0
+        t, g = tg(i)
+        lst = list(st)
+        lst[i] -= 1
+        v1 = _single(cfg, p, t, g) + best(tuple(lst))
+        if p < PIP_MAX:
+            for j in range(i, 10):
+                if lst[j]:
+                    tj, gj = tg(j)
+                    pv = _pair(cfg, t, g, tj, gj, ha, he, hm)
+                    if pv > 0:
+                        l2 = list(lst)
+                        l2[j] -= 1
+                        v1 = max(v1, pv + best(tuple(l2)))
+        memo[st] = v1
+        return v1
+
+    return best(tuple(A) + tuple(E) + tuple(J) + (M,))
+
+
+def _slot(kind, g):
+    k = _IDX[kind]
+    return k + g if k < 9 else k
+
+
+def _bump(st, p, k, n):
+    """盤面數量組 st 的 p 點、第 k 欄加 n（回傳新的）。"""
+    t = st[p - 1]
+    return st[:p - 1] + (t[:k] + (t[k] + n,) + t[k + 1:],) + st[p:]
+
+
+class Valuer:
+    """盤面價值 U（一輪一個）：Σ 各點數類的價值 ＋ 時光價值（時光點數 × 囤貨多寡、可存檔的對數，次數越急越值錢）− 壓住缺點格的扣分。
+    pc：每個點數的數量組 → 算好的結果，跟次數、需求無關，整場共用。"""
+
+    def __init__(self, cfg, urg, n_need=15, fut=90.0, pc=None):
+        self.cfg = cfg
+        self.tf = min(1.0, fut / cfg.T_NEED)             # 剩下的需求越少，召回次數越不值錢
+        self.urg = urg * (0.3 + 0.7 * self.tf)
+        self.blk = min(cfg.BLK_MAX, cfg.BLK_N / max(1, n_need))        # 缺點的格越少，壓住一格越傷
+        self.pc = {} if pc is None else pc
+        self.cache = {}
+        self.addc = {}
+
+    def f(self, n):
+        c = self.cfg
+        if n <= 0:
+            return 0.0
+        if n == 1:
+            return c.W_T1
+        if n == 2:
+            return c.W_T1 + c.W_T2
+        return c.W_T1 + c.W_T2 + 0.3 * c.W_T2 * (n - 2)
+
+    def block(self, kind, g):
+        """這種骰子壓在 g 的格要扣幾分（還沒乘 self.blk）。"""
+        return (self.cfg.W_BLK if kind == "timewinder" else self.cfg.W_BLK_M if kind == "metastasis" else 0.0) * g / 2
+
+    def state(self, dice):
+        """[(種類, 點數, g)] → (盤面數量組, 壓格扣分)。"""
+        st, blk = (_ZERO,) * 7, 0.0
+        for kind, p, g in dice:
+            st = _bump(st, p, _slot(kind, g), 1)
+            blk += self.block(kind, g)
+        return st, blk
+
+    def _pip(self, p, t):
+        v = self.pc.get((p, t))
+        if v is None:
+            cv = class_value(p, t[0:3], t[3:6], t[6:9], t[9], self.cfg)
+            n, et, jd = 0, False, None
+            if p < PIP_MAX and t[10]:
+                n, et = t[10] // 2, sum(t[3:6]) > 0
+                if t[10] % 2 and sum(t[6:9]):              # 小丑可代替一顆時光湊對：拿 g 最低的那顆
+                    k = next(x for x in (6, 7, 8) if t[x])
+                    j = [t[x] - (x == k) for x in (6, 7, 8)]
+                    jd = class_value(p, t[0:3], t[3:6], j, t[9], self.cfg) - cv
+            v = self.pc[(p, t)] = (cv, p * t[10], n, et, jd)
+        return v
+
+    def V(self, st):
+        """盤面價值（不含壓格扣分）。"""
+        v = self.cache.get(st)
+        if v is not None:
+            return v
+        cfg, stock, sw, n, et, jd = self.cfg, 0.0, 0, 0, False, None
+        for i in range(7):
+            t = st[i]
+            if t is _ZERO:
+                continue
+            c = self._pip(i + 1, t)
+            stock += c[0]
+            sw += c[1]
+            n += c[2]
+            et = et or c[3]
+            if c[4] is not None and (jd is None or c[4] > jd):
+                jd = c[4]
+        v = stock + cfg.W_S * self.tf * min(sw, cfg.S_CAP) * (cfg.W_V0 + stock) / (cfg.W_V0 + 6.0) + self.urg * self.f(n)
+        if n == 0 and et:
+            v += self.urg * min(cfg.W_ET, cfg.W_T1)             # 回音＋同點時光也能存檔
+        if jd is not None:                                       # 小丑代打一顆時光（最多一顆）
+            v += max(0.0, cfg.KAPPA_T * self.urg * (self.f(n + 1) - self.f(n)) + jd)
+        self.cache[st] = v
+        return v
+
+    def U(self, dice):
+        st, blk = self.state(dice)
+        return self.V(st) - self.blk * blk
+
+    def add_avg(self, st, p, g):
+        """盤面 st 加上一顆 p 點隨機骰（5 種平均）的價值增加量。"""
+        v = self.addc.get((st, p, g))
+        if v is None:
+            v = sum(self.V(_bump(st, p, _slot(k, g), 1)) for k in KINDS) / len(KINDS) - self.V(st)
+            v -= self.blk * sum(self.block(k, g) for k in KINDS) / len(KINDS)
+            self.addc[(st, p, g)] = v
+        return v
+
+
+class Eval:
+    """一輪的價值環境：盤面、g、need、召回狀態、補骰速度。gain 全部從這裡算。"""
+
+    def __init__(self, cfg, board, g, need, h, charges, progress, t_next, bank, refill_sec, trait=True, tw_sum=0, fut=90.0, pc=None):
+        self.cfg, self.board, self.g, self.need, self.h, self.trait = cfg, board, g, need, h, trait
+        self.charges, self.progress, self.t_next = charges, progress, t_next
+        self.bank, self.refill_sec = bank, refill_sec
+        # 次數 0 才能把時光＋時光、回音＋時光當普通合成；離下一次太近就不行（場上時光每 10 秒會一口氣縮短冷卻，進度會跳）
+        self.sv_safe = charges == 0 and (1.0 - progress) * cfg.CD > cfg.CD_PER_PIP_MAX * tw_sum + 3.0
+        self.urg = 1.0 if charges >= 1 else 0.4 + 0.6 * max(0.0, min(1.0, progress))
+        self.val = Valuer(cfg, self.urg, sum(1 for x in g if x > 0), fut, pc)
+        self.n_empty = sum(1 for d in board.values() if d[0] == "empty")
+        self.w_now = self._w_now()
+        self._now(board)
+
+    def _w_now(self):
+        """立刻打出 1 發有效的價值：有次數 → NEAR；沒次數 → 離下一次越久越高；剩下沒幾點了 → 趕快收尾。"""
+        cfg = self.cfg
+        if self.charges >= 1:
+            w = cfg.W_NOW_NEAR
+        else:
+            w = cfg.W_NOW_NEAR + (cfg.W_NOW_FAR - cfg.W_NOW_NEAR) * min(1.0, self.t_next / cfg.W_NOW_SPAN)
+        return max(w, min(2.0, cfg.NEED_K / max(1, sum(self.need))))
+
+    def rebase(self, board, need):
+        """連續做幾手時，把「已經合掉的格」拿掉、需求扣掉，再重算現在的價值。"""
+        self.board, self.need = board, need
+        self.n_empty = sum(1 for d in board.values() if d[0] == "empty")
+        self.w_now = self._w_now()
+        self._now(board)
+
+    def _now(self, board):
+        self.st, self.blk = self.val.state([(d[0], d[1], self.g[i]) for i, d in board.items() if is_die(d)])
+        self.u_now = self.val.V(self.st) - self.val.blk * self.blk
+
+    def without(self, board, cells):
+        """拿掉幾格之後的 (盤面數量組, 壓格扣分)。"""
+        st, blk = self.st, self.blk
+        for i in cells:
+            d = board[i]
+            st = _bump(st, d[1], _slot(d[0], self.g[i]), -1)
+            blk -= self.val.block(d[0], self.g[i])
+        return st, blk
+
+    def alpha(self, extra=0):
+        t_fill = max(0.0, self.n_empty + extra + 1 - self.bank) * self.refill_sec
+        return max(0.1, min(1.0, 1.0 - t_fill / self.cfg.ALPHA_T))
+
+    def eff(self, shots, dst):
+        if shots <= 0:
+            return 0.0
+        return float(min(shots, self.need[dst])) if self.trait else shots * self.h
+
+    def after(self, board, src, dst, extra=0):
+        """合掉 src、dst 之後的盤面價值（含 dst 新骰與 src 補骰的期望）。回傳 (U 之後, 單獨拿掉兩顆的 U)。"""
+        st, blk = self.without(board, (src, dst))
+        p = board[src][1]
+        return (self.val.V(st) - self.val.blk * blk + self.val.add_avg(st, p + 1, self.g[dst])
+                + self.alpha(extra) * self.val.add_avg(st, 1, self.g[src]))
+
+    def merge_gain(self, board, src, dst, shots, trig, extra=0, u_cur=None):
+        u_cur = self.u_now if u_cur is None else u_cur
+        return self.w_now * self.eff(shots, dst) + self.cfg.MU * trig + self.after(board, src, dst, extra) - u_cur
+
+    def perm_loss(self, board, a, b):
+        """存檔合掉 a、b 之後的「永久損失」：這兩顆本身的價值（扣掉補回來的期望）。"""
+        return self.u_now - self.after(board, a, b)
+
+    def copy_gain(self, board, j, t):
+        kind, p, g = board[t][0], board[j][1], self.g[j]
+        st, blk = self.without(board, (j,))
+        return self.val.V(_bump(st, p, _slot(kind, g), 1)) - self.val.blk * (blk + self.val.block(kind, g)) - self.u_now
+
+    def decompose_gain(self, board, i):
+        st, blk = self.without(board, (i,))
+        return self.val.V(st) - self.val.blk * blk + self.alpha() * self.val.add_avg(st, 1, self.g[i]) - self.u_now
+
+
+def pair_info(ka, kb):
+    """兩種骰子合併 → (發數, 轉移觸發數, 類別)。類別：ok 一般價值合成、sv 會觸發存檔（時光對、回音＋時光）、misc 其他（只在解死結用）。"""
+    s = {ka, kb}
+    if s == {"assassin"}:
+        return 1, 0, "ok"
+    if s == {"assassin", "echo"}:
+        return 2, 0, "ok"
+    if s == {"metastasis"}:
+        return 0, 1, "ok"
+    if s == {"metastasis", "echo"}:
+        return 0, 2, "ok"
+    if s == {"joker"}:
+        return 0, 0, "ok"
+    if s == {"timewinder"} or s == {"timewinder", "echo"}:
+        return 0, 0, "sv"
+    return 0, 0, "misc"
+
+
+def merge_cands(board, usable, ready):
+    """所有同點（<7）可合併的格對 (a, b, 發數, 轉移數, 類別)（a<b；回音要可用；不同種類只有回音能配任何骰子）。"""
+    cells = {}
+    for i in sorted(usable):
+        d = board.get(i)
+        if is_die(d) and d[1] < PIP_MAX and (d[0] != "echo" or i in ready):
+            cells.setdefault(d[1], []).append(i)
+    out = []
+    for v in cells.values():
+        for x in range(len(v)):
+            for y in range(x + 1, len(v)):
+                a, b = v[x], v[y]
+                ka, kb = board[a][0], board[b][0]
+                if ka != kb and "echo" not in (ka, kb):
+                    continue
+                s, t, k = pair_info(ka, kb)
+                out.append((a, b, s, t, k))
+    return out
+
+
+def save_cands(board, usable, ready):
+    """能存檔的格對 [(a, b, 點數)]：同點時光對，加上（可用回音，同點時光）。"""
+    return [(a, b, board[a][1]) for a, b, _, _, k in merge_cands(board, usable, ready) if k == "sv"]
+
+
+def burst_plan(board, ready, need, n_moves, cfg, usable=None, prio=None, trait=True, mu=None, h=1.0):
+    """爆發規劃（召回會還原，爆發內合掉的骰子全部免費；可以超打，價值只算有效的）。
+    回傳 (價值, [(src, dst, 發數, 標籤)])。小丑複製全部排最前面（複製來源的暗殺之後會被合掉）；其餘依「價值 ÷ 手數」由高到低、總手數 ≤ n_moves。
+    配對：回音＋暗殺 2 發、暗殺＋暗殺 1 發、回音／暗殺＋小丑（先複製暗殺）多花 1 手、回音＋轉移 2 次觸發、轉移＋轉移／小丑＋轉移 1 次。"""
+    mu = cfg.MU if mu is None else mu
     prio = prio or [0.0] * 15
     cls = {}
     for i, d in board.items():
-        if not is_die(d) or d[0] not in ("assassin", "echo") or d[1] >= PIP_MAX:
-            continue
-        if usable is not None and i not in usable:
+        if not is_die(d) or d[1] >= PIP_MAX or d[0] == "timewinder" or (usable is not None and i not in usable):
             continue
         if d[0] == "echo" and i not in ready:
             continue
         cls.setdefault(d[1], []).append(i)
-    moves = []
-    for pip, nodes in cls.items():
+    ranked = []                                   # (價值/手數, 價值, 手數, 複製清單, src, dst, 發數, 標籤, 轉移數)
+    for p, nodes in cls.items():
+        As = [i for i in nodes if board[i][0] == "assassin"]
+        Es = [i for i in nodes if board[i][0] == "echo"]
         edges = {}
         for x in range(len(nodes)):
             for y in range(x + 1, len(nodes)):
-                e = _pair_edge(board, nodes[x], nodes[y], need, prio, trait)
-                if e is not None:
-                    edges[(x, y)] = e
-        moves += [(src, dst, sh, w) for (w, src, dst, sh) in _match(nodes, edges)]
-    if not trait:
-        total = sum(need) if cap is None else cap
-        moves.sort(key=lambda m: -m[2])
-        kept, left, dropped = [], total, []
-        for m in moves:
-            if m[2] <= left:
-                kept.append(m)
-                left -= m[2]
-            else:
-                dropped.append(m)
-        if left > 0:          # 剩的額度用 1 發的暗殺對補（回音對拆不開，略過）
-            for m in dropped:
-                if m[2] == 1 and left > 0:
-                    kept.append(m)
-                    left -= 1
-        moves = kept
-    moves = [(s, d, sh) for s, d, sh, _ in sorted(moves, key=lambda m: -m[3])]
-    taken = {x for m in moves for x in m[:2]}
-    # 小丑複製同點暗殺：讓小丑那格變暗殺，湊出下一對（小丑格 need>0，或複製後真的能跟某顆湊成有效的一對）
-    for j, d in sorted(board.items()):
-        if not is_die(d) or d[0] != "joker" or j in taken or (usable is not None and j not in usable):
-            continue
-        pj = d[1]
-        best = None
-        for a, da in board.items():
-            if a in taken or not is_die(da) or da[0] != "assassin" or da[1] != pj or pj >= PIP_MAX:
-                continue
-            if usable is not None and a not in usable:
-                continue
-            for q, dq in board.items():
-                if q in (a, j) or q in taken or not is_die(dq) or dq[1] != pj or pj >= PIP_MAX:
-                    continue
-                if dq[0] not in ("assassin", "echo") or (dq[0] == "echo" and q not in ready):
-                    continue
-                if usable is not None and q not in usable:
-                    continue
-                fake = dict(board)
-                fake[j] = ("assassin", pj, None)
-                e = _pair_edge(fake, j, q, need, prio, trait)
-                if e is not None and (best is None or e[0] > best[0]):
-                    best = (e[0], j, a)
-        if best is not None:
-            moves.append((best[1], best[2], 0))
-            taken |= {best[1], best[2]}
-    return moves
-
-
-def plan_extra(board, ready, usable=None, taken=()):
-    """爆發快結束時順便合：轉移＋轉移、回音(ready)＋轉移（同點）。召回會還原，白賺 SP。回傳 [(src, dst, 0)]。"""
-    out, taken = [], set(taken)
-    cands = [i for i, d in sorted(board.items())
-             if is_die(d) and d[0] in ("metastasis", "echo") and d[1] < PIP_MAX and i not in taken
-             and (usable is None or i in usable) and (d[0] != "echo" or i in ready)]
-    for x, a in enumerate(cands):
-        if a in taken:
-            continue
-        for b in cands[x + 1:]:
-            if b in taken or board[a][1] != board[b][1]:
-                continue
-            if {board[a][0], board[b][0]} <= {"metastasis"} or {board[a][0], board[b][0]} == {"metastasis", "echo"}:
-                out.append((a, b, 0))
-                taken |= {a, b}
-                break
-    return out
-
-
-def time_pairs(board, usable=None):
-    """同點（<7）的時光對 [(a, b, pip)]。"""
-    cells = {}
-    for i, d in board.items():
-        if is_die(d) and d[0] == "timewinder" and d[1] < PIP_MAX and (usable is None or i in usable):
-            cells.setdefault(d[1], []).append(i)
-    return [(v[x], v[y], p) for p, v in sorted(cells.items()) for x in range(len(v)) for y in range(x + 1, len(v))]
-
-
-def plan_save(board, ready, need, charges, waited, cfg, usable=None, prio=None, sec_per_pip=None, trait=None, min_shots=None):
-    """存檔決策：回傳 (src, dst, V, pip, 手數) 或 None。
-    需要 charges≥1、時光同點一對；以「合掉那對之後的盤面」算 plan_burst 有效發數 V，V ≥ 門檻才存
-    （門檻 SAVE_MIN_SHOTS，等超過 SAVE_PATIENCE 秒降為 2）。挑「點數最低但倒數秒數夠打完（手數×MOVE_SEC＋1）」的那對，
-    不夠就挑點數最高的。dst 選 need 最低的格（時光合出的隨機骰放哪都行，別佔用好的暗殺格）。
-    min_shots 有給時蓋掉門檻（盤滿卡死時 0 發也存：召回後盤面停在合併後的狀態，等於免費重擲）。"""
-    if charges < 1 or sum(need) <= 0:
-        return None
-    trait = cfg.TRAIT if trait is None else trait
-    spp = sec_per_pip if sec_per_pip else cfg.SEC_PER_PIP_INIT
-    thr = (2 if waited > cfg.SAVE_PATIENCE else cfg.SAVE_MIN_SHOTS) if min_shots is None else min_shots
-    thr = max(1, min(thr, sum(need))) if min_shots is None else thr      # 只剩幾點就別要求 4 發
-    cands = []
-    for a, b, pip in time_pairs(board, usable):
-        after = {i: d for i, d in board.items() if i not in (a, b)}
-        moves = plan_burst(after, ready, need, cfg, usable=None, prio=prio, trait=trait)
-        v = eff_shots(moves, need, trait)
-        if v >= thr:
-            dst, src = (a, b) if need[a] <= need[b] else (b, a)
-            cands.append((pip, v, src, dst, len(moves)))
-    if not cands:
-        return None
-    enough = [x for x in cands if spp * x[0] >= x[4] * cfg.MOVE_SEC + 0.4]
-    if enough:
-        pip, v, src, dst, n = min(enough, key=lambda x: (x[0], -x[1]))
-    else:
-        pip, v, src, dst, n = max(cands, key=lambda x: (x[0], x[1]))
-    return (src, dst, v, pip, n)
-
-
-def _first_pair(board, usable, kinds, ready, need=None, cfg=None, prio=None, trait=True, effective=False):
-    """找第一組同點（<7）、種類在 kinds 內的可合併配對。effective=True 時只要暗殺對且（有特性）目的格 need>0。"""
-    cells = {}
-    for i, d in sorted(board.items()):
-        if (is_die(d) and d[0] in kinds and d[1] < PIP_MAX and i in usable
-                and (d[0] != "echo" or i in ready)):
-            cells.setdefault(d[1], []).append(i)
-    best = None
-    for pip, v in cells.items():
-        for x in range(len(v)):
-            for y in range(x + 1, len(v)):
-                a, b = v[x], v[y]
-                if effective and need is not None:
-                    e = _pair_edge(board, a, b, need, prio or [0.0] * 15, trait)
-                    if e is None:
-                        continue
-                    cand = (e[0], e[1], e[2])
+                a, b = nodes[x], nodes[y]
+                ka, kb = sorted((board[a][0], board[b][0]))
+                s = t = 0
+                cp = None
+                mv = 1
+                if ka == kb == "assassin":
+                    s = 1
+                elif (ka, kb) == ("assassin", "echo"):
+                    s = 2
+                elif (ka, kb) == ("echo", "joker") and As:
+                    s, mv, cp = 2, 2, (b if board[b][0] == "joker" else a, As[0])
+                elif (ka, kb) == ("assassin", "joker"):
+                    s, mv, cp = 1, 2, (b if board[b][0] == "joker" else a, a if board[a][0] == "assassin" else b)
+                elif ka == kb == "metastasis":
+                    t = 1
+                elif (ka, kb) == ("echo", "metastasis"):
+                    t = 2
+                elif (ka, kb) == ("joker", "metastasis"):
+                    t, mv, cp = 1, 2, (a if board[a][0] == "joker" else b, b if board[b][0] == "metastasis" else a)
                 else:
-                    cand = (0, a, b)
-                if best is None or cand[0] > best[0]:
-                    best = cand
-    return best
-
-
-def plan_build(board, ready, need, charges, full, can_summon, cfg, usable=None, prio=None, trait=None, free=False):
-    """養盤：回傳 (src, dst, 原因) 或 None。優先序：
-    (a) 沒有時光對時，小丑複製同點時光湊對；(b) 盤滿或 SP 不足時 轉移＋轉移；(c) 小丑複製同點暗殺
-    （有特性時小丑所在格 need>0 優先）；(d) 盤滿重擲：暗殺數 > KEEP_ASSASSIN 時合暗殺（照 need 選方向、立即有效）、
-    多餘回音對。時光絕不在這裡合（合時光 = 存檔，只由 plan_save 決定；召回次數是估的，估錯會在不知情時開始倒數）。
-    全隊友已滿 7（總 need = 0）：什麼都不合，只維持盤面。"""
-    if sum(need) <= 0:
-        return None
-    trait = cfg.TRAIT if trait is None else trait
-    prio = prio or [0.0] * 15
-    usable = set(board) if usable is None else set(usable)
-    dice = {i: d for i, d in board.items() if is_die(d)}
-    jokers = [i for i, d in sorted(dice.items()) if d[0] == "joker" and i in usable]
-    # (a) 小丑複製時光湊對
-    if not free and not time_pairs(board) and jokers:
-        for t, d in sorted(dice.items()):
-            if d[0] == "timewinder" and t in usable and d[1] < PIP_MAX and any(dice[j][1] == d[1] for j in jokers):
-                j = next(j for j in jokers if dice[j][1] == d[1])
-                return (j, t, "小丑複製時光")
-    # (b) 轉移對換 SP
-    if full or not can_summon:
-        e = _first_pair(board, usable, ("metastasis",), ready)
-        if e:
-            return (e[1], e[2], "轉移合成（換 SP）")
-    # (c) 小丑複製暗殺
-    order = sorted(jokers, key=lambda j: (-(need[j] > 0) if trait else 0, j))
-    for j in order:
-        pj = dice[j][1]
-        if pj >= PIP_MAX:
+                    continue
+                if s:
+                    e1 = min(s, need[a]) if trait else s * h
+                    e2 = min(s, need[b]) if trait else s * h
+                    val = max(e1, e2)
+                else:
+                    val = t * mu
+                if val <= 0:
+                    continue
+                edges[(x, y)] = (val * 1000 + (max(need[a], need[b]) * 10 if trait else 0) + max(prio[a], prio[b]) - 5 * (mv - 1), a, b, s, t, mv, cp)
+        for e in _match(nodes, edges):
+            _, a, b, s, t, mv, cp = e
+            ranked.append([0.0, 0.0, mv, cp, a, b, s, t])
+    if not ranked:
+        return 0.0, []
+    rem = list(need)
+    # 先估每條的價值（暫不扣超打），依 價值÷手數 排序，再依序扣需求算有效價值
+    def nominal(r):
+        a, b, s, t = r[4], r[5], r[6], r[7]
+        if s:
+            return max(min(s, rem[a]), min(s, rem[b])) if trait else s * h
+        return t * mu
+    ranked.sort(key=lambda r: (-nominal(r) / r[2], -max(prio[r[4]], prio[r[5]])))
+    total, used, moves, copies = 0.0, 0, [], []
+    for r in ranked:
+        _, _, mv, cp, a, b, s, t = r
+        if used + mv > n_moves:
             continue
-        best = None
-        for a, d in dice.items():
-            if d[0] == "assassin" and d[1] == pj and a in usable:
-                mates = sum(1 for q, dq in dice.items()
-                            if q not in (a, j) and dq[1] == pj and (dq[0] == "assassin" or (dq[0] == "echo" and q in ready)))
-                if best is None or mates > best[0]:
-                    best = (mates, a)
-        if best is not None and (best[0] > 0 or (trait and need[j] > 0)):
-            return (j, best[1], "小丑複製暗殺")
-    # (d) 盤滿重擲
-    if full:
-        n_a = sum(1 for d in dice.values() if d[0] == "assassin")
-        if n_a > cfg.KEEP_ASSASSIN:
-            e = _first_pair(board, usable, ("assassin",), ready, need, cfg, prio, trait, effective=True)
-            if e:
-                return (e[1], e[2], "合暗殺重擲")
-        n_e = sum(1 for i, d in dice.items() if d[0] == "echo" and i in ready)
-        if n_e > cfg.KEEP_ECHO:
-            e = _first_pair(board, usable, ("echo",), ready)
-            if e:
-                return (e[1], e[2], "合回音重擲")
-        # (e) 盤滿又沒事做（沒有時光對、暗殺不超過保留數）：照價值由低到高合掉同點對，免得整盤卡死；
-        # 沒有 need 的暗殺對不合（會白打 1 發）→ 真的卡死就靠分解
-        for kinds, why in ((("joker",), "合小丑重擲"), (("metastasis",), "合轉移重擲"), (("echo",), "合回音重擲"),
-                           (("assassin",), "合暗殺重擲"), (("timewinder",), "合時光重擲")):
-            if kinds == ("timewinder",) and cfg.ENABLE_SAVE and not (free and charges < 1):
-                continue            # 要用召回時，合時光只由 plan_save 決定；不用召回（模擬比較）才把時光當一般材料
-            eff = (why == "合暗殺重擲")
-            e = _first_pair(board, usable, kinds, ready, need, cfg, prio, trait, effective=eff)
-            if e:
-                return (e[1], e[2], why)
-    return None
-
-
-def plan_unstick(board, ready, need, usable, trait=True):
-    """盤滿又沒事做：找一手能騰出空格的合併（卡著不動 = 完全沒產出，比任何一手都差）。回傳 (src, dst, 原因, 時光點數或 0)。
-    順序：時光對（有次數就等於存檔）→ 小丑複製成能湊對的骰子 → 回音對 → 回音＋轉移／時光以外的同點骰。
-    → 暗殺對（對方用不到也合，換新骰）。"""
-    dice = {i: d for i, d in board.items() if is_die(d) and i in usable}
-    tp = time_pairs(board, usable)
-    if tp:
-        a, b, pip = min(tp, key=lambda x: x[2])
-        return (a, b, "合時光解卡", pip)
-    for j, d in sorted(dice.items()):
-        if d[0] != "joker":
-            continue
-        for k in ("metastasis", "timewinder", "echo"):
-            for t, dt in sorted(dice.items()):
-                if dt[0] == k and dt[1] == d[1] and dt[1] < PIP_MAX:
-                    return (j, t, "小丑湊對解卡", 0)
-    ok = [i for i, d in sorted(dice.items()) if d[1] < PIP_MAX and (d[0] != "echo" or i in ready)]
-    for kinds in (("echo",), ("metastasis",), ("joker",)):
-        for a in ok:
-            if board[a][0] != "echo":
-                continue
-            for b in ok:
-                if b != a and board[b][0] in kinds and board[b][1] == board[a][1]:
-                    return (a, b, "回音解卡", 0)
-    # 最後手段：暗殺對打在已滿的格（頂多沒效果），換一顆新骰子；不然只差一兩點、湊不到位置時會整盤卡死
-    for a in ok:
-        for b in ok:
-            if b != a and board[a][0] == board[b][0] == "assassin" and board[a][1] == board[b][1]:
-                return (a, b, "暗殺重骰解卡", 0)
-    return None
-
-
-def plan_decompose(board, ready, usable=None, need=None):
-    """盤滿又完全沒合併可做：分解價值最低的骰子（轉移 < 小丑 < 回音 < 暗殺 < 時光；同種先分解點數高的）。回傳格或 None。"""
-    order = {"metastasis": 0, "joker": 1, "echo": 2, "assassin": 3, "timewinder": 4}
-    best = None
-    for i, d in board.items():
-        if is_die(d) and (usable is None or i in usable):
-            # 對方還缺點數的那格，自己這邊卻擺著合不動的骰子 → 優先清掉（特性的落點就是這格）
-            block = need is not None and need[i] > 0 and not any(
-                q != i and is_die(e) and e[1] == d[1] and (e[0] == d[0] or "echo" in (e[0], d[0])) for q, e in board.items())
-            k = (0 if block else 1, order[d[0]], -d[1])
-            if best is None or k < best[0]:
-                best = (k, i)
-    return None if best is None else best[1]
+        if s:
+            if trait:
+                dst, src = (a, b) if (rem[a], prio[a]) >= (rem[b], prio[b]) else (b, a)
+                val = min(s, rem[dst])
+                if val <= 0:
+                    continue
+                rem[dst] = max(0, rem[dst] - s)
+            else:
+                dst, src, val = b, a, s * h
+        else:
+            dst, src, val = b, a, t * mu
+        used += mv
+        total += val
+        if cp is not None:
+            copies.append((cp[0], cp[1], 0, "小丑複製暗殺" if s else "小丑複製轉移"))
+        moves.append((src, dst, s, "暗殺" if s else "轉移合成（換 SP）"))
+    return total, copies + moves
 
 
 # ============================================================ 召回時鐘 ============================================================
 class RecallClock:
     """估算召回次數、記錄存檔時間與預期召回時間，並追蹤狀態 build → burst → recall → silence → build。
-    次數：開局 0；CD 秒冷卻（場上時光每 CD_TICK 秒再減 CD_PER_PIP × 時光點數總和）；最多 CHARGE_MAX 次。"""
+    次數：開局 0；CD 秒冷卻（場上時光每 CD_TICK 秒再減 CD_PER_PIP × 時光點數總和）；最多 CHARGE_MAX 次。
+    倒數秒數 = 時光點數 + 0.5 × 時光升級次數（2026-12-22 實測：1 點升 0／2／4 級 = 1.0／2.0／3.0 秒，不是相乘）。"""
 
     def __init__(self, cfg, now=0.0, log=None):
         self.cfg = cfg
@@ -661,9 +900,12 @@ class RecallClock:
         self.state = "build"
         self.charges = 0.0
         self.cd_left = cfg.CD
+        self.progress = None          # 畫面讀到的下一次冷卻進度 0–1（讀不到 = None）
         self.last = now
         self.tick_acc = 0.0
-        self.sec_per_pip = cfg.SEC_PER_PIP_INIT
+        self.up = 0                   # 時光升級次數 0–4
+        self.up_sure = False          # up 是 levels 或實測確認過的
+        self.up_odd = 0               # 連續幾次實測跟記的不同
         self.saved_at = None
         self.expect_at = None
         self.save_pip = 0
@@ -673,10 +915,29 @@ class RecallClock:
         self.ready_since = None
         self.measured = []
         self.n_saves = self.n_false = self.n_recalls = 0
-        self.near = False
+
+    def countdown(self, pip):
+        return pip + 0.5 * self.up
+
+    def set_up(self, n):
+        """畫面／levels 直接告訴升了幾級。"""
+        self.up = max(0, min(4, int(n)))
+        self.up_sure = True
+        self.up_odd = 0
 
     def whole_charges(self):
         return int(self.charges + 1e-9)
+
+    def prog(self):
+        if self.progress is not None:
+            return self.progress
+        return max(0.0, min(1.0, 1.0 - self.cd_left / self.cfg.CD))
+
+    def t_next(self, tw_sum):
+        """到下一次次數 +1 還要幾秒（次數已滿 = 0）。"""
+        if self.charges >= self.cfg.CHARGE_MAX:
+            return 0.0
+        return (1.0 - self.prog()) * self.cfg.CD / (1.0 + self.cfg.CD_PER_PIP * tw_sum / self.cfg.CD_TICK)
 
     def _accrue(self, now, tw_sum):
         dt = max(0.0, min(5.0, now - self.last))
@@ -704,12 +965,17 @@ class RecallClock:
             if self.state in ("build", "burst"):
                 if self.state == "burst" and self.saved_at is not None and self.save_pip:
                     dur = now - self.saved_at
-                    spp = min(3.5, max(0.8, dur / self.save_pip))
-                    self.measured.append(spp)
-                    self.sec_per_pip = spp
-                    self.log(f"召回動畫出現：存檔後 {dur:.1f} 秒（{self.save_pip} 點 → 每點 {spp:.2f} 秒）")
+                    est = max(0, min(4, round((dur - self.save_pip - 0.5) / 0.5)))
+                    self.measured.append(est)
+                    if est == self.up:
+                        self.up_sure, self.up_odd = True, 0
+                    else:
+                        self.up_odd += 1            # 連續 2 次實測都跟記的不同 → 採用實測值
+                        if self.up_odd >= 2:
+                            self.up, self.up_sure, self.up_odd = est, True, 0
+                    self.log(f"召回動畫出現：存檔後 {dur:.1f} 秒（{self.save_pip} 點 → 推算升級 {est} 級，目前採用 {self.up} 級）")
                 else:
-                    self.log("出現召回動畫（不在爆發期）")
+                    self.log("盤面出現金色特效（不是自己的召回），先等它過去")
                 self.state = "recall"
                 self.n_recalls += 1
             elif self.state == "silence":
@@ -723,7 +989,6 @@ class RecallClock:
                 self.saved_at = self.expect_at = None
                 self.save_pip = 0
                 self.ready_since = now if self.charges >= 1 else None
-                self.log("召回完成，回到養盤")
             elif (self.state == "burst" and self.timeout_at is not None and now > self.timeout_at):
                 self.n_false += 1
                 self.log(f"存檔後 {now - self.saved_at:.1f} 秒都沒有召回動畫：判定其實沒有召回次數，"
@@ -743,7 +1008,7 @@ class RecallClock:
             return
         if n != self.whole_charges():
             self.charges = float(n)
-        self.near = n < 1 and frac is not None and frac > 0.93     # 下一次快好了：這時合時光可能剛好觸發召回
+        self.progress = frac
         if frac is not None and n < self.cfg.CHARGE_MAX:
             self.cd_left = self.cfg.CD * (1.0 - frac)
         if n < 1:
@@ -759,10 +1024,10 @@ class RecallClock:
         self.state = "burst"
         self.saved_at = now
         self.save_pip = pip
-        self.expect_at = now + self.sec_per_pip * pip
-        # 還沒實測過每點幾秒時（預設 1.0 很保守），逾時判斷用「可能的最慢值」，免得第一次存檔就被誤判成沒次數
-        spp_slow = self.sec_per_pip if self.measured else max(self.sec_per_pip, self.cfg.SEC_PER_PIP)
-        self.timeout_at = now + spp_slow * pip + self.cfg.ANIM_TIMEOUT
+        cd = self.countdown(pip)
+        self.expect_at = now + 0.14 + cd
+        # 升級次數還沒被 levels／實測確認：逾時用「可能的最慢值」，免得第一次存檔就被誤判成沒次數
+        self.timeout_at = now + 0.14 + (cd if self.up_sure else pip + 2.0) + self.cfg.ANIM_TIMEOUT
         self.ready_since = None
         self.n_saves += 1
 
@@ -847,29 +1112,44 @@ class ShotLedger:
 # ============================================================ 大腦 ============================================================
 class Brain:
     """把「這張圖讀到的狀態」變成動作清單。純邏輯，不碰 adb。動作：
-    ("summon",)、("upgrade", 骰子種類名)、("drag", src, dst, 原因, 發數)。"""
+    ("summon",)、("upgrade", 骰子種類名)、("wait", 秒)、("drag", src, dst, 原因, 發數)、("decompose", 格)。
+    決策核心是「盤面價值函數」（Valuer／Eval）：養盤、存檔、解死結、分解都是比較 gain，不再有一堆互相打架的門檻。"""
 
     def __init__(self, cfg=None, now=0.0, layout=None, log=None):
         self.cfg = cfg or Cfg()
         self.layout = layout
+        self.layout_on = layout is not None
+        self.layout_bad = None
         self.logs = []
+        self.pc = {}                  # 估值快取（Valuer.pc），整場共用
         self._log_fn = log
         self.clock = RecallClock(self.cfg, now, log=self.log)
         self.ledger = ShotLedger(self.cfg)
         self.trait = self.cfg.TRAIT
+        self.t0 = self.last_now = self.last_act = self.stat_at = now
+        self.n_steps = 0
+        self.prev_state = "build"
         self.pend = {}                # (a, b) → dict(da, db, t, tag, shots)
-        self.bans = {}                # (a, b) → 封鎖到什麼時候
-        self.last_upgrade = now
-        self.up_i = 0
+        self.bans = {}                # 格對 → 封鎖到什麼時候
+        self.ban_n = {}               # 格對 → 連續失敗次數
+        self.cool = {}                # 格 → 小丑複製後不能動到什麼時候
         self.fired = 0                # 累計發出的暗殺
         self.decomp_wait = 0.0
         self.moves_done = 0
+        self.recent = []              # 最近 20 手拖曳有沒有反應
         self.refill = []              # (時間, 這輪有空格的秒數, 補進幾顆)
         self.refill_sec = self.cfg.REFILL_DEFAULT
         self.empty_prev = None        # (時間, 上一輪的空格)
-        self.stuck_since = None       # 盤滿又沒事做從什麼時候開始
-        self.up_time = 0              # 時光已升幾級
-        self.up_time_blocked = None   # 從什麼時候開始「時光升不動、別顆升得動」
+        self.bank = 0.0               # 盤滿期間 SP 估計累積了幾顆
+        self.ups = {k: 0 for k in KINDS}      # 各種骰子升了幾級
+        self.up_skip = set()
+        self.up_blocked = None        # (計畫第幾項, 從什麼時候開始升不動)
+        self.echo_seen = {}           # 格 → (點數, 出現時間)：估回音冷卻
+        self.saved_echo = {}
+        self.v_hist = []              # 最近幾次存檔的 W
+        self.save_fired = self.save_hits = 0
+        self.saved_w = 0.0
+        self.last_u = 0.0
 
     def log(self, msg):
         self.logs.append(msg)
@@ -885,26 +1165,56 @@ class Brain:
         locked = {x for k in self.pend for x in k}
         out = set()
         for i, d in board.items():
-            if not is_die(d) or i in locked:
+            if not is_die(d) or i in locked or self.cool.get(i, 0) > now:
                 continue
             if B.is_stable(stable, board, fresh, i, now, self.cfg.STABLE_N, self.cfg.STABLE_SEC):
                 out.add(i)
         return out
 
+    @staticmethod
+    def _key(a, b):
+        return (a, b) if a < b else (b, a)
+
     def _banned(self, now, a, b):
-        return self.bans.get((a, b), 0) > now or self.bans.get((b, a), 0) > now
+        return self.bans.get(self._key(a, b), 0) > now
+
+    def _fail(self, now, a, b):
+        k = self._key(a, b)
+        n = self.ban_n.get(k, 0)
+        self.ban_n[k] = n + 1
+        sec = (4.0, 15.0, 60.0)[min(n, 2)]
+        self.bans[k] = now + sec
+        return sec
+
+    def _note_drag(self, ok):
+        """最近 20 手有 5 手以上沒反應（平常約 1%）→ 遊戲跟不上這麼快的拖曳（特效多、掉幀），這場改用慢的。"""
+        self.recent = (self.recent + [ok])[-20:]
+        if self.recent.count(False) >= 5 and self.cfg.DRAG_MS < SLOW_DRAG[0]:
+            self.cfg = copy.copy(self.cfg)            # 只改這場的：下一場的 Brain 會從原本的設定重新開始
+            self.cfg.DRAG_MS, self.cfg.MOVE_SEC = SLOW_DRAG
+            self.recent = []
+            self.log(f"警告：最近的拖曳常常沒反應，這場改用 {SLOW_DRAG[0]} 毫秒慢慢拖")
 
     def _check_pending(self, now, board, fresh):
         for key, p in list(self.pend.items()):
             a, b = key
-            if (a in fresh and board.get(a) != p["da"]) or (b in fresh and board.get(b) != p["db"]):
+            if p["tag"].startswith("小丑複製"):
+                # 複製後馬上又被合掉（chained）：看不到「變成目標種類」，讀數變了就算成功
+                done = a in fresh and board.get(a) != p["da"] and (board.get(a, ("",))[0] == p["db"][0] or p.get("chained"))
+                fail = (not done) and now - p["t"] > 1.0 and a in fresh
+            else:
+                done = (a in fresh and board.get(a) != p["da"]) or (b in fresh and board.get(b) != p["db"])
+                fail = (not done) and now - p["t"] > 1.0 and (a in fresh or b in fresh)
+            if done:
                 del self.pend[key]
                 self.moves_done += 1
-                continue
-            if now - p["t"] > 1.0 and (a in fresh or b in fresh):
+                self.ban_n.pop(self._key(a, b), None)
+                self._note_drag(True)
+            elif fail:
                 del self.pend[key]
-                self.bans[key] = now + self.cfg.BAN_SEC
-                self.log(f"{cell_zh(a)}→{cell_zh(b)} {p['tag']}沒反應，封鎖 {self.cfg.BAN_SEC:.0f} 秒")
+                sec = self._fail(now, a, b)
+                self._note_drag(False)
+                self.log(f"{cell_zh(a)}→{cell_zh(b)} {p['tag']}沒反應，封鎖 {sec:.0f} 秒")
                 if p["shots"] > 0:
                     self.ledger.remove(b, p["t"], p["shots"])
                     self.fired -= p["shots"]
@@ -913,16 +1223,18 @@ class Brain:
 
     def _drag(self, acts, now, board, a, b, tag, shots):
         acts.append(("drag", a, b, tag, shots))
+        for k2, p2 in self.pend.items():
+            if p2["tag"].startswith("小丑複製") and k2[0] in (a, b):
+                p2["chained"] = True
         self.pend[(a, b)] = dict(da=board[a], db=board[b], t=now, tag=tag, shots=shots)
         if shots > 0:
             self.ledger.add(b, shots, now)
             self.fired += shots
-
-    def _ban_filter(self, now, moves):
-        return [m for m in moves if not self._banned(now, m[0], m[1])]
+        if tag.startswith("小丑複製") and self.cfg.JOKER_COPY_WAIT > 0:
+            self.cool[a] = now + self.cfg.JOKER_COPY_WAIT
 
     def _update_refill(self, now, board, fresh):
-        """量補一顆骰子要幾秒：空格變成骰子 = 補進一顆（合併結果出現在目的格，本來就不是空格，不會誤算）。"""
+        """量補一顆骰子要幾秒：空格變成骰子 = 補進一顆（合併結果出現在目的格，本來就不是空格，不會誤算）。回傳這輪補進幾顆。"""
         t0, e0 = self.empty_prev if self.empty_prev is not None else (now, set())
         born = {i for i in e0 if i in fresh and is_die(board.get(i))}
         if e0 and now - t0 < 2.0:
@@ -934,28 +1246,101 @@ class Brain:
         sec, n = sum(x[1] for x in self.refill), sum(x[2] for x in self.refill)
         if n >= 2 or sec > 6.0:
             self.refill_sec = min(30.0, sec / max(1, n))
+        return len(born)
 
-    def _burn_budget(self, now, n_empty, tw_sum):
-        """現在可以直接合掉幾對暗殺（每對少 1 顆）：下次召回好之前補得滿才打；SP 充足就不限。"""
-        cfg, g = self.cfg, self.refill_sec
-        if not cfg.ENABLE_SAVE or g <= cfg.REFILL_CHEAP:
-            return 99
-        if self.clock.whole_charges() >= 1:
-            return 1 if self.clock.waited(now) > cfg.HOARD_MAX else 0
-        t_next = max(0.0, self.clock.cd_left) / (1.0 + cfg.CD_PER_PIP * tw_sum / cfg.CD_TICK)
-        return max(0, int(t_next / g) - n_empty)
+    def _update_bank(self, dt, born, full, sp, cost):
+        """bank = 現在 SP 買得起幾顆（有 sp、cost 時用真值；沒有就用盤滿的秒數 ÷ 補一顆秒數估）。"""
+        if sp is not None and cost is not None:
+            n, tot, c = 0, 0.0, cost
+            while tot + c <= sp and n < 30:
+                tot += c
+                c += 10
+                n += 1
+            self.bank = float(n)
+            return
+        self.bank = max(0.0, self.bank - born)
+        if full:
+            self.bank = min(15.0, self.bank + dt / max(0.5, self.refill_sec))
+
+    def _echo_track(self, now, board, fresh):
+        cd = self.cfg.ECHO_CD - 3.0 * self.ups["echo"]
+        for i, d in board.items():
+            if i not in fresh:
+                continue
+            if is_die(d) and d[0] == "echo":
+                e = self.echo_seen.get(i)
+                if e is None or e[0] != d[1]:
+                    self.echo_seen[i] = (d[1], now - cd / 2 if self.n_steps == 0 else now)    # 開局就在場上的：不知道冷卻了多久，抓一半
+            else:
+                self.echo_seen.pop(i, None)
+
+    def _echo_left(self, now, ready, board):
+        """還在冷卻的回音 → {格: 估計剩幾秒}。"""
+        cd = self.cfg.ECHO_CD - 3.0 * self.ups["echo"]
+        out = {}
+        for i, (p, born) in self.echo_seen.items():
+            d = board.get(i)
+            if i in ready or not is_die(d) or d[0] != "echo":
+                continue
+            out[i] = max(0.5, born + cd - now)
+        return out
+
+    def _layout_now(self, now, partner):
+        """版面不符的退路：開局 LAYOUT_AFTER 秒後，隊友盤面 ≥8 格有骰子、放對的不到一半、連續 LAYOUT_BAD_SEC 秒 → 不用版面。"""
+        lay = self.layout
+        if lay is None or partner is None:
+            return lay if self.layout_on else None
+        dice = [i for i, d in partner.items() if d[0] not in ("empty", "unknown", "blocked") and d[1] > 0]
+        ratio = sum(1 for i in dice if partner[i][0] == lay[i]) / len(dice) if len(dice) >= 8 else None
+        if self.layout_on:
+            if now - self.t0 >= self.cfg.LAYOUT_AFTER and ratio is not None and ratio < 0.5:
+                if self.layout_bad is None:
+                    self.layout_bad = now
+                elif now - self.layout_bad >= self.cfg.LAYOUT_BAD_SEC:
+                    self.layout_on = False
+                    self.log(f"警告：隊友盤面放對的只有 {ratio:.0%}，版面可能不對，改成只要是扭曲／巨石就打")
+            else:
+                self.layout_bad = None
+        elif ratio is not None and ratio >= 0.6:
+            self.layout_on = True
+            self.layout_bad = None
+            self.log(f"隊友盤面放對的回到 {ratio:.0%}，恢復使用版面")
+        return lay if self.layout_on else None
+
+    def _mu_b(self, need):
+        """爆發內轉移觸發的價值：需求快打完而且 SP 充足時降到 0.2（SP 已經不缺）。"""
+        if sum(need) <= 6 and (self.refill_sec < 1.5 or self.bank >= 5):
+            return 0.2
+        return self.cfg.MU
 
     # ---- 每輪 ----
     def step(self, now, board, fresh, stable, ready, partner, can_summon, anim, up_ok=None, partner_stable=None,
-             can_decompose=False, charge=(None, None)):
+             can_decompose=False, charge=(None, None), levels=None, sp=None, cost=None):
         """board：自己盤面 {格: (名, 點, 色)}；fresh：這張圖真的讀到的格；stable：bot.merge_board_reads 的連續讀數；
         ready：可用的回音格集合；partner：隊友盤面或 None；can_summon：召喚鈕亮；anim：金色召回動畫；
-        up_ok：{骰子種類名: 升級鈕可按}。回傳動作清單。"""
+        up_ok：{骰子種類名: 升級鈕可按}；levels：{種類: 1–5}（5 = MAX，讀底部升級鈕）；sp、cost：目前 SP、下一次召喚費用（實機目前沒有）。
+        回傳動作清單。"""
         cfg = self.cfg
         acts = []
+        self._now = now
+        dt = max(0.0, min(5.0, now - self.last_now))
+        self.last_now = now
+        if levels:
+            for k, v in levels.items():
+                if k in self.ups:
+                    self.ups[k] = max(0, int(v) - 1)
         tw_sum = sum(d[1] for d in board.values() if is_die(d) and d[0] == "timewinder")
+        prev = self.prev_state
         state = self.clock.update(now, tw_sum, anim)
+        self.prev_state = state
         self.clock.sync(*charge)
+        if levels and "timewinder" in levels:
+            self.clock.set_up(levels["timewinder"] - 1)
+        if state == "recall" and prev == "burst":
+            shift = now - (self.clock.saved_at or now)         # 回音冷卻在爆發期間停住：還原後出現時間要往後移
+            self.echo_seen = {i: (p, b + shift) for i, (p, b) in self.saved_echo.items()}
+        if prev == "silence" and state == "build":
+            self.log(f"召回完成：這次打出 {self.fired - self.save_fired} 發、確認命中 {self.ledger.hits - self.save_hits}")
         if state in ("recall", "silence"):
             self.pend.clear()       # 召回會把合掉的骰子還原：不能當成「拖了沒反應」去封鎖配對、扣回發數
         self._check_pending(now, board, fresh)
@@ -969,157 +1354,259 @@ class Brain:
                          f"{self.ledger.hits}），改用無特性打法")
         if state in ("recall", "silence"):
             return acts
+        # ---- 隊友需求與每格價值 ----
+        lay = self._layout_now(now, partner)
         if partner is None:
-            need, prio, cap = [0] * 15, [0.0] * 15, None
+            need, prio = [0] * 15, [0.0] * 15
         elif self.trait:
-            need = target_need(partner, self.ledger.pending(now), self.layout, helpful_jokers(partner, self.layout))
-            prio, cap = target_prio(partner, self.layout), None
+            jk = helpful_jokers(partner, lay) if lay is not None else set()
+            need, prio = partner_need(partner, self.ledger.pending(now), lay, jk), target_prio(partner, lay)
         else:
-            need = target_need(partner, None, self.layout)
-            prio = target_prio(partner, self.layout)
-            cap = max(0, sum(need) - self.ledger.pending_total(now))
+            jk = helpful_jokers(partner, lay) if lay is not None else set()
+            need, prio = partner_need(partner, None, lay, jk), target_prio(partner, lay)
+        jk = helpful_jokers(partner, lay) if (partner is not None and lay is not None) else set()
+        g, standby = cell_values(partner, need, lay, jk, self.trait)
+        cap = max(0, sum(need) - self.ledger.pending_total(now))
+        n_dice = sum(1 for d in (partner or {}).values() if d[0] not in ("empty", "unknown", "blocked"))
+        h = 1.0 if self.trait else (0.0 if cap <= 0 else sum(1 for x in need if x > 0) / max(1, n_dice))
         usable = self._usable(now, board, fresh, stable)
-        ban_cells = set()
-        for (a, b), t in self.bans.items():
-            if t > now:
-                ban_cells |= {a, b}
         has_empty = any(d[0] == "empty" for d in board.values())
         full = not has_empty
-        self._update_refill(now, board, fresh)
+        born = self._update_refill(now, board, fresh)
+        self._update_bank(dt, born, full, sp, cost)
+        self._echo_track(now, board, fresh)
+        self.n_steps += 1
+        if now - self.stat_at >= 60.0 and partner is not None:
+            self.stat_at = now
+            n_pl = sum(1 for i in range(15) if partner[i][1] > 0 and partner[i][0] != "unknown"
+                       and (partner[i][0] == lay[i] if lay is not None else partner[i][0] in ("warp", "boulder")))
+            self.log(f"狀態：隊友還差 {sum(need)} 點（就位 {n_pl} 格）｜召回 {self.clock.whole_charges()} 次、下次 "
+                     f"{self.clock.t_next(tw_sum):.0f} 秒｜囤貨潛力 {self.last_u:.1f}｜補一顆 {self.refill_sec:.1f} 秒｜累計 {self.fired} 發")
         if state == "burst":
-            self._burst(acts, now, board, ready, need, usable, prio, cap)
+            self._burst_round(acts, now, board, fresh, ready, need, prio, h)
             return acts
-        # ---- build ----
-        if has_empty and can_summon:
+        # ---- 養盤 ----
+        c = self.clock.whole_charges()
+        ev = Eval(cfg, board, g, need, h, c, self.clock.prog(), self.clock.t_next(tw_sum), self.bank, self.refill_sec, self.trait, tw_sum,
+                  fut=sum(need) + 5.0 * sum(1 for i in range(15) if g[i] == 2 and need[i] == 0), pc=self.pc)
+        self.last_u = ev.u_now
+        if not standby:
+            if c >= 1 and sum(need) > 0:
+                sv = self._plan_save(now, ev, board, usable, ready, need, prio, h, tw_sum, forced=False)
+                if sv:                   # 存檔這一輪不召喚，召回完再補
+                    acts += sv
+                    self.last_act = now
+                    return acts
+            moves = self._plan_moves(now, ev, board, usable, ready, need, full)
+            for src, dst, tag, shots in moves:
+                self._drag(acts, now, board, src, dst, tag, shots)
+            if not moves and full:
+                acts += self._stuck(now, ev, board, usable, ready, need, prio, h, tw_sum, can_decompose)
+        if has_empty and can_summon:     # 一定排在拖曳後面：召喚後 0.1 秒內就拖，遊戲可能不理那一手（數字見 倒轉殺流程.md）
             acts.append(("summon",))
-        if sum(need) > 0:
-            n_tw = sum(1 for d in board.values() if is_die(d) and d[0] == "timewinder")
-            cheap = self.refill_sec <= cfg.REFILL_CHEAP
-            if cfg.ENABLE_SAVE and self.clock.whole_charges() >= 1:
-                sv = plan_save(board, ready, need, self.clock.whole_charges(), self.clock.waited(now), cfg,
-                               usable=usable - ban_cells, prio=prio, sec_per_pip=self.clock.sec_per_pip, trait=self.trait)
-                if sv and sv[2] * self.refill_sec < cfg.SAVE_GAIN and n_tw < cfg.CLOG_TIME:
-                    sv = None           # 補骰很快：直接打比等召回沉默划算
-                if sv and not self._banned(now, sv[0], sv[1]):
-                    src, dst, v, pip, n = sv
-                    self.log(f"存檔：{cell_zh(src)}→{cell_zh(dst)} 時光{pip}點，預估爆發 {v} 發有效（{n} 手），"
-                             f"倒數約 {self.clock.sec_per_pip * pip:.1f} 秒")
-                    self._drag(acts, now, board, src, dst, "存檔", 0)
-                    self.clock.save(now, pip)
-                    # 存檔後整批連發：盤面已知，不等重新讀圖（未升級時 1 點只有 1 秒）
-                    after = {i: d for i, d in board.items() if i not in (src, dst)}
-                    n_max = max(1, int((self.clock.sec_per_pip * pip - cfg.SAVE_GAP - 0.1) / cfg.MOVE_SEC))
-                    mv = plan_burst(after, ready, need, cfg, usable=usable - ban_cells - {src, dst}, prio=prio,
-                                    trait=self.trait, cap=cap)
-                    mv = [m for m in self._ban_filter(now, mv) if m[2] > 0][:n_max]
-                    if mv:
-                        acts.append(("wait", cfg.SAVE_GAP))
-                        for s, d, sh in mv:
-                            self._drag(acts, now, board, s, d, "暗殺", sh)
-                    return acts
-            budget = self._burn_budget(now, sum(1 for d in board.values() if d[0] == "empty"), tw_sum)
-            if budget > 0:
-                mv = plan_burst(board, ready, need, cfg, usable=usable - ban_cells, prio=prio, trait=self.trait, cap=cap)
-                mv = self._ban_filter(now, mv)[:budget]
-                if mv:
-                    for s, d, sh in mv:
-                        self._drag(acts, now, board, s, d, "暗殺" if sh else "小丑複製暗殺", sh)
-                    return acts
-            mv = plan_build(board, ready, need, self.clock.charges, full, can_summon, cfg,
-                            usable=usable - ban_cells, prio=prio, trait=self.trait, free=cheap and cfg.ENABLE_SAVE and not self.clock.near)
-            if mv is not None and self._banned(now, mv[0], mv[1]):
-                mv = None
-            if mv is not None or not full:
-                self.stuck_since = None
-            elif self.stuck_since is None:
-                self.stuck_since = now
-            elif now - self.stuck_since >= (cfg.STUCK_CHEAP if cheap else cfg.STUCK_SEC):
-                self.stuck_since = None
-                un = plan_unstick(board, ready, need, usable - ban_cells, self.trait)
-                if un and not self._banned(now, un[0], un[1]):
-                    src, dst, why, pip = un
-                    if pip and cfg.ENABLE_SAVE and self.clock.whole_charges() >= 1:
-                        self.log(f"盤滿卡住：{cell_zh(src)}→{cell_zh(dst)} 合時光{pip}點解卡（順便召回）")
-                        self._drag(acts, now, board, src, dst, "存檔", 0)
-                        self.clock.save(now, pip)
-                    else:
-                        self._drag(acts, now, board, src, dst, why, 0)
-                    return acts
-                if cfg.ENABLE_DECOMPOSE and can_decompose and now >= self.decomp_wait:
-                    v = plan_decompose(board, ready, usable - ban_cells, need if self.trait else None)
-                    if v is not None:
-                        self.decomp_wait = now + cfg.DECOMPOSE_COOLDOWN
-                        self.log(f"盤滿卡死：分解 {ZHK[board[v][0]]}{board[v][1]}（{cell_zh(v)}）")
-                        acts.append(("decompose", v))
-                        self.pend[(v, v)] = dict(da=board[v], db=board[v], t=now, tag="分解", shots=0)
-                        return acts
-            if mv and not self._banned(now, mv[0], mv[1]):
-                src, dst, why = mv
-                shots = 0
-                if why == "合暗殺重擲" and is_die(board.get(dst)) and board[dst][0] == "assassin":
-                    shots = 1
-                self._drag(acts, now, board, src, dst, why, shots)
-                used = {src, dst}
-                while cheap and len(used) < 2 * cfg.MULTI_MOVES:      # SP 充足：一輪多做幾手互不重疊的合併
-                    left = usable - ban_cells - used
-                    rest = {i: d for i, d in board.items() if i not in used}
-                    need2 = [n - (shots if i == dst else 0) for i, n in enumerate(need)]
-                    mv = plan_build(rest, ready, need2, self.clock.charges, full, can_summon, cfg, usable=left, prio=prio,
-                                    trait=self.trait, free=cfg.ENABLE_SAVE and not self.clock.near)
-                    if not mv or self._banned(now, mv[0], mv[1]) or mv[2].startswith("小丑"):
-                        break
-                    src, dst, why = mv
-                    need, shots = need2, 1 if why == "合暗殺重擲" and board[dst][0] == "assassin" else 0
-                    self._drag(acts, now, board, src, dst, why, shots)
-                    used |= {src, dst}
-                return acts
-        n_empty = sum(1 for d in board.values() if d[0] == "empty")
-        if up_ok is not None and n_empty <= 1 and now - self.last_upgrade >= cfg.UPGRADE_EVERY and cfg.UPGRADE:
-            k = self._pick_upgrade(now, up_ok)
+        if full and not any(a[0] in ("drag", "decompose") for a in acts):
+            k = self._upgrade_pick(now, up_ok)         # 只在盤滿（這一輪不可能召喚）而且沒有別的動作時升
             if k:
-                self.last_upgrade = now
                 acts.append(("upgrade", k))
-                if k == "timewinder":
-                    self.up_time += 1
-                    self.clock.sec_per_pip = min(3.0, self.clock.sec_per_pip + 0.5)
+                self.ups[k] += 1
+                if k == "timewinder" and not levels:
+                    self.clock.up = min(4, self.clock.up + 1)
+        if any(a[0] in ("summon", "drag", "decompose") for a in acts):
+            self.last_act = now
         return acts
 
-    def _pick_upgrade(self, now, up_ok):
-        """時光先升滿（每級倒數多 0.5 秒／點，爆發能打更多手），之後才照 UPGRADE 順序升別的。"""
-        others = [k for k in self.cfg.UPGRADE if k != "timewinder"]
-        if "timewinder" in self.cfg.UPGRADE and self.up_time < self.cfg.UP_TIME_LEVELS:
-            if up_ok.get("timewinder"):
-                self.up_time_blocked = None
-                return "timewinder"
-            if any(up_ok.get(k) for k in others):
-                self.up_time_blocked = self.up_time_blocked or now
-                if now - self.up_time_blocked >= self.cfg.UP_TIME_GIVEUP:
-                    self.up_time = self.cfg.UP_TIME_LEVELS
+    # ---- 升級 ----
+    def _upgrade_pick(self, now, up_ok):
+        """照 UPGRADE_PLAN 的順序升；下一項升不起就等；同一項太久升不動、別種卻升得動 → 當作已滿、跳下一項。"""
+        if not up_ok:
             return None
-        return next((k for k in others if up_ok.get(k)), None)
-
-    def _burst(self, acts, now, board, ready, need, usable, prio, cap):
         cfg = self.cfg
-        remaining = (self.clock.expect_at or now) - now
-        if not self.clock.measured:
-            remaining = max(remaining, 30.0)     # 還沒實測過倒數秒數：不信預估，直接打到動畫出現為止
-        if remaining < cfg.BURST_CUTOFF:
+        plan = [k for k in cfg.UPGRADE_PLAN if k in cfg.UPGRADE]
+        seen = {}
+        for idx, k in enumerate(plan):
+            seen[k] = seen.get(k, 0) + 1
+            if idx in self.up_skip or self.ups.get(k, 0) >= seen[k]:
+                continue
+            if up_ok.get(k):
+                self.up_blocked = None
+                return k
+            if any(up_ok.get(o) for o in cfg.UPGRADE if o != k):
+                if self.up_blocked is None or self.up_blocked[0] != idx:
+                    self.up_blocked = (idx, now)
+                elif now - self.up_blocked[1] >= cfg.UP_TIME_GIVEUP:
+                    self.up_skip.add(idx)
+                    self.up_blocked = None
+                    continue
+            return None
+        return None
+
+    # ---- 一輪的養盤合併 ----
+    def _best(self, ev, board, usable, ready, loose):
+        """所有合法的一手（合併兩個方向＋小丑複製）裡 gain 最大的：(gain, src, dst, 標籤, 發數) 或 None。"""
+        cfg, now, c = self.cfg, self._now, ev.charges
+        plain_sv = ev.sv_safe                              # 次數 0 而且離下一次還遠：時光＋時光、回音＋時光只是普通合成
+        best = None
+        for a, b, s, t, k in merge_cands(board, usable, ready):
+            if self._banned(now, a, b) or (k == "sv" and not plain_sv) or (k == "misc" and not loose):
+                continue
+            tag = "暗殺" if s else ("轉移合成（換 SP）" if t else "合併")
+            for src, dst in ((a, b), (b, a)):
+                gn = ev.merge_gain(board, src, dst, s, t)
+                if best is None or gn > best[0]:
+                    best = (gn, src, dst, tag, s)
+        for j in sorted(usable):
+            d = board.get(j)
+            if not is_die(d) or d[0] != "joker" or d[1] >= PIP_MAX:
+                continue
+            for tg in sorted(usable):
+                e = board.get(tg)
+                if tg == j or not is_die(e) or e[0] == "joker" or e[1] != d[1] or self._banned(now, j, tg):
+                    continue
+                if not loose and not (e[0] == "echo" or (e[0] == "timewinder" and (c >= 1 or ev.progress >= 0.5))):
+                    continue       # 小丑→暗殺留到爆發裡做（召回後會變回小丑，免費）
+                gn = ev.copy_gain(board, j, tg)
+                if best is None or gn > best[0]:
+                    best = (gn, j, tg, "小丑複製" + ZHK[e[0]], 0)
+        return best
+
+    def _plan_moves(self, now, ev, board, usable, ready, need, full):
+        cfg = self.cfg
+        theta = cfg.THETA_FULL if full else cfg.THETA_OPEN
+        b2, u2, need2 = dict(board), set(usable), list(need)
+        out = []
+        for _ in range(cfg.MULTI_MOVES):
+            best = self._best(ev, b2, u2, ready, False)
+            if best is None or best[0] <= theta:
+                break
+            _, src, dst, tag, shots = best
+            out.append((src, dst, tag, shots))
+            if tag.startswith("小丑複製"):
+                b2[src] = (b2[dst][0], b2[src][1], None)
+            else:
+                b2[src] = b2[dst] = ("empty", 0, None)
+                need2[dst] = max(0, need2[dst] - shots)
+            u2 -= {src, dst}
+            ev.rebase(b2, need2)
+        ev.rebase(board, need)
+        return out
+
+    def _stuck(self, now, ev, board, usable, ready, need, prio, h, tw_sum, can_decompose):
+        """盤滿、沒事做：先試分解（價值最低的）；停太久就解死結（做 gain 最大的一手，就算負的）。"""
+        cfg = self.cfg
+        c = ev.charges
+        idle = now - self.last_act
+        pairs = save_cands(board, usable, ready) if c >= 1 else []
+        limit = cfg.STUCK_SEC if c >= 1 else cfg.STUCK_LONG
+        if cfg.ENABLE_DECOMPOSE and can_decompose and now >= self.decomp_wait and idle >= 1.0:
+            gains = [(ev.decompose_gain(board, i), i) for i in sorted(usable)]
+            if gains:
+                gn, i = max(gains)
+                if gn > cfg.THETA_DEC:
+                    return self._do_decompose(now, board, i, gn)
+        if idle < limit or not (c >= 1 or self.bank >= 3):
+            return []
+        if pairs:
+            sv = self._plan_save(now, ev, board, usable, ready, need, prio, h, tw_sum, forced=True)
+            if sv:
+                return sv
+        best = self._best(ev, board, usable, ready, True)
+        self.last_act = now
+        if best is not None:
+            _, src, dst, tag, shots = best
+            self.log(f"盤滿卡住 {idle:.0f} 秒：{cell_zh(src)}→{cell_zh(dst)} {tag}（解死結）")
+            acts = []
+            self._drag(acts, now, board, src, dst, tag, shots)
+            return acts
+        if cfg.ENABLE_DECOMPOSE and can_decompose and now >= self.decomp_wait and usable:
+            gn, i = max((ev.decompose_gain(board, i), i) for i in sorted(usable))
+            return self._do_decompose(now, board, i, gn)
+        return []
+
+    def _do_decompose(self, now, board, i, gn):
+        self.decomp_wait = now + self.cfg.DECOMPOSE_COOLDOWN
+        self.last_act = now
+        self.log(f"盤滿：分解 {ZHK[board[i][0]]}{board[i][1]}（{cell_zh(i)}），價值 {gn:+.2f}")
+        self.pend[(i, i)] = dict(da=board[i], db=board[i], t=now, tag="分解", shots=0)
+        return [("decompose", i)]
+
+    # ---- 存檔 ----
+    def _plan_save(self, now, ev, board, usable, ready, need, prio, h, tw_sum, forced):
+        """存檔決策。候選 = 同點時光對 ＋（可用回音，同點時光）；挑 net = W − OMEGA×永久損失 − 0.02×倒數 最大的，再看「等或存」和門檻。
+        回傳動作清單（合時光、等一下、整批爆發手順）或 None。"""
+        cfg, clock = self.cfg, self.clock
+        c = clock.whole_charges()
+        cands = save_cands(board, usable, ready)
+        if not cands:
+            return None
+        mu = self._mu_b(need)
+
+        def plan(a, b, pip, rd):
+            n = int((clock.countdown(pip) - cfg.SAVE_GAP - cfg.BURST_MARGIN) / cfg.MOVE_SEC)
+            return burst_plan(board, rd - {a, b}, need, max(0, n), cfg, usable - {a, b}, prio, self.trait, mu, h)
+
+        best = None
+        for a, b, pip in cands:
+            w, mv = plan(a, b, pip, ready)
+            net = w - cfg.OMEGA * ev.perm_loss(board, a, b) - 0.02 * clock.countdown(pip)
+            if best is None or net > best[0]:
+                best = (net, a, b, pip, w, mv)
+        _, a, b, pip, w, mv = best
+        if not forced:
+            left = self._echo_left(now, ready, board)
+            if left:
+                s_ = tw_sum
+                rate = cfg.CD / (1.0 + cfg.CD_PER_PIP * s_ / cfg.CD_TICK)
+                v_ref = sum(self.v_hist[-4:]) / len(self.v_hist[-4:]) if self.v_hist else cfg.V_REF0
+                t_cap = 0.0 if c >= cfg.CHARGE_MAX else clock.t_next(tw_sum)
+                n_empty = sum(1 for d in board.values() if d[0] == "empty")
+                best_net = w
+                for dl in sorted({5.0, 10.0, 15.0, 20.0} | {float(int(r) + 1) for r in left.values() if r <= 20.0}):
+                    rd = ready | {i for i, r in left.items() if r <= dl}
+                    w_d = plan(a, b, pip, rd)[0] + cfg.WAIT_FILL * min(n_empty, dl / max(0.5, self.refill_sec))
+                    cost_d = cfg.WAIT_COST * dl + (v_ref / rate) * max(0.0, dl - t_cap)
+                    best_net = max(best_net, w_d - cost_d)
+                if best_net > w + 0.2:
+                    return None
+            if c >= cfg.CHARGE_MAX:
+                ok = w >= max(cfg.SAVE_FULL_MIN, cfg.SAVE_FULL - cfg.SAVE_FULL_DECAY * clock.waited(now))
+            elif clock.t_next(tw_sum) <= cfg.LATE_SEC:
+                ok = w >= cfg.SAVE_LATE
+            else:
+                w_all = plan(a, b, pip, ready | set(left))[0]
+                ok = w >= cfg.SAVE_EARLY or (w >= cfg.SAVE_EARLY_FRAC * w_all and w >= cfg.SAVE_LATE + 1.0)
+            if not ok:
+                return None
+        # 方向：g 較大的那格當來源（空出來會補新骰），g 較小的當目的格
+        src, dst = (a, b) if ev.g[a] >= ev.g[b] else (b, a)
+        acts = []
+        self._drag(acts, now, board, src, dst, "存檔", 0)
+        clock.save(now, pip)
+        self.save_fired, self.save_hits, self.saved_w = self.fired, self.ledger.hits, w
+        self.saved_echo = {i: v for i, v in self.echo_seen.items() if i not in (src, dst)}
+        self.v_hist.append(w)
+        mv = [m for m in mv if not self._banned(now, m[0], m[1])]
+        if mv:
+            acts.append(("wait", cfg.SAVE_GAP))
+            for s, d, sh, tag in mv:
+                self._drag(acts, now, board, s, d, tag, sh)
+        shots = sum(m[2] for m in mv)
+        trig = sum(1 for m in mv if m[3].startswith("轉移"))
+        self.log(f"存檔#{clock.n_saves}：時光{pip}點、倒數 {clock.countdown(pip):.1f} 秒｜爆發 {len(mv)} 手：暗殺 {shots} 發、"
+                 f"轉移 {trig} 次（次數剩 {clock.whole_charges()}）" + ("｜解死結直接存" if forced else ""))
+        return acts
+
+    # ---- 爆發 ----
+    def _burst_round(self, acts, now, board, fresh, ready, need, prio, h):
+        cfg = self.cfg
+        n = int((self.clock.expect_at - now - cfg.BURST_MARGIN) / cfg.MOVE_SEC) if self.clock.expect_at else 0
+        if n < 1:
             return
-        ban_cells = set()
-        for (a, b), t in self.bans.items():
-            if t > now:
-                ban_cells |= {a, b}
-        u = usable - ban_cells
-        n_max = max(1, int(remaining / cfg.MOVE_SEC))
-        moves = plan_burst(board, ready, need, cfg, usable=u, prio=prio, trait=self.trait, cap=cap)
-        moves = self._ban_filter(now, moves)
-        fire = [m for m in moves if m[2] > 0]
-        if not fire or remaining < 2.0:
-            taken = {x for m in moves for x in m[:2]}
-            moves = moves + [m for m in plan_extra(board, ready, u, taken) if not self._banned(now, m[0], m[1])]
-        for s, d, sh in moves[:n_max]:
-            tag = "暗殺" if sh else ("小丑複製暗殺" if board[s][0] == "joker" else "轉移合成（換 SP）")
-            self._drag(acts, now, board, s, d, tag, sh)
+        locked = {x for k in self.pend for x in k}
+        usable = {i for i, d in board.items() if is_die(d) and i in fresh and i not in locked}
+        _, mv = burst_plan(board, ready, need, n, cfg, usable, prio, self.trait, self._mu_b(need), h)
+        for s, d, sh, tag in mv:
+            if not self._banned(now, s, d):
+                self._drag(acts, now, board, s, d, tag, sh)
 
 
 # ============================================================ 主迴圈（讀圖與執行動作）============================================================
@@ -1436,14 +1923,14 @@ def main(argv=None):
         can_decomp = B.decompose_ready(img)
         acts = brain.step(now, board, fresh, stable, ready, partner, can_summon, anim, up_ok=up_ok,
                           partner_stable=p_stable, can_decompose=can_decomp,
-                          charge=read_charges(img, B.DICE.index("timewinder")))
+                          charge=read_charges(img, B.DICE.index("timewinder")), levels=read_levels(img, B.DICE))
         if brain.clock.state in ("recall", "silence"):
             seen.clear()            # 召回後盤面整個換掉：舊讀數作廢
             stable.clear()
             ready_mem.clear()
         msgs = []
         if acts:
-            touched = run_actions(acts, board, cfg)
+            touched = run_actions(acts, board, brain.cfg)
             for i in touched:
                 seen.pop(i, None)
                 stable.pop(i, None)

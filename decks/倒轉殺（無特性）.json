@@ -21,14 +21,10 @@
   "rewind": {
     "TRAIT": false,
     "PARTNER_DECK": "巨扭",
-    "SAVE_MIN_SHOTS": 4,
-    "SAVE_PATIENCE": 20.0,
-    "KEEP_ASSASSIN": 5,
-    "KEEP_TIME": 2,
     "UPGRADE": [
       "timewinder",
       "echo"
     ],
-    "DRAG_MS": 80
+    "DRAG_MS": 48
   }
 }
