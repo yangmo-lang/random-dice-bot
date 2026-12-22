@@ -32,6 +32,7 @@ import time
 import numpy as np
 
 import bot as B
+import blackbox
 import core as c
 import vision
 from vision import Classifier
@@ -57,6 +58,10 @@ LATE_MAX = 600             # 最多留幾張，超過刪最舊
 LATE_EVERY = 1.0
 LATE_QUALITY = 85
 LOG_KEEP = 30              # logs/juniu_*.log 留幾份
+# ===== 自動黑盒子（blackbox.py）=====
+RECORD_BLACKBOX = True     # 事件存證 logs/events、事故前 5 秒慢動作 logs/crash、高回合樣本 logs/milestones
+BLACKBOX_DIR = os.path.join(HERE, "logs")
+OFFBATTLE_RECENT = 10.0    # 最近幾秒內還在對戰，掉出對戰畫面才存回放（剛開腳本就在大廳不存）
 
 
 # ===== 斷線恢復（recover.py）=====
@@ -191,6 +196,50 @@ def record_late(img, now, wave_state, out_dir=None, async_save=False, is_late=No
 
 _WD = None
 ERRORS = B.ERRORS       # __main__ 外殼會加這個（跟 bot.py 同一個 list，B.health 讀得到）
+_BB = None
+
+
+def _bb():
+    """模組層級的黑盒子（出錯重來時沿用，事故前的緩衝才不會丟）。"""
+    global _BB
+    if _BB is None or _BB.root != BLACKBOX_DIR:
+        _BB = blackbox.BlackBox(BLACKBOX_DIR, enabled=RECORD_BLACKBOX)
+    _BB.enabled = RECORD_BLACKBOX
+    return _BB
+
+
+def _bb_info(wb, maint, extra=""):
+    s = (f"回合 {wb.max_wave}｜狀態 {wb.wave_state}｜維持期 {'是' if maint else '否'}｜"
+         f"雙王 {'是' if wb.is_late else '否'}｜boss 已出場 {'是' if wb.boss_out else '否'}")
+    return s + (f"｜{extra}" if extra else "")
+
+
+def _bb_dump(bb, reason, img, wb, maint, extra=""):
+    if bb is None:
+        return
+    d = bb.dump(reason, img, info=_bb_info(wb, maint, extra))
+    if d:
+        print(stamp(), f"黑盒子：已存事故前 {blackbox.RING_SEC:.0f} 秒慢動作回放 → {os.path.relpath(d, HERE)}", flush=True)
+
+
+_BB_EVENT_KEYS = (("沒反應", "silence"), ("現身出口", "bossexit"), ("現身左路", "bossleft"), ("逾時：立刻", "timeout"))
+
+
+def _bb_events(bb, acts, img, wb, maint):
+    if bb is None or not acts:
+        return
+    joined = "；".join(acts)
+    for key, code in _BB_EVENT_KEYS:
+        if key in joined:
+            bb.event(code, img, info=_bb_info(wb, maint, joined[:200]))
+
+
+def _bb_wave(bb, wb, img, now):
+    if bb is None:
+        return
+    name = bb.wave_tick(img, wb.max_wave or None, now, B.card_bonus)
+    if name:
+        print(stamp(), f"黑盒子：高回合樣本存檔 → {os.path.relpath(name, HERE)}", flush=True)
 
 
 def main(argv=None):
@@ -243,6 +292,8 @@ def main(argv=None):
     wd = None if args.dry else _WD
     if wd is not None and hasattr(B, "WD"):
         B.WD = wd                        # bot.health 的健康紀錄會印 wd.summary()
+    bb = None if args.dry else _bb()
+    last_inb_t = -1e9      # 最後一次在對戰畫面的時間（黑盒子判斷「戰中掉出」用）
     while True:
         try:
             img = c.screencap()
@@ -256,6 +307,11 @@ def main(argv=None):
                 raise e
         ticks += 1
         inb = B.in_battle(img)
+        if bb is not None:
+            t_bb = time.time()
+            bb.feed(img, t_bb)
+            if inb:
+                last_inb_t = t_bb
         if not layout_init and (inb or args.dry):
             layout_init = True
             c.force_layout("practice" if restart_practice.screen_state(img) == "practice" else "coop")
@@ -273,10 +329,13 @@ def main(argv=None):
             critical = False         # 不在對戰畫面時絕不延後 Watchdog 探測／記憶體重開／健康檢查
             boss_crit = False
         if wd is not None:
-            n_ld_before = getattr(wd, "n_ld", 0)
+            rec_before = (getattr(wd, "n_ld", 0), getattr(wd, "n_game", 0), getattr(wd, "n_cap", 0))
             wd.tick(img, inb, defer_slow=boss_crit and inb)    # 斷線／當機恢復（僅王波期間延後慢探測，45+ 偶數小怪波照常巡檢）
-            if getattr(wd, "n_ld", 0) > n_ld_before:
+            rec_after = (getattr(wd, "n_ld", 0), getattr(wd, "n_game", 0), getattr(wd, "n_cap", 0))
+            if rec_after[0] > rec_before[0]:
                 B.lower_priority()   # 雷電剛被重開：重新確認宿主防干擾設定
+            if rec_after != rec_before:
+                _bb_dump(bb, "ldrecover", img, wb, maint)   # 緩衝不收凍結畫面 → 留的是凍結「之前」5 秒
         if not args.dry and not boss_crit and time.time() - health_at >= B.HEALTH_EVERY:
             health_at = B.health(ticks, health_at, B.ERRORS)
             if wd is not None and not hasattr(B, "WD"):    # bot.health 沒印恢復摘要時自己補一行
@@ -297,6 +356,8 @@ def main(argv=None):
                 print(stamp(), "不在對戰畫面，暫停動作", flush=True)
                 paused = True
                 paused_at = time.time()
+                if paused_at - last_inb_t <= OFFBATTLE_RECENT:
+                    _bb_dump(bb, "offbattle", img, wb, maint)   # 戰中掉出或比賽結束：留下結束前 5 秒
             if not args.dry and sword_close_n < 4 and "sword" in B.DICE and B.sword_menu_open(img):
                 c.tap(c.UPGRADE_X[B.DICE.index("sword")], c.UPGRADE_Y)
                 sword_close_n += 1
@@ -350,6 +411,7 @@ def main(argv=None):
         wave_done = None
         if maint and MAINT_PARTIAL and wb.waiting_boss() and last_board is not None and tnow - last_full < MAINT_FULL_EVERY:
             w_acts, hold, boss_wave, keep = wb.update_wave(img, tnow)
+            _bb_wave(bb, wb, img, tnow)
             if wb.waiting_boss():
                 record_late(img, tnow, wb.wave_state, async_save=True, is_late=wb.is_late)
                 wb.out_since = None
@@ -398,6 +460,7 @@ def main(argv=None):
                 desc = "、".join(f"{cell_zh(i)} {B.label(board[i])}（要{B.ZH.get(B.WANT[i].split('_')[0], B.WANT[i])}）"
                                  for i in bad)
                 print(stamp(), f"版面跑掉：{desc}，回到排版", flush=True)
+                _bb_dump(bb, "layout", img, wb, maint, desc)
                 maint, ok_since = False, None
                 maint_melody.clear()
                 last_ok.clear()
@@ -436,6 +499,7 @@ def main(argv=None):
         # 巨石觸發最優先：滿藍 → 紅巨石
         # 維持期小怪／留藍回合啟用 single_red 保護其餘紅巨石不動；Boss 回合解除單紅改多紅並行爆發，讓王連技能都放不出來就秒殺
         acts, hold, boss_wave, keep = wave_done if wave_done is not None else wb.update_wave(img, now)
+        _bb_wave(bb, wb, img, now)
         single_red = maint and MAINT_SINGLE_RED and not boss_wave
         fired, trig_acts = wb.trigger_boulders(img, board, fresh, lr.banned, now, hold, boss_wave, keep,
                                                allow_trigger=True, single_red=single_red)
@@ -473,6 +537,7 @@ def main(argv=None):
             last_fired[i] = now
         if acts:
             print(stamp(), "；".join(acts), flush=True)
+            _bb_events(bb, acts, img, wb, maint)
         if args.seconds and time.time() - start > args.seconds:
             break
         # 有實際動作（不只升級）就回到最快；閒著就每輪多睡 0.25 秒，上限 IDLE_MAX_BOULDER
@@ -498,6 +563,10 @@ def run_forever():
             traceback.print_exc(file=sys.stdout)
             crashes = [t for t in crashes if time.time() - t < 300] + [time.time()]
             ERRORS[0] += 1
+            if _BB is not None and _BB.enabled:
+                d = _BB.dump("exception", None, info=traceback.format_exc()[-1500:].replace("\n", " / "))
+                if d:
+                    print(stamp(), f"黑盒子：已存例外前 {blackbox.RING_SEC:.0f} 秒回放 → {os.path.relpath(d, HERE)}", flush=True)
             if "--dry" in sys.argv or "--seconds" in sys.argv:
                 raise          # 測試模式 → 真的停
             mem = "MemoryError" in traceback.format_exc()

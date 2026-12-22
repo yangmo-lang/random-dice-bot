@@ -159,6 +159,8 @@ def install(frames, cost, record_dir, mods):
             m.RECORD_LATE = bool(record_dir)
             if record_dir:
                 m.LATE_DIR = record_dir
+        if hasattr(m, "RECORD_BLACKBOX"):
+            m.RECORD_BLACKBOX = False      # 離線模擬不寫 logs/events、crash、milestones
     return clock, log
 
 
