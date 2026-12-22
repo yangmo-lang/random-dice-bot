@@ -53,19 +53,42 @@ def plan_inputs(b):
 
 # ============================================================ A. 牌組載入 ============================================================
 def t_deck_loading():
-    check("巨扭（旋律）：紅巨石最多 6 顆", B.MAX_REDS == 6)
-    check("巨扭（旋律）：升級順序是巨石、扭曲", B.UPGRADE_ORDER == [0, 1])
+    check("巨扭（旋律）：紅巨石最多 6 顆，第 15 回合結束以前最多 3 顆", B.MAX_REDS == 6 and B.MAX_REDS_KNIGHT == 3)
+    check("巨扭（旋律）：升級順序是巨石、扭曲，鈕亮滿 6 秒才升", B.UPGRADE_ORDER == [0, 1] and B.UPGRADE_WAIT == 6.0)
     check("巨扭（旋律）：五種骰子是 巨石、扭曲、旋律、小丑、魔劍", B.DICE == ["boulder", "warp", "melody", "joker", "sword"])
     warps = sorted(i for i, w in B.WANT.items() if w == "warp")
     check("版面：扭曲在第 1 行第 1 列、第 1 行第 4 列、第 3 行第 1 列", warps == list(WARPS), str(warps))
     check("版面：其餘 12 格都是巨石（不分紅藍）", sum(w.startswith("boulder") for w in B.WANT.values()) == 12)
     B.apply_deck("巨扭")
     try:
-        check("切回巨扭：紅巨石不限（MAX_REDS = 0）", B.MAX_REDS == 0)
+        check("切回巨扭：紅巨石不限（MAX_REDS = 0）、升級不等", B.MAX_REDS == B.MAX_REDS_KNIGHT == 0 and B.UPGRADE_WAIT == 0)
         check("切回巨扭：骰子是 巨石、扭曲、轉換、小丑、魔劍", B.DICE == ["boulder", "warp", "transfer", "joker", "sword"])
     finally:
         B.apply_deck("巨扭（旋律）")
     check("再切回旋律牌組：MAX_REDS 又是 6", B.MAX_REDS == 6)
+
+
+def t_upgrade_wait():
+    """升一級的 SP 夠召喚一兩次：升級鈕亮滿 UPGRADE_WAIT 秒才按，中間暗掉（SP 被召喚用掉）就重算。"""
+    clock, lit, taps = Clock(), {0, 1}, []
+    with S.patched(B_time=clock, B_upgrade_ok=lambda im, k: k in lit, c_tap=lambda x, y: taps.append(c.UPGRADE_X.index(x))):
+        lr = B.LayoutRunner()
+
+        def run(secs, wait):
+            taps.clear()
+            for _ in range(int(secs / 0.5)):
+                lr.try_upgrade(IMG, [], wait)
+                clock.now += 0.5
+            return list(taps)
+
+        check("升級鈕剛亮 5.5 秒：還不升", run(5.5, 6.0) == [])
+        check("亮滿 6 秒：升一次，下一次再等 6 秒", len(run(6.0, 6.0)) == 1 and len(run(6.0, 6.0)) == 1)
+        lit.clear()
+        run(0.5, 6.0)
+        lit.update({0, 1})
+        check("中間暗掉：重新等 6 秒", run(5.5, 6.0) == [] and len(run(1.0, 6.0)) == 1)
+        lr.up_lit.clear()
+        check("不等（維持期、其他牌組）：亮著就升，巨石、扭曲輪流", run(2.0, 0.0) in ([0, 1, 0, 1], [1, 0, 1, 0]))
 
 
 # ============================================================ B. 旋律不留 ============================================================
@@ -212,7 +235,7 @@ def t_plan_melody_joker():
 
 
 # ============================================================ G / H. 主步驟 ============================================================
-def run_steps(board_at, secs, every=0.3):
+def run_steps(board_at, secs, every=0.3, red_cap=None):
     """跑 LayoutRunner.step 幾輪（跟 test_layout.play 同寫法）；魔劍用假的（記錄砍哪格、回 "ok"），分解一直冷卻中。
     回傳 (動作 [(秒, 訊息)], 魔劍砍的 [(秒, 格)], 拖曳 [(秒, 來源, 目標)], LayoutRunner)。"""
     clock = Clock()
@@ -236,6 +259,7 @@ def run_steps(board_at, secs, every=0.3):
                    B_upgrade_ok=lambda im, k: False, B_sword_pick=sword_pick,
                    c_drag_cell=drag, c_swipe=nop, c_tap=nop, c_screencap=lambda: IMG, c_sleep=clock.sleep):
         lr, seen, stable = B.LayoutRunner(), {}, {}
+        lr.red_cap = red_cap
         while clock.now - t0 < secs:
             clock.now += every
             board, fresh = B.merge_board_reads(board_at(clock.now - t0), seen, stable, clock.now)
@@ -247,6 +271,36 @@ def run_steps(board_at, secs, every=0.3):
                 stable.pop(i, None)
             acts_all += [(round(clock.now - t0, 1), a) for a in acts]
     return acts_all, swords, drags, lr
+
+
+def t_fewer_reds_before_knight():
+    """第 15 回合結束以前紅最多 3 顆：藍多，騎士出生那一刻滿藍才夠，不會整盤被換掉（2026-12-23）。"""
+    wb = B.WaveBossTracker()
+
+    def cap(wave, late=False):
+        wb.max_wave, wb.is_late = wave, late
+        return wb.red_cap()
+
+    check("紅上限：第 1～15 回合 3 顆，第 16 回合起 6 顆", [cap(w) for w in (1, 9, 15, 16, 40)] == [3, 3, 3, 6, 6])
+    check("讀不到回合數（練習模式）、45 回合後：6 顆", cap(0) == 6 and cap(0, True) == 6 and cap(51, True) == 6)
+    with S.patched(B_MAX_REDS_KNIGHT=0):
+        check("牌組沒設 MAX_REDS_KNIGHT：照 MAX_REDS", cap(3) == 6)
+
+    # 5 紅、第 3 行第 4 列是錯位的 2 點小丑、第 3 行第 5 列是可用的 5 點旋律
+    b = board_of(reds=(1, 2, 4, 7, 8), pips={1: 3, 2: 6}, c13=("joker", 2, None), c14=("melody", 5, None))
+    _, _, drags, _ = run_steps(lambda t: b, 3)
+    check("5 紅、上限 6：旋律不拿紅去換", not any(d[1:] == (14, 2) for d in drags), str(drags))
+    _, _, drags, _ = run_steps(lambda t: b, 3, red_cap=4)
+    check("同一盤面、上限 4：旋律拿點數最接近的紅（第 1 行第 3 列）去換", drags and drags[0][1:] == (14, 2), str(drags))
+    keepers, fodder, _ = plan_inputs(b)
+    B.release_reds(b, keepers, fodder, cap=4)
+    check("上限 4：點數最低的紅（第 1 行第 2 列）當成放錯", fodder == {1, 13, 14}, str(fodder))
+
+    caps = []
+    with S.patched(B_release_reds=lambda *a: caps.append(a[4])):
+        run_steps(lambda t: b, 0.3, red_cap=4)
+        run_steps(lambda t: board_of(reds=(1, 2, 4, 7, 8)), 0.3, red_cap=4)
+    check("15 格都放對了：不為了騎士再拆紅", caps[0] == 4 and caps[-1] is None, str(caps))
 
 
 def sword_board(melody_color):
@@ -309,6 +363,21 @@ def t_sword_lock_survives_pause():
     check("鎖住的滿藍不拿去觸發，別顆照常", [m[0] for m in mv] == [5], str(mv))
     lr.reset_match()
     check("換一場：清掉", lr.sword_victim is None and lr.no_trigger() == {})
+
+
+def t_sword_lock_on_released_red():
+    """紅太多，砍一顆本來就在巨石格的紅：鎖住那 10 秒整格看不清楚，程式記得的還是「放對的紅巨石」，不能因此解除鎖定。
+    2026-12-23 連線：解除之後巨石打它兩發、合成拉它一次，全都沒反應。"""
+    b = board_of(reds=(1, 2, 4, 7, 8), c13=("sword", 1, None))
+    _, swords, _, _ = run_steps(lambda t: b, 2, red_cap=3)
+    t0, v = swords[0]
+    check("5 紅、上限 3：魔劍砍站在巨石格的紅（第 1 行第 2 或 3 列）", v in (1, 2), str(swords))
+    _, swords, _, lr = run_steps(lambda t: {**b, v: ("unknown", 0, None)} if t > t0 else b, t0 + 8, red_cap=3)
+    check("砍下去 8 秒、整格看不清楚：還鎖著，巨石不打它", len(swords) == 1 and v in lr.no_trigger(), str((swords, lr.sword_victim)))
+    _, swords, _, lr = run_steps(lambda t: {**b, v: ("boulder", 7, "blue")} if t > t0 else b, t0 + 8, red_cap=3)
+    check("砍下去後讀成別的顏色的巨石：一樣還鎖著", v in lr.no_trigger(), str(lr.sword_victim))
+    _, swords, _, lr = run_steps(lambda t: {**b, v: ("empty", 0, None)} if t > t0 + 5 else b, t0 + 8, red_cap=3)
+    check("那格變空了：解鎖", v not in lr.no_trigger(), str(lr.sword_victim))
 
 
 # ============================================================ I. 只剩魔劍和小丑放錯 ============================================================
@@ -401,8 +470,9 @@ def t_game_regression():
 
 if __name__ == "__main__":
     try:
-        for t in (t_deck_loading, t_melody_never_kept, t_joker_skips_melody, t_release_reds, t_plan_melody_red,
-                  t_plan_melody_joker, t_swap_before_sword, t_swap_no_response, t_sword_lock_survives_pause, t_sword_picks_itself,
+        for t in (t_deck_loading, t_upgrade_wait, t_melody_never_kept, t_joker_skips_melody, t_release_reds, t_plan_melody_red,
+                  t_plan_melody_joker, t_fewer_reds_before_knight, t_swap_before_sword, t_swap_no_response, t_sword_lock_survives_pause, t_sword_lock_on_released_red,
+                  t_sword_picks_itself,
                   t_cooling_vision, t_game_regression):
             t()
     finally:

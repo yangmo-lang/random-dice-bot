@@ -44,11 +44,14 @@ import core as c
 IMG = np.zeros((960, 540, 3), np.uint8)
 KINDS = ["boulder", "warp", "melody", "joker", "sword"]
 MELODY_CD = 49.7        # 旋律交換後這顆的冷卻（實測）
-CHARGE_1 = 15.0         # 1 點藍巨石充滿要幾秒，n 點 = 15 ÷ n（合作錄影 mon4 實測：1 點 15、2 點 7、3 點 5、4 點 4、5 點 3 秒）
+CHARGE_1 = 15.0         # 1 點藍巨石充滿要幾秒，n 點 = 這個 ÷ n。看巨石階級（--charge）：2026-12-23 四場連線量到階級 12 是 15.1 秒（387 次）、階級 9 是 21.0 秒（262 次）
 HOLD_SEC = 20.0         # 騎士前一回合約 20 秒：滿藍留著，只打多出來的
 DECOMP_CD = 60.0
 SWORD_LOCK = 10.0
 UP_COST = [100, 200, 400, 700]
+# 開局到現在總共拿到多少 SP（含開局 100）：2026-12-23 四場連線、從畫面上的 SP、召喚費用、升級等級反推，兩邊拿到的一樣多
+SP_REAL = [(0, 100), (27, 465), (61, 980), (90, 1730), (118, 2520), (151, 3730), (180, 4900), (208, 5880), (241, 7310),
+           (270, 8850), (299, 10250), (332, 12060), (360, 13650), (421, 17600), (479, 21200), (540, 25000), (601, 28700)]
 CAP = 1800.0
 DECK = "巨扭（旋律）"
 MAX_REDS = 6            # 完成的條件：紅巨石 1～6 顆（使用者：6 紅 6 藍）
@@ -93,6 +96,14 @@ class Die:
         self.k, self.p, self.col, self.ready, self.lock, self.charge = k, p, col, ready, lock, charge
 
 
+def sp_total(t):
+    """開局 t 秒時總共拿到多少 SP（SP_REAL 內插，超過表尾用最後一段的速度）。"""
+    for (a, x), (z, y) in zip(SP_REAL, SP_REAL[1:]):
+        if t <= z:
+            break
+    return x + (y - x) * (t - a) / (z - a)
+
+
 def apply_sets(sets):
     """--set KEY=VAL：暫時改 bot 的大寫參數；bot 沒有這個名字就報錯（打錯字不要默默沒作用）。"""
     for s in sets:
@@ -102,7 +113,9 @@ def apply_sets(sets):
         setattr(B, k, ast.literal_eval(v))
 
 
-def init_worker(sets):
+def init_worker(sets, charge=CHARGE_1):
+    global CHARGE_1
+    CHARGE_1 = charge
     B.apply_deck(DECK)
     apply_sets(sets)
 
@@ -117,14 +130,22 @@ def game(seed, o, trace=None, ally=None):
     o["knight_kill"]：騎士出生時滿藍夠多就當場打死、不換盤（14 場實戰：出生 1 秒內 4 發以上 7 場都沒被換，3 發 3 場換 2 場，
     2 發以下 4 場全換）；這時 t14／t15／goal 都從開局算（被換盤的話是「重新排好」的時間），多記 shuf = 有沒有被換盤、
     kblue = 騎士出生時有幾顆滿藍。
-    o["miss"]：拖曳有這個機率遊戲沒收到（實戰紀錄 643 次合成有 48 次沒反應）。"""
+    o["miss"]：拖曳有這個機率遊戲沒收到（實戰紀錄 643 次合成有 48 次沒反應）。
+    以下是 2026-12-23 四場連線量到、原本沒算進去的：
+    o["sp_real"]：SP 收入用 SP_REAL（原本的公式 5 分鐘後多算兩成以上）。
+    o["summon_miss"]：按完召喚 0.15 秒內的拖曳，有這個機率遊戲不理（40 次漏 13 次；只拖 102 次漏 0 次）。
+    o["knight_need"]：騎士出生時要幾顆滿藍才擋得住。階級 12 是 4，3 顆時三場有兩場被換盤；
+    階級 9 是 5，4 顆時三場全換（轉盤時還剩 3700～4700 血）。
+    o["leak"]：第 14 回合有這個機率需要 1～3 發才清得掉小怪。怪在騎士前 16～6.5 秒走在扭曲範圍，bot 肯打的就在這時打掉；
+    到前 6.5 秒還沒清完就是快漏怪，不管留幾顆都得一發一發打到清完（四場連線：騎士前 5～8 秒打了 0、3、1、2 發）。
+    o["lion"]：這一秒獅子王怒吼，每顆骰子三分之一機會少 1 點，1 點的直接不見（第 25 回合）。"""
     rnd, clock = random.Random(seed), Clock()
     want = {i: w.split("_")[0] for i, w in B.WANT.items()}
     late = o["start"] == "late"
     t0 = clock.now
     off = 600.0 if late else 0.0                  # 收入公式用的 t = 開局後秒數（late 從 600 算）
     st = dict(sp=5000.0 if late else 100.0, sp_at=t0, n=o["late_summons"] if late else 0, sword_at=-1e9,
-              decomp_at=t0 if late else t0, trig_at=t0, help_at=t0 + 45.0)
+              decomp_at=t0 if late else t0, trig_at=t0, help_at=t0 + 45.0, tap_at=-1e9, shot_at=-1e9)
     lv = [1] * 5
     cnt = dict(merge=0, joker=0, sword=0, decompose=0, summon=0, mel_ok=0, mel_nr=0, drag_nr=0, upgrade=0)
     summon_min = [0, 0]                           # 第 1、2 分鐘召喚幾顆
@@ -157,7 +178,10 @@ def game(seed, o, trace=None, ally=None):
     def accrue():
         """SP 累積到現在：收入每秒 4.5 + 13.7*(t/60)，積分。"""
         a, z = st["sp_at"] - t0 + off, clock.now - t0 + off
-        st["sp"] += 4.5 * (z - a) + 13.7 / 120.0 * (z * z - a * a)
+        if o.get("sp_real"):
+            st["sp"] += sp_total(z) - sp_total(a)
+        else:
+            st["sp"] += 4.5 * (z - a) + 13.7 / 120.0 * (z * z - a * a)
         st["sp_at"] = clock.now
 
     def settle():
@@ -182,6 +206,7 @@ def game(seed, o, trace=None, ally=None):
             accrue()
             free = [i for i in range(15) if b[i] is None]
             cost = 10 * (st["n"] + 1)
+            st["tap_at"] = clock.now
             if free and st["sp"] >= cost:
                 st["sp"] -= cost
                 st["n"] += 1
@@ -198,10 +223,11 @@ def game(seed, o, trace=None, ally=None):
 
     def drag(i, j, *_):
         """c.drag_cell：合成／小丑複製／旋律換點數。拖一次花 0.12 秒。"""
+        quick = clock.now - st["tap_at"] < 0.15
         clock.now += 0.12
         settle()
         a, d = b[i], b[j]
-        if o.get("miss") and rnd.random() < o["miss"]:
+        if (o.get("miss") and rnd.random() < o["miss"]) or (quick and o.get("summon_miss") and rnd.random() < o["summon_miss"]):
             cnt["mel_nr" if a is not None and a.k == "melody" and d is not None and d.k != "melody" else "drag_nr"] += 1
             return
         if i == j or a is None or d is None or a.lock or d.lock:
@@ -232,7 +258,13 @@ def game(seed, o, trace=None, ally=None):
             return
         i = c.COLS_X.index(x) + 5 * c.ROWS_Y.index(y)
         if b[i] is not None and not b[i].lock and clock.now >= st["decomp_at"]:
-            b[i] = None
+            n, b[i] = b[i].p, None
+            # 分解 N 點的骰子，別的骰子有 N 顆各 +1 點；充滿的藍巨石被加點會重新充能（2026-12-23 連線 127 次，見 巨扭流程.md）
+            up = [d for d in b if d is not None and d.p < 7]
+            for d in rnd.sample(up, min(n, len(up))):
+                d.p += 1
+                if d.k == "boulder":
+                    d.charge = clock.now + CHARGE_1 / d.p
             st["decomp_at"] = clock.now + DECOMP_CD
             cnt["decompose"] += 1
 
@@ -267,22 +299,45 @@ def game(seed, o, trace=None, ally=None):
         return [i for i, d in enumerate(b)
                 if d is not None and d.k == "boulder" and d.col == "blue" and clock.now >= d.charge and not d.lock]
 
-    def trigger():
-        """每 3 秒：點數最高的滿藍打點數最高的紅（跟 plan_boulders_all 同一套挑法），一半機會兩顆整顆互換位置；藍的重新充能。
-        騎士前一回合只打多出來的（跟 WaveBossTracker.trigger_boulders 的 eff_keep 同一套算法）。"""
-        st["trig_at"] = clock.now + 3.0
-        blues, reds = ready_blues(), [i for i, d in enumerate(b) if d is not None and d.k == "boulder" and d.col == "red" and not d.lock]
-        if kn and kn - HOLD_SEC <= clock.now - t0 < kn:
-            n = sum(d is not None and d.k == "boulder" and d.col == "blue" for d in b)
-            if len(blues) <= min(B.BOSS_KEEP_KNIGHT, n - 1):
-                return
-        if not blues or not reds:
-            return
-        i, j = max(blues, key=lambda x: b[x].p), max(reds, key=lambda x: b[x].p)
+    def shoot(i, reds):
+        """藍 i 打點數最高的紅，一半機會兩顆整顆互換位置；藍的重新充能。打過的紅從 reds 拿掉（一輪一顆紅只打一次）。"""
+        j = max(reds, key=lambda x: b[x].p)
+        reds.remove(j)
         b[i].charge = clock.now + CHARGE_1 / b[i].p
         if rnd.random() < 0.5:
             b[i], b[j] = b[j], b[i]
             trig.update((i, j))
+
+    def before_knight(left):
+        """騎士前一回合（o["leak"]）：每輪照 bot 的留石規則最多打一發，left = 離騎士出生幾秒。
+        場上有小怪時，超過要留的、騎士出生前充得回來的，不管需不需要都會打；快漏了（left <= 6.5 還沒清完）才動到要留的。"""
+        blues = sorted(ready_blues(), key=lambda x: -b[x].p)
+        reds = [i for i, d in enumerate(b) if d is not None and d.k == "boulder" and d.col == "red" and not d.lock]
+        if not blues or not reds or left > 16.0 or clock.now - st["shot_at"] < 0.3 or (need[0] <= 0 and left <= 4.5):
+            return
+        n = sum(d is not None and d.k == "boulder" and d.col == "blue" for d in b)
+        free = ([i for i in blues if CHARGE_1 / b[i].p + B.CHARGE_SLACK <= left]       # 主程式自己量得到充電秒數（charge_sec）
+                if hasattr(B, "KNIGHT_PRE_SEC") else [])
+        if (free or len(blues) > min(B.BOSS_KEEP_KNIGHT, n - getattr(B, "KNIGHT_SPARE", 1))
+                or (need[0] > 0 and left <= 6.5 and clock.now - st["shot_at"] >= 0.6)):
+            shoot((free or blues)[0], reds)
+            need[0] -= 1
+            st["shot_at"] = clock.now
+
+    def trigger():
+        """每 3 秒：點數最高的滿藍打點數最高的紅（跟 plan_boulders_all 同一套挑法），一半機會兩顆整顆互換位置；藍的重新充能。
+        騎士前一回合只打多出來的（跟 WaveBossTracker.trigger_boulders 的 eff_keep 同一套算法）。
+        o["leak"]：滿藍一次全放（怪進扭曲範圍就全放，2026-12-23 四場在騎士前 25 秒左右都放掉 3～5 顆），騎士前一回合開始時幾乎都沒充滿。"""
+        st["trig_at"] = clock.now + 3.0
+        blues, reds = ready_blues(), [i for i, d in enumerate(b) if d is not None and d.k == "boulder" and d.col == "red" and not d.lock]
+        if kn and kn - HOLD_SEC <= clock.now - t0 < kn:
+            n = sum(d is not None and d.k == "boulder" and d.col == "blue" for d in b)
+            if o.get("leak") or len(blues) <= min(B.BOSS_KEEP_KNIGHT, n - getattr(B, "KNIGHT_SPARE", 1)):
+                return
+        if not blues or not reds:
+            return
+        for i in sorted(blues, key=lambda x: -b[x].p)[:len(reds) if o.get("leak") else 1]:
+            shoot(i, reds)
 
     def right(i):
         return b[i] is not None and b[i].k == want[i]
@@ -349,6 +404,10 @@ def game(seed, o, trace=None, ally=None):
                  c_tap=tap, c_drag_cell=drag, c_swipe=swipe, c_screencap=lambda: IMG, c_sleep=clock.sleep)
     res = dict(t14=CAP, t15=CAP, goal=CAP)
     kn, k0 = o.get("knight") or 0.0, 0.0               # 還沒發生的騎士換盤時間；k0 = t14／t15／goal 從第幾秒起算
+    need = [0]                                         # 騎士前一回合還要幾發才清得掉小怪
+    if kn and o.get("leak") and rnd.random() < o["leak"]:
+        need[0] = rnd.choice((1, 2, 3))
+    lion = o.get("lion") or 0.0
     right_sum, last_t, cap_t = 0.0, t0, 300.0
     full = bool(o.get("full"))
     maint = False                                      # 維持期：goal 之後不再下指令
@@ -368,11 +427,21 @@ def game(seed, o, trace=None, ally=None):
                 partner()
             if clock.now >= st["trig_at"]:
                 trigger()
+            if kn and o.get("leak") and 0 < kn - (clock.now - t0) <= HOLD_SEC:
+                before_knight(kn - (clock.now - t0))
+            if lion and clock.now - t0 >= lion:
+                lion = 0.0
+                for i, d in enumerate(b):
+                    if d is not None and rnd.random() < 1 / 3:
+                        d.p -= 1
+                        if d.p <= 0:
+                            b[i] = None
             board, fresh = B.merge_board_reads(view(), seen, stable, clock.now)
             fired = set(trig)
             trig.clear()
             if not maint:
                 lr.expire_banned(clock.now)
+                lr.red_cap = (getattr(B, "MAX_REDS_KNIGHT", 0) or None) if kn and o.get("knight_kill") and not late else None
                 lr.step(IMG, clf, board, fresh, seen, stable, fired, [], clock.now, False)
                 for i in fired:
                     seen.pop(i, None)
@@ -382,7 +451,8 @@ def game(seed, o, trace=None, ally=None):
             t = clock.now - t0                                     # 這一輪（含動作）結束時的秒數
             if kn and t >= kn and o.get("knight_kill"):
                 n = len(ready_blues()) if any(d is not None and d.k == "boulder" and d.col == "red" for d in b) else 0
-                res.update(kblue=n, shuf=int(n < 3 or n == 3 and rnd.random() < 2 / 3))
+                enough = o.get("knight_need") or 4
+                res.update(kblue=n, shuf=int(n < enough - 1 or n == enough - 1 and rnd.random() < (2 / 3 if enough <= 4 else 1)))
                 if not res["shuf"]:
                     kn = 0.0
                     if reached and not full:
@@ -459,18 +529,26 @@ def main():
                     help="1 = 騎士出生時滿藍夠多（4 顆以上）就不換盤，時間一律從開局算")
     ap.add_argument("--miss", type=float, default=0, help="每次拖曳遊戲沒收到的機率（實戰約 0.07）；0 = 都收得到")
     ap.add_argument("--misread", type=float, default=0, help="充滿的 1 點巨石讀錯點數的機率（2026-12-23 補模板前實測 0.61，補之後約 0.03）")
+    ap.add_argument("--sp-real", type=int, choices=(0, 1), default=0, help="1 = SP 收入用 2026-12-23 連線實測的表")
+    ap.add_argument("--summon-miss", type=float, default=0, help="按完召喚馬上拖，遊戲不理的機率（實測 0.32）")
+    ap.add_argument("--knight-need", type=int, default=4, help="騎士出生時要幾顆滿藍才擋得住：階級 12 是 4、階級 9 是 5")
+    ap.add_argument("--leak", type=float, default=0, help="騎士前一回合的小怪要巨石 1～3 發才清得掉的機率（連線實測約 0.9）")
+    ap.add_argument("--lion", type=float, default=0, help="開局後第幾秒獅子王怒吼（實測約 385）；0 = 沒有")
+    ap.add_argument("--charge", type=float, default=CHARGE_1, help="1 點藍巨石充滿要幾秒：階級 12 是 15、階級 9 是 21")
     ap.add_argument("--jobs", type=int, default=6)
     ap.add_argument("--json", default=None, help="每局原始數字存這個檔")
     a = ap.parse_args()
     o = dict(start=a.start, wrong=a.wrong, help_gap=a.help_gap, see=a.see, keep_source=a.keep_source,
-             late_summons=a.late_summons, knight=a.knight, knight_kill=a.knight_kill, miss=a.miss, misread=a.misread)
-    init_worker(a.set)                            # 先在主行程驗一次：打錯名字直接報錯（放進 Pool 初始化會無限重生子行程）
+             late_summons=a.late_summons, knight=a.knight, knight_kill=a.knight_kill, miss=a.miss, misread=a.misread,
+             sp_real=a.sp_real, summon_miss=a.summon_miss, knight_need=a.knight_need, leak=a.leak, lion=a.lion)
+    init_worker(a.set, a.charge)                  # 先在主行程驗一次：打錯名字直接報錯（放進 Pool 初始化會無限重生子行程）
     t_wall = time.time()
-    with mp.Pool(max(1, a.jobs), initializer=init_worker, initargs=(a.set,)) as pool:
+    with mp.Pool(max(1, a.jobs), initializer=init_worker, initargs=(a.set, a.charge)) as pool:
         rows = pool.map(_job, [(a.seed0 + s, o) for s in range(a.games)], chunksize=2)
     wall = time.time() - t_wall
     print(f"程式碼：{CODE_DIR}｜start={a.start} wrong={a.wrong} help-gap={a.help_gap} see={a.see} "
-          f"keep-source={a.keep_source} knight={a.knight} miss={a.miss} misread={a.misread} set={a.set or '無'}｜{a.games} 局，牆鐘 {wall:.0f} 秒")
+          f"keep-source={a.keep_source} knight={a.knight} miss={a.miss} misread={a.misread} sp-real={a.sp_real} "
+          f"summon-miss={a.summon_miss} knight-need={a.knight_need} leak={a.leak} lion={a.lion} charge={a.charge} set={a.set or '無'}｜{a.games} 局，牆鐘 {wall:.0f} 秒")
     print(f"{'指標':<12}{'平均':>9}{'中位':>9}{'P90':>9}{'標準誤':>8}  備註")
     names = [("t14", "t14 秒"), ("t15", "t15 秒"), ("goal", "goal 秒"), ("right5", "前300秒放對格"),
              ("summon1", "第1分鐘召喚"), ("summon2", "第2分鐘召喚"), ("merge", "合成"), ("joker", "小丑複製"),

@@ -338,12 +338,31 @@ def t_no_shot_at_just_swapped_red():
         check("看到來源已經放電（沒換位）：立刻接著打", second(0.25, used, two))
         check("點數不同不會合成：立刻接著打", second(0.25, full, three))
         check("過了 0.6 秒還看不出來就照打，不卡住", second(0.65, full, two))
+
+        # 剛被打的紅格讀成「充滿的藍」：來源那顆飛過去的動畫，不能拿它去打別顆紅（會合掉）
+        def from_hit_cell(dt, boss):
+            wb = B.WaveBossTracker()
+            b = {i: ("warp", 1, None) for i in range(15)}
+            b[0], b[13] = ("boulder", 1, "charged"), ("boulder", 1, "red")
+            drags.clear()
+            wb.trigger_boulders(img, b, FRESH, {}, 10.0, hold=False, boss_wave=False, keep=2)
+            assert drags == [(0, 13)], drags
+            t = wb.last_trig
+            b[0], b[13], b[2] = ("empty", 0, None), ("boulder", 1, "charged"), ("boulder", 1, "red")
+            wb.boss_out = True
+            drags.clear()
+            wb.trigger_boulders(img, b, FRESH, {}, t + dt, hold=False, boss_wave=boss, keep=2)
+            return drags == [(13, 2)]
+
+        check("剛被打的紅格讀成充滿的藍（飛行動畫）：不拿它去打別顆紅", not from_hit_cell(0.2, True) and not from_hit_cell(0.5, False))
+        check("過了 0.6 秒還是充滿的藍：真的是一顆滿藍，照打", from_hit_cell(0.65, True))
     finally:
         B.field, B.c.drag_cell = old_field, old_drag
 
 
 def t_knight_keeps_five():
-    """第 14 回合：6 顆滿藍只放 1 顆清小怪、留 5 顆等騎士；其他 boss 前、45 回合後照舊。"""
+    """第 14 回合：6 顆滿藍只放 1 顆清小怪、留 5 顆等騎士；不到 5 顆就全留，怪快漏了才放。其他 boss 前、45 回合後照舊。
+    以前 5 顆只留 4 顆：2026-12-23 連線五顆剛一起充滿就放掉一顆，5 秒後騎士出生差 3930 血沒打死，整盤被換掉。"""
     import numpy as np
     img = np.zeros((960, 540, 3), np.uint8)
     old_field, old_drag = B.field, B.c.drag_cell
@@ -364,12 +383,105 @@ def t_knight_keeps_five():
 
     try:
         check("騎士前 6 顆滿藍：留 5 放 1", shots(6, B.BOSS_KEEP_KNIGHT, knight_next=True) == 1)
-        check("騎士前 5 顆滿藍：留 4 放 1", shots(5, B.BOSS_KEEP_KNIGHT, knight_next=True) == 1)
+        check("騎士前 5 顆滿藍：全留", shots(5, B.BOSS_KEEP_KNIGHT, knight_next=True) == 0)
+        check("騎士前只有 3 顆滿藍：也全留", shots(3, B.BOSS_KEEP_KNIGHT, knight_next=True) == 0)
+        B.field = lambda im, **k: (True, True, True)
+        check("騎士前 5 顆滿藍、怪快漏了：放 1 顆救", shots(5, B.BOSS_KEEP_KNIGHT, knight_next=True) == 1)
+        B.field = lambda im, **k: (True, True, False)
+        check("一般 boss 前 2 顆滿藍：留 1 放 1（照舊）", shots(2, B.BOSS_KEEP_CHARGED) == 1)
         check("騎士前 8 顆滿藍：留 5 放 3", shots(8, B.BOSS_KEEP_KNIGHT, knight_next=True) == 3)
         check("一般 boss 前 6 顆滿藍：留 2 放 4（照舊）", shots(6, B.BOSS_KEEP_CHARGED) == 4)
         check("45 回合後 6 顆滿藍：至少放 2 顆清小怪（照舊）", shots(6, B.BOSS_KEEP_LATE, knight_next=True, is_late=True) == 2)
     finally:
         B.field, B.c.drag_cell = old_field, old_drag
+
+
+def t_knight_shots_that_recharge():
+    """第 14 回合：騎士出生前充得回來的滿藍先打怪，不算在留的裡面；快出生時照舊只放多出來的。
+    剛充滿那一兩張 1 點會讀成 7 點，要照充電中讀到的點數算（2026-12-23 連線）。"""
+    import numpy as np
+    img = np.zeros((960, 540, 3), np.uint8)
+    old_field, old_drag = B.field, B.c.drag_cell
+    old_rd = B.card_bonus, B.boss_info, B.wave_number, B.late_mode
+    drags = []
+    B.c.drag_cell = lambda a, c_, ms=250: drags.append((a, c_))
+    B.field = lambda im, **k: (True, True, False)
+
+    def shots(pips, since, before=None, keep=B.BOSS_KEEP_KNIGHT, charge=15.0, **state):
+        """第 5 格起依序是這些點數的滿藍，第 14 回合已經過了 since 秒：回傳打了哪幾格。
+        before = 充電時讀到的點數；charge = 這個帳號量到 1 點充滿要幾秒（None = 還沒量到）。"""
+        wb = B.WaveBossTracker()
+        wb.knight_next = True
+        wb.charge_log.extend([charge] * 5 if charge else [])
+        for k, v in state.items():
+            setattr(wb, k, v)
+        b = {i: ("warp", 1, None) for i in range(15)}
+        b.update({i: ("boulder", 7, "red") for i in range(5)})
+        if before:
+            wb.trigger_boulders(img, {**b, **{5 + k: ("boulder", p, "blue") for k, p in enumerate(before)}}, FRESH, {},
+                                5.0, hold=False, boss_wave=False, keep=2)
+        b.update({5 + k: ("boulder", p, "charged") for k, p in enumerate(pips)})
+        wb.pre_at = state.get("pre_at", 10.0)
+        drags.clear()
+        wb.trigger_boulders(img, b, FRESH, {}, 10.0 + since, hold=True, boss_wave=False, keep=keep)
+        return sorted(a for a, _ in drags)
+
+    try:
+        check("過了 8 秒：2 點要 7.5 秒，充得回來，三顆都先打；1 點要 15 秒，留著", shots((2, 2, 2, 1, 1), 8.0) == [5, 6, 7])
+        check("過了 13 秒：2 點充不回來了，全留", shots((2, 2, 2, 1, 1), 13.0) == [])
+        check("過了 13 秒、有 6 顆：只放多出來的 1 顆", len(shots((2, 2, 2, 1, 1, 1), 13.0)) == 1)
+        check("過了 13 秒：7 點只要 2 秒，照打；其他留著", shots((7, 7, 2, 1, 1), 13.0) == [5, 6])
+        check("過了 18 秒：7 點也不打了，全留", shots((7, 7, 7, 7, 7), 18.0) == [])
+        check("剛充滿讀成 7 點，充電時讀到的是 1 點：不當成充得回來", shots((7, 7, 2, 1, 1), 8.0, before=(1, 7, 2, 1, 1)) == [6, 7])
+        check("沒看到第 14 回合開頭（半路才開跑）：只放多出來的", len(shots((2, 2, 2, 1, 1, 1), 8.0, pre_at=None)) == 1)
+        check("騎士前剛開始：1 點也充得回來，五顆都先打", len(shots((1,) * 5, 2.0)) == 5)
+        check("一般 boss 前剛開始：照舊留 2 放 3", len(shots((1,) * 5, 2.0, keep=B.BOSS_KEEP_CHARGED, knight_next=False)) == 3)
+        check("充得慢的帳號（1 點 21 秒）：騎士前剛開始，1 點就充不回來，全留", shots((1,) * 5, 2.0, charge=21.0) == [])
+        check("充得慢的帳號：過了 6 秒，2 點要 10.5 秒，充得回來", shots((2, 2, 2, 1, 1), 6.0, charge=21.0) == [5, 6, 7])
+        check("充得慢的帳號：過了 10 秒，2 點就來不及了", shots((2, 2, 2, 1, 1), 10.0, charge=21.0) == [])
+        check("還沒量到：當成充得慢的", shots((1,) * 5, 2.0, charge=None) == [])
+
+        B.card_bonus, B.boss_info, B.late_mode = lambda im: 1, lambda im, **k: (0, False, False), lambda im: False
+        for first, want in ((13, 101.0), (14, None)):
+            wb, t = B.WaveBossTracker(), 100.0
+            for w in (first, first, 14, 14):
+                B.wave_number = lambda im, w=w: w
+                wb.update_wave(img, t)
+                t += 0.5 if w == 13 else 0.25
+            check(f"從第 {first} 回合開始看：第 14 回合的開頭{'記得到' if want else '不亂猜'}",
+                  wb.wave_state == "pre" and (abs((wb.pre_at or 0.0) - want) < 0.5 if want else wb.pre_at is None))
+    finally:
+        B.field, B.c.drag_cell = old_field, old_drag
+        B.card_bonus, B.boss_info, B.wave_number, B.late_mode = old_rd
+
+
+def t_learns_charge_time():
+    """藍巨石充多快看階級（實測階級 9：1 點 21 秒、階級 12：15 秒）：自己從盤面量，量到 5 次才用。"""
+    def run(charge, secs, tick=0.35, hit=None, flicker=()):
+        """15 格藍巨石（1、2、7 點各 5 格）一充滿就放電，跑 secs 秒；hit = 這一秒隊友把每格都打高 1 點；
+        flicker = 這幾秒整盤閃成充滿（特效）。"""
+        wb, t, pip = B.WaveBossTracker(), 0.0, {i: (1, 2, 7)[i % 3] for i in range(15)}
+        since = {i: 0.0 for i in range(15)}
+        while t < secs:
+            if hit is not None and t >= hit:
+                pip, hit = {i: min(7, p + 1) for i, p in pip.items()}, None
+            full = {i for i, p in pip.items() if t - since[i] >= charge / p}
+            seen = full | (set(range(15)) if any(abs(t - f) < tick / 2 for f in flicker) else set())
+            wb._true_pips({i: ("boulder", p, "charged" if i in seen else "blue") for i, p in pip.items()}, set(range(15)), t)
+            since.update({i: t for i in full})
+            t += tick
+        return wb
+
+    for charge in (15.0, 21.0):
+        wb = run(charge, 60)
+        check(f"1 點充滿 {charge:.0f} 秒的帳號：量到 {wb.charge_sec():.1f} 秒", abs(wb.charge_sec() - charge) <= 1.5)
+        wb = run(charge, 90, hit=10.0, flicker=(5.0, 33.0))
+        check(f"中間被隊友打高、閃兩次特效：還是量到 {wb.charge_sec():.1f} 秒", abs(wb.charge_sec() - charge) <= 1.5)
+    wb = run(15.0, 6)
+    check("還沒充滿過幾次：先當成充得慢的", len(wb.charge_log) < 5 and wb.charge_sec() == B.CHARGE_SEC)
+    wb = run(15.0, 60)
+    wb.reset_match()
+    check("換下一場：量到的留著（同一個帳號不會變），每格的計時清掉", abs(wb.charge_sec() - 15.0) <= 1.5 and not wb.blue_at)
 
 
 def t_single_red_anchor_tracking():
@@ -1373,6 +1485,7 @@ if __name__ == "__main__":
               t_expired_banned_dict_ignored, t_high_pip_blue_first,
               t_boss_instant_burst, t_layout_logic_fixes, t_blue_only_maintenance,
               t_stable_anti_leak_and_red_protection, t_no_shot_at_just_swapped_red, t_knight_keeps_five,
+              t_knight_shots_that_recharge, t_learns_charge_time,
               t_single_red_anchor_tracking,
               t_wave111_and_boss_warp_reserve, t_five_digit_wave_support,
               t_sword_merge_decompose_rules, t_similar_layout_and_trigger_safeguards,

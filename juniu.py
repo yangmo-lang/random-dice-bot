@@ -518,6 +518,7 @@ def main(argv=None):
         record_late(img, now, wb.wave_state, async_save=True, is_late=wb.is_late)
         _bb_knight(bb, wb, img, now, maint)
         if not maint:
+            lr.red_cap = wb.red_cap()
             img, board, fresh, now = lr.step(
                 img, clf, board, fresh, seen, stable, fired, acts, now, boss_crit,
                 practice_sp=args.practice_sp, basic=False, allow_transfer=False, allow_sword_master=False,

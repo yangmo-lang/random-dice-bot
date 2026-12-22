@@ -18,6 +18,7 @@ _os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")   # 多執行緒時 OpenBLAS
 
 import glob
 import argparse
+import collections
 import itertools
 import json
 import os
@@ -48,6 +49,7 @@ KEEP_TRANSFERS = 0       # 留幾顆轉換調整版面：拖到放錯位置的�
 # 轉換的被動會自己跟較低點數骰子隨機換位，會打亂排好的格子 → 不留，優先合掉或分解
 TRANSFER_RELEASE_AT = 12 # 版面正確格數到這個數就不留轉換，當材料處理掉
 MAX_REDS = 0             # 最多留幾顆紅巨石，多出來的當成放錯、跟其他錯位一起重抽；0 = 不限。巨扭（旋律）設 6（使用者：6 紅 6 藍）
+MAX_REDS_KNIGHT = 0      # 第 15 回合結束以前最多留幾顆紅（0 = 照 MAX_REDS）：藍多，騎士出生那一刻的滿藍才夠。巨扭（旋律）設 3
 MELODY_RED_MARGIN = 0.5  # 旋律閒著時，紅＋還缺的巨石×0.5（新巨石一半是紅的）會超過 MAX_REDS，就先拿一顆紅去換點數、重抽顏色
 MELODY_SETTLE = 1.5      # 旋律換完點數幾秒內不再用旋律，等畫面變過來；冷卻（實測 LV.1 49.7 秒、LV.5 38.2 秒）看圖就知道，不用計時
 MELODY_AGAIN = 3.0       # 旋律拖了沒反應：先等這麼久再試一次（沒拖到，或冷卻只剩最後一點看不出來）
@@ -63,6 +65,7 @@ SWORD_MID_AT = 8         # 正確格數未到這個數是前期：魔劍只打 2
 SWORD_EVERY = 11.0
 MASTER_ORDER = ["transfer", "joker", "sword", "boulder_blue", "warp", "boulder_red"]
 UPGRADE_ORDER = [0, 1]   # 盤面滿時每輪輪流升級：0=巨石 1=扭曲（魔劍鈕會跳選主人，別放）
+UPGRADE_WAIT = 0.0       # 排版時升級鈕要亮滿幾秒才按（牌組設定檔指定）。升一級的 SP 夠召喚一兩次，先等幾秒存 SP，空格才不用乾等
 PRIORITY_CELLS = []       # 優先排好的格子（牌組設定檔指定）。巨扭、月劍扭用 [10]：格 10 左下扭曲的範圍蓋住左下出生點往上的路，boss 一出生就在範圍內（使用者 2026-12-16）
 DECOMPOSE = True         # 卡住時把放錯位置的骰子拖到召喚鈕下方分解
 SAVE_DECOMP = True       # 分解時存截圖到 logs/decomp_*.png（sim.py 離線模擬時會關掉）
@@ -99,6 +102,11 @@ BOSS_GONE_PX = 1500     # boss 出生後左邊路線差異低於這個（加上�
 BOSS_FALLBACK = 15.0     # boss 回合開始幾秒還沒偵測到出場，就當作出來了（練習模式沒有背景圖）
 BOSS_KEEP_CHARGED = 2   # 前期一般單王前一回合留幾顆充滿的藍巨石（依場上藍總數動態封頂，至少留藍清小怪）
 BOSS_KEEP_KNIGHT = 5    # 第 14 回合（騎士前）留 5 顆充滿藍巨石避免被轉盤（一發剩 42～53% 血、出生 2 秒就轉盤，階級低的帳號 4 發不夠）
+KNIGHT_SPARE = 0        # 第 14 回合：不夠留時，還准放幾顆清小怪。以前是 1，藍巨石一起充滿的那一刻（騎士出生前 5 秒）就白打一顆；0 = 快漏了才打
+KNIGHT_PRE_SEC = 18.0   # 第 14 回合開始後，騎士最快幾秒出生（27 場 18～27 秒）；這之前充得回來的藍巨石可以先打，不算在留的裡面
+CHARGE_SEC = 21.0       # 1 點藍巨石充滿要幾秒，n 點 = 這個 ÷ n。階級越高越快（實測階級 9 是 21.0 秒、階級 12 是 15.1 秒），
+                        # 所以開局後自己量（WaveBossTracker.charge_sec），量到 5 次以前先用這個慢的
+CHARGE_SLACK = 1.0      # 估「來不來得及充滿」時多算幾秒
 BOSS_KEEP_LATE = 6      # 45 回合後雙 boss（含第 44 回合）：最多留 6 顆（依 total_blues-2 動態封頂：7 藍留 5、8 藍留 6，讓第 1、2 隻王各有 3 發齊射；快漏怪時解除保留）
 BOSS_WARP_RESERVE = 0   # 零延遲出生秒殺：4500+ 回合王前搖僅 1.0 秒、走進圈前就會放技能，不等進圈直接在傳送門露頭當幀並行連發秒掉
 BOSS_WARP_WAIT = 0.0    # 不等進圈（保留常數供調參）
@@ -138,7 +146,7 @@ def apply_deck(name_or_path):
     CODE = deck.get("codes", CODE)
     WANT = {r * 5 + col: CODE[ch] for r, row in enumerate(LAYOUT_GRID) for col, ch in enumerate(row.split())}
     g = globals()
-    g["MAX_REDS"] = 0        # 切換牌組時先歸零，避免旋律牌組設定殘留到其他牌組
+    g["MAX_REDS"], g["MAX_REDS_KNIGHT"], g["UPGRADE_WAIT"] = 0, 0, 0.0      # 切換牌組時先歸零，避免旋律牌組設定殘留到其他牌組
     for k, v in deck.get("settings", {}).items():
         if k not in g or not k.isupper():
             raise SystemExit(f"牌組設定檔有不認得的設定：{k}")
@@ -1050,13 +1058,14 @@ def too_many_reds(board):
     return MAX_REDS > 0 and len(red_cells(board)) > MAX_REDS
 
 
-def release_reds(board, keepers, fodder, sure=None):
-    """紅巨石超過 MAX_REDS：點數最低的幾顆當成放錯，跟其他錯位的一起合成／魔劍／分解重抽。
+def release_reds(board, keepers, fodder, sure=None, cap=None):
+    """紅巨石超過 cap（預設 MAX_REDS）：點數最低的幾顆當成放錯，跟其他錯位的一起合成／魔劍／分解重抽。
     以前等 15 格都排對才放掉一顆，那時魔劍已經清掉、只剩 60 秒一次的分解：模擬有四分之一的場次因此多花 4～5 分鐘。
     sure = 這輪讀穩的格子：只算讀穩的紅，免得顏色閃一張讀錯就拆掉排好的。"""
     reds = sorted((i for i in red_cells(board) if i in keepers and (sure is None or i in sure)),
                   key=lambda i: (board[i][1], i))
-    for i in reds[:max(0, len(reds) - MAX_REDS)] if MAX_REDS > 0 else ():
+    cap = MAX_REDS if cap is None else cap
+    for i in reds[:max(0, len(reds) - cap)] if cap > 0 else ():
         keepers.discard(i)
         fodder.add(i)
 
@@ -1227,6 +1236,7 @@ class WaveBossTracker:
 
     def __init__(self):
         self.tw = TriggerWatch()
+        self.charge_log = collections.deque(maxlen=15)      # 最近幾次量到的充電秒數（換算成 1 點）；換場不清，同一個帳號不會變
         self.reset_match()
 
     def reset_match(self):
@@ -1249,6 +1259,9 @@ class WaveBossTracker:
         self._banner_edges = 0      # 上次讀到回合數之後又出現幾次橫幅（＝過了幾回合）
         self._inferred = None
         self.knight_next = False
+        self.pre_at = None          # 這次 boss 前一回合從何時開始（沒看到開頭就是 None）
+        self.blue_pips = {}         # 每格藍巨石充電中最後讀到的點數（見 _true_pips）
+        self.blue_at = {}           # 每格藍巨石從何時開始充電（None = 充到一半點數變了，這次不量）
         self.boss_count = 0         # 目前出到第幾隻 boss（讀得到回合數時照 boss_no 校正，讀不到才自己加）
         self._icon_wave = None      # 已經核對過上方 boss 圖示的回合
         self._icon_at = 0.0         # 上次認圖示的時間（換回合時往後推，等圖示換成新的）
@@ -1294,6 +1307,10 @@ class WaveBossTracker:
         if self._base_wave is None or not self._banner_edges:
             return None
         return self._base_wave + self._banner_edges
+
+    def red_cap(self):
+        """現在最多留幾顆紅巨石：第 15 回合結束以前用 MAX_REDS_KNIGHT，之後（或讀不到回合數，例如練習模式）用 MAX_REDS。"""
+        return MAX_REDS_KNIGHT if MAX_REDS_KNIGHT and 0 < self.max_wave <= 5 * KNIGHT_KIND and not self.is_late else MAX_REDS
 
     def _knight_at(self, wave_no, ahead):
         """這一隻（ahead=0，boss 回合）或下一隻（ahead=1，boss 前一回合）是不是騎士。
@@ -1405,11 +1422,13 @@ class WaveBossTracker:
                     if wave_no is not None and boss_no(wave_no + 1):
                         self.boss_count = boss_no(wave_no + 1) - 1      # 中途開跑也能接上正確的隻數
                     self.knight_next = bool(k_gray) or self._knight_at(wave_no, 1)
+                    self.pre_at = now if self.wave_state == "minion" else None     # 半路才開跑：不知道這回合過了多久
                     keep = (BOSS_KEEP_LATE if (late or wave_no == 44)
                             else (BOSS_KEEP_KNIGHT if self.knight_next else BOSS_KEEP_CHARGED))
                     self.boss_shots = 0
                     self.boss_fired_at = 0.0
-                    acts.append(f"boss 快到了：留 {keep} 顆充滿的藍巨石")
+                    acts.append(f"boss 快到了：留 {keep} 顆充滿的藍巨石"
+                                + (f"（1 點充滿要 {self.charge_sec():.0f} 秒）" if self.knight_next and not late else ""))
                 elif wr == "minion":
                     self.knight_next = False        # boss 回合結束：騎士標記與未用完砲數別帶到下一隻
                     self.boss_shots = 0
@@ -1525,7 +1544,7 @@ class WaveBossTracker:
 
     def _unsettled_pairs(self, board, fresh, now):
         """剛打過、畫面還看不出有沒有換位的紅巨石：一半機會那格已經換成同點數的藍，再拿同點數的滿藍打過去，
-        遊戲會當成合成，兩顆藍變成一顆隨機骰子（2026-12-23 實戰加練習約 1650 發有 5 次，一次少 2～3 格）。
+        遊戲會當成合成，兩顆藍變成一顆隨機骰子（2026-12-23 實戰加練習約 1670 發有 4 次，一次少 2～3 格）。
         回傳這時不能配的 (藍, 紅)；看到來源那格已經放電（＝沒換位）或過了 HIT_SETTLE 秒就解禁。"""
         out = set()
         for r, (b, p, t) in list(self.hit_at.items()):
@@ -1536,9 +1555,39 @@ class WaveBossTracker:
                 out |= {(i, r) for i, e in board.items() if e[0] == "boulder" and e[1] == p}
         return out
 
+    def charge_sec(self):
+        """這個帳號 1 點藍巨石充滿要幾秒：量到 5 次以上用中位數，不然用 CHARGE_SEC。"""
+        s = sorted(self.charge_log)
+        return s[len(s) // 2] if len(s) >= 5 else CHARGE_SEC
+
+    def _true_pips(self, board, fresh, now):
+        """藍巨石剛充滿那一兩張，1 點常被讀成 7 點；充電中讀到的比較可靠，兩個不一樣就取小的。回傳修正後的盤面。
+        順便量充電秒數：一格從開始充電到充滿的時間 × 點數。點數高的充太快、量不準，只量 3 點以下。"""
+        out = dict(board)
+        for i, d in board.items():
+            if d[0] == "boulder" and d[2] == "charged":
+                p = self.blue_pips.get(i, d[1])
+                if p < d[1]:
+                    out[i] = (d[0], p, d[2])
+                since = self.blue_at.pop(i, None) if i in fresh else None
+                if since is not None and p <= 3 and 8.0 <= (now - since) * p <= 40.0:
+                    self.charge_log.append((now - since) * p)
+            elif i in fresh:
+                if d[0] == "boulder" and d[2] == "blue":
+                    if i not in self.blue_at:
+                        self.blue_at[i] = now
+                    elif self.blue_pips.get(i) != d[1]:
+                        self.blue_at[i] = None
+                    self.blue_pips[i] = d[1]
+                else:
+                    self.blue_pips.pop(i, None)
+                    self.blue_at.pop(i, None)
+        return out
+
     def trigger_boulders(self, img, board, fresh, banned, now, hold, boss_wave, keep,
                          allow_trigger=True, blue_only=False, single_red=False):
         """依場上怪物與 boss 狀態決定並執行巨石觸發，回傳 (fired, acts)。"""
+        board = self._true_pips(board, fresh, now)
         fired = set()
         acts = []
         self.anchor_pending = False
@@ -1573,6 +1622,10 @@ class WaveBossTracker:
             active_ban = {i for i, t in banned.items() if now <= t} if isinstance(banned, dict) else set(banned)
             cd = BOSS_TRIGGER_COOLDOWN if (boss_wave and self.boss_out) else TRIGGER_COOLDOWN
             no_src = active_ban | (set(board) - fresh) | {i for i, t in self.trig_at.items() if now - t < cd}
+            if not blue_only:
+                # 剛被打的紅格讀成「充滿的藍」，是來源那顆飛過去還沒打完的動畫：真的換位了也剛放電，
+                # 拿它去打別顆同點數的紅會合掉（2026-12-23 第 35 回合，維持期少了兩格）
+                no_src |= {r for r, (_, _, t) in self.hit_at.items() if now - t < HIT_SETTLE}
             red_cells = {i for i, d in board.items() if kind(d) == "boulder_red"}
             ban_reds = self.tw.banned_reds()
             if ban_reds and not (red_cells - ban_reds):
@@ -1597,13 +1650,26 @@ class WaveBossTracker:
                     moves = moves[:1] if self.is_late or now - self.last_trig >= LEAK_GAP else []
                 else:
                     # boss 前且怪還沒過出口警戒段：動態封頂保留數（藍 ≤5 留 total-1、藍 ≥6 留 total-2，最多留 keep 顆，保底留藍清小怪；
-                    # 45 回合前的騎士一律 total-1：第 14 回合小怪弱，盤面被轉掉要多花四分鐘重排）
+                    # 45 回合前的騎士照 KNIGHT_SPARE，預設全留：第 14 回合小怪弱，盤面被轉掉要多花四分鐘重排。
+                    # 2026-12-23 連線：五顆藍一起充滿，照 total-1 馬上放掉一顆，5 秒後騎士出生只剩 4 顆，差 3930 血沒打死）
                     total_blues = sum(1 for d in board.values() if d[0] == "boulder" and d[2] in ("blue", "charged"))
-                    spare = 2 if total_blues >= 6 and (self.is_late or not self.knight_next) else 1
+                    if self.knight_next and not self.is_late:
+                        spare = KNIGHT_SPARE
+                    else:
+                        spare = 2 if total_blues >= 6 else 1
                     eff_keep = min(keep, max(0, total_blues - spare))
                     charged = sum(1 for i, d in board.items()
                                   if i not in no_src and d[0] == "boulder" and d[2] == "charged")
-                    moves = moves[:max(0, charged - eff_keep)]
+                    n = max(0, charged - eff_keep)
+                    if self.knight_next and not self.is_late and self.pre_at is not None:
+                        # 騎士出生前充得回來的先打：趁怪還在扭曲範圍打掉，不要拖到快漏了才救（那時打的到騎士出生還沒充滿）。
+                        # 2026-12-23 五場連線有四場在騎士前 5～7 秒又打掉 1～3 顆，兩場因此只剩 2 發、整盤被換掉
+                        left = self.pre_at + KNIGHT_PRE_SEC - now
+                        full = self.charge_sec()
+                        free = [m for m in moves if full / max(1, board[m[0]][1]) + CHARGE_SLACK <= left]
+                        moves = free + [m for m in moves if m not in free][:max(0, n - len(free))]
+                    else:
+                        moves = moves[:n]
             if boss_wave and not self.boss_out:
                 self.out_since = None
                 moves = []              # boss 回合、boss 還沒出來：全部留著，絕不空放
@@ -1944,16 +2010,17 @@ def plan_melody_joker(board, need, src, ok, touch=True):
     return best[1] if best else None
 
 
-def plan_melody_red(board, need, src, ok):
+def plan_melody_red(board, need, src, ok, cap=None):
     """旋律刷藍：跟一顆不同點數的紅巨石換點數，那顆會重抽紅藍（實測各一半）。
-    紅已經超過 MAX_REDS、或照還缺的巨石估會超過時才換；先挑點數最接近的，少把 7 點換成 1 點。
+    紅已經超過 cap（預設 MAX_REDS）、或照還缺的巨石估會超過時才換；先挑點數最接近的，少把 7 點換成 1 點。
     反過來一顆紅都沒有時，藍巨石沒有東西可打：拿一顆藍的去換，抽一顆紅回來。"""
-    if MAX_REDS <= 0:
+    cap = MAX_REDS if cap is None else cap
+    if cap <= 0:
         return None
     reds = red_cells(board)
     if reds:
         lack = sum(w.startswith("boulder") for w in need.values())
-        if len(reds) + MELODY_RED_MARGIN * lack <= MAX_REDS:
+        if len(reds) + MELODY_RED_MARGIN * lack <= cap:
             return None
         pool, why = reds, "旋律刷藍"
     else:
@@ -2098,7 +2165,9 @@ class LayoutRunner:
         self.melody_wait = 0.0
         self.melody_miss = 0.0  # 上次旋律拖了沒反應是什麼時候；換成功就歸零
         self.sword_victim = None
+        self.red_cap = None         # 這時候最多留幾顆紅（主程式每輪給，見 WaveBossTracker.red_cap）；None = MAX_REDS
         self.up_i = 0
+        self.up_lit = {}            # 升級鈕從何時開始亮著
         self.last_move = None
         self.banned = {}
         self.decomp = None
@@ -2171,15 +2240,22 @@ class LayoutRunner:
         for i in [i for i, t in self.banned.items() if now > t]:
             del self.banned[i]
 
-    def try_upgrade(self, img, acts):
-        """輪流檢查 UPGRADE_ORDER，點第一顆可升的升級鈕（滿級 MAX 或升不起會變灰跳過）。"""
+    def try_upgrade(self, img, acts, wait=0.0):
+        """輪流檢查 UPGRADE_ORDER，點第一顆可升的升級鈕（滿級 MAX 或升不起會變灰跳過）。wait：鈕要亮滿幾秒才點。"""
         if not UPGRADE_ORDER:
             return False
+        now = time.time()
+        for k in set(UPGRADE_ORDER):
+            if upgrade_ok(img, k):
+                self.up_lit.setdefault(k, now)
+            else:
+                self.up_lit.pop(k, None)
         for _ in range(len(UPGRADE_ORDER)):
             k = UPGRADE_ORDER[self.up_i % len(UPGRADE_ORDER)]
             self.up_i += 1
-            if upgrade_ok(img, k):
+            if k in self.up_lit and now - self.up_lit[k] >= wait:
                 c.tap(c.UPGRADE_X[k], c.UPGRADE_Y)
+                self.up_lit.clear()         # SP 花掉了，重新等
                 acts.append("升級")
                 return True
         return False
@@ -2192,7 +2268,8 @@ class LayoutRunner:
             keepers, fodder, need = split_board(board)
             unstick_monocolor(board, keepers, fodder)
             release_reds(board, keepers, fodder,
-                         {i for i in board if is_stable(stable, board, fresh, i, now, 2, 0.4)})
+                         {i for i in board if is_stable(stable, board, fresh, i, now, 2, 0.4)},
+                         self.red_cap if need else None)        # 15 格都對了：不為了騎士再拆
             return keepers, fodder, need
 
         has_empty = any(d[0] == "empty" for d in board.values())
@@ -2229,9 +2306,10 @@ class LayoutRunner:
             if self.sword_victim:
                 sv, sv_dice, sv_until = self.sword_victim
                 cur_sv = board.get(sv, ("unknown", 0, None))
-                # 魔劍紫色倒數光環偶爾會讓點數讀數抖動：只在時間到、該格變空、變成別種骰子或已放對時才解鎖
+                # 魔劍紫色倒數光環偶爾會讓點數讀數抖動：只在時間到、該格變空、變成別種骰子或已放對時才解鎖。
+                # 紅太多而砍的紅巨石本來就在對的格子，不能因為「已放對」就解鎖：巨石會去打它、合成會去拉它，全都沒反應（2026-12-23 連線）
                 if (now >= sv_until or cur_sv[0] == "empty"
-                        or (cur_sv[0] != "unknown" and (cur_sv[0] != sv_dice[0] or sv in keepers))):
+                        or (cur_sv[0] != "unknown" and (cur_sv[0] != sv_dice[0] or (sv in keepers and not fits(sv, sv_dice))))):
                     self.sword_victim = None
             sword_lock = {self.sword_victim[0]} if self.sword_victim else set()
             self.note_help(board, fresh, stable, fired, now)
@@ -2251,7 +2329,7 @@ class LayoutRunner:
                               if (not has_empty or board[i][1] >= 2)
                               and is_stable(stable, board, fresh, i, now, 2, 0.4)}
                 if self.melody_wait - now <= MELODY_AGAIN:       # 這顆旋律馬上要拿去刷顏色：換完再砍（一直換不動的照砍）
-                    spare = plan_melody_red(board, need, {i for i in board if melody_ready(board[i])}, set(board))
+                    spare = plan_melody_red(board, need, {i for i in board if melody_ready(board[i])}, set(board), self.red_cap)
                     sword_pool -= {spare[0]} if spare else set()
                 v = pick_sword_victim(board, sword_pool, keepers, fodder)
                 if v is not None:
@@ -2335,7 +2413,7 @@ class LayoutRunner:
             if (not move or move[2].startswith("巨石觸發")) and not has_empty:
                 move = plan_unstuck(board, keepers, sure_usable - wait_j, fodder) or move
             if not move and not boss_crit:
-                move = plan_melody_red(board, need, melodies, swap_ok)
+                move = plan_melody_red(board, need, melodies, swap_ok, self.red_cap)
             if move or has_empty or pending_move or self.decomp or self.sword_victim:
                 self.stuck_since = None
             elif self.stuck_since is None:
@@ -2363,7 +2441,7 @@ class LayoutRunner:
                     acts.append(f"分解 {label(board[i])}（{cell_zh(i)}）")
             will_open = (self.decomp is not None) or (move is not None and move[2].startswith("合成"))
             if not has_empty and not will_open:
-                self.try_upgrade(img, acts)
+                self.try_upgrade(img, acts, UPGRADE_WAIT)
         if move:
             a, b, msg = move
             c.drag_cell(a, b)
@@ -2522,6 +2600,7 @@ def main():
             if done.step(board, fresh, now) and not too_many_reds(board):
                 print(time.strftime("%H:%M:%S"), f"版面排完（15 格都維持 {STOP_CONFIRM:.0f} 秒以上），自動停止", flush=True)
                 break
+        lr.red_cap = wb.red_cap()
         img, board, fresh, now = lr.step(img, clf, board, fresh, seen, stable, fired, acts, now, boss_crit,
                                          practice_sp=args.practice_sp, basic=args.basic)
         for i in fired:            # 動過的格子：舊讀數作廢，下次要重新看到才算
