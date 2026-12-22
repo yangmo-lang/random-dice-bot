@@ -28,6 +28,16 @@ def rdtv_open(img):
     return x.min() > 180 and coop.max() < 70
 
 
+def popup_x(img):
+    """大廳上有視窗開著時，右上角白圈 X 的位置；沒有就 None。
+    對戰模式選單在 (475, 64)、友誼賽視窗在 (475, 299)（2026-12-23 實測）。"""
+    for x, y in ((475, 64), (475, 299)):
+        ring = [img[y + dy, x + dx, :3].min() for r in (14, 18) for dx, dy in ((r, 0), (-r, 0), (0, r), (0, -r))]
+        if min(ring) > 240 and img[y, x, :3].max() < 170:
+            return x, y
+    return None
+
+
 def enter():
     """從大廳進練習模式並開無敵。不在大廳就不點（載入中、公告、別的 app 都可能點錯）。"""
     for _ in range(30):                  # 先等到真的是大廳；有 RD TV 公告就按右上 X 關掉
@@ -37,6 +47,8 @@ def enter():
         if screen_state(img) != "practice" and rdtv_open(img):
             c.tap(482, 70)
             print("關掉 RD TV 公告")
+        elif popup_x(img):
+            c.tap(*popup_x(img))
         c.sleep(2)
     else:
         print("等不到大廳，不點")
@@ -72,7 +84,8 @@ def screen_state(img):
 
 
 def wait_state(want, timeout=60):
-    """等畫面變成 want；等大廳時若有 RD TV 公告先按右上 X 關掉，結算畫面卡住就點確認。"""
+    """等畫面變成 want；等大廳時若有公告或視窗先按右上 X 關掉，結算畫面卡住就點確認。
+    等練習模式時什麼都不點：對戰模式選單還開著的話，確認鈕的位置正好是「友誼賽 創建房間」。"""
     t = 0
     while t < timeout:
         img = c.screencap()
@@ -82,7 +95,9 @@ def wait_state(want, timeout=60):
         if want == "lobby" and st == "other" and rdtv_open(img):
             c.tap(482, 70)
             print("關掉 RD TV 公告", flush=True)
-        elif st == "other" and t and t % 10 == 0:
+        elif want == "lobby" and popup_x(img):
+            c.tap(*popup_x(img))
+        elif want == "lobby" and st == "other" and t and t % 10 == 0:
             c.tap(270, 866)               # 結算畫面的確認
         c.sleep(2)
         t += 2
