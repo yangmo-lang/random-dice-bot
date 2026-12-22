@@ -8,7 +8,6 @@ import glob
 import inspect
 import json
 import os
-import random
 import statistics
 import sys
 import time

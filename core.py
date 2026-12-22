@@ -426,8 +426,10 @@ def shell(cmd):
 class _Monkey:
     """快速點擊：手機上常駐 `monkey --port`，用文字指令送觸控（每個動作 1–30 ms）。
     `input tap/swipe` 每次都要開一個 Java 程式，實測一次約 300 ms（2026-12-16）。
-    monkey 要有人一直開著那條 adb 連線才會活著 → 這裡自己抓著 hold。失敗就退回 input。"""
+    monkey 的啟動腳本會忽略斷線（trap "" HUP）→ bot 結束或連線關掉後，它還留在手機上占著 port，新的開不起來
+    （2026-12-22 實測：重開 bot 後第一次觸控卡 3.3 秒，或直接退回 input 30 秒）→ 每次開之前先關掉舊的。失敗就退回 input。"""
     PORT_DEV, PORT_PC = 1080, 11080
+    KILL_OLD = "pkill -f 'com[.]android[.]commands[.]monkey'"      # 寫成 [.] 才不會比對到這行指令自己
 
     def __init__(self):
         self.hold = self.sock = self.f = None
@@ -437,7 +439,7 @@ class _Monkey:
         self.close()
         hold = socket.create_connection(("127.0.0.1", 5037), timeout=10)
         self.hold = hold
-        for m in (f"host:transport:{DEVICE}", f"shell:monkey --port {self.PORT_DEV} >/dev/null 2>&1"):
+        for m in (f"host:transport:{DEVICE}", f"shell:{self.KILL_OLD}; monkey --port {self.PORT_DEV} >/dev/null 2>&1"):
             b = m.encode()
             hold.sendall(b"%04x" % len(b) + b)
             if _recv_exact(hold, 4) != b"OKAY":
@@ -534,8 +536,9 @@ def swipe(x1, y1, x2, y2, ms=250):
 
 
 def release(x=515, y=700):
-    """補送一次「手指放開」（觸控卡在按住時用）；座標在盤面右邊的空白處。"""
-    _MONKEY.run([f"touch up {x} {y}"], [0.04])
+    """補送一次「手指放開」（觸控卡在按住時用）；座標在盤面右邊的空白處。monkey 連不上就改點一下那裡，一樣會放開。"""
+    if not (USE_MONKEY and _MONKEY.run([f"touch up {x} {y}"], [0.04])):
+        shell(f"input tap {x} {y}")
 
 
 def crop_cell(img, x, y, size=CELL):

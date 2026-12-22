@@ -763,7 +763,6 @@ def main(argv=None):
     import json
     import os
     import statistics
-    import sys
     import time
     ap = argparse.ArgumentParser(description="倒轉殺合作模擬器（CoopSim）")
     ap.add_argument("--code", default=os.path.dirname(os.path.dirname(os.path.abspath(__file__))), help="含 daozhuan.py 的資料夾")

@@ -1,6 +1,7 @@
 """recover.Watchdog 的 mock 測試：假 ldconsole／adb／假時鐘，不碰模擬器。
 執行：OPENBLAS_NUM_THREADS=1 python -X utf8 tests/test_recover.py"""
 import os
+import re
 import sys
 
 import numpy as np
@@ -506,8 +507,94 @@ def t_ld_disk():
             subprocess.run, D.GLOBAL_XML = old_run, old_xml
 
 
+class FakePhone:
+    """假手機，照 2026-12-22 實機行為：monkey 只服務一個客戶端，客戶端走了它還占著 port；
+    這時再開一個會因為 port 被占而結束，連過去的客戶端也只會讓舊的當掉。"""
+
+    def __init__(self):
+        self.mon = None                 # 占著 port 的 monkey：None、"new"（還沒人連過）、"used"
+        self.online = {"emulator-5556"}
+        self.got = []                   # 真的送到的指令
+
+    def connect(self, addr, timeout=None):
+        return FakeSock(self, addr[1] == 5037)
+
+    def shell(self, cmd):
+        m = re.search(r"pkill -f '([^']+)'", cmd)
+        if m and re.search(m[1], cmd):
+            return                      # 比對到自己這行指令：連自己一起關掉
+        if m and re.search(m[1], "com.android.commands.monkey"):
+            self.mon = None
+        if "monkey --port" in cmd and self.mon is None:
+            self.mon = "new"
+
+
+class FakeSock:
+    def __init__(self, phone, is_adb):
+        self.phone, self.out = phone, b""
+        self.ok = not is_adb and phone.mon == "new"
+        if not is_adb:
+            phone.mon = "used" if self.ok else None
+
+    def sendall(self, b):
+        msg = b[4:].decode()
+        if msg.startswith("host:transport:"):
+            self.out += b"OKAY" if msg[15:] in self.phone.online else b"FAIL"
+        else:
+            self.phone.shell(msg)
+            self.out += b"OKAY"
+
+    def recv(self, n):
+        r, self.out = self.out[:n], self.out[n:]
+        return r
+
+    def makefile(self, mode):
+        return self
+
+    def write(self, s):
+        if self.ok:
+            self.phone.got.append(s.strip())
+
+    def flush(self):
+        pass
+
+    def readline(self):
+        return "OK\n" if self.ok else ""
+
+    def close(self):
+        pass
+
+
+def t_monkey_leftover():
+    """bot 被停掉再開（或觸控連線斷掉重連）：手機上留著上一個 monkey，第一次觸控還是要馬上成功。"""
+    import core as c
+    clk, phone, shells = Clock(), FakePhone(), []
+    clk.time = clk.now
+    old = c.socket, c.time, c.adb, c.reconnect, c.shell, c.DEVICE, c._MONKEY
+    c.socket = type("S", (), {"create_connection": staticmethod(phone.connect)})
+    c.time, c.adb, c.shell = clk, (lambda *a, **k: ""), shells.append
+
+    def reconnect():
+        c.DEVICE = "emulator-5556"
+    c.reconnect = reconnect
+    try:
+        for name, dev in (("第一次開", "emulator-5556"), ("停掉重開", "emulator-5556"), ("停掉重開、連線名稱又過期", "127.0.0.1:5557")):
+            c.DEVICE, c._MONKEY, t0 = dev, c._Monkey(), clk.t
+            c.tap(11, 22)
+            check(f"{name}：第一次觸控就走快速通道、不到 1 秒", not shells and phone.got[-1] == "tap 11 22" and clk.t - t0 < 1.0)
+        c._MONKEY.close()
+        t0 = clk.t
+        c.release()
+        check("連線斷掉後補放開：馬上重連送出", not shells and phone.got[-1] == "touch up 515 700" and clk.t - t0 < 1.0)
+        c._MONKEY.dead_until = clk.t + 30
+        c.release()
+        check("快速通道不能用時補放開：改點空白處", shells == ["input tap 515 700"])
+    finally:
+        c.socket, c.time, c.adb, c.reconnect, c.shell, c.DEVICE, c._MONKEY = old
+
+
 if __name__ == "__main__":
-    for f in (t_freeze_adb_alive, t_freeze_adb_dead, t_adb_three_fails, t_ld_not_running, t_limit,
+    for f in (t_monkey_leftover, t_freeze_adb_alive, t_freeze_adb_dead, t_adb_three_fails, t_ld_not_running, t_limit,
               t_away, t_no_false_freeze, t_freeze_capture_stuck, t_freeze_adb_moving_none, t_launch_retry, t_boot_stuck,
               t_mem_restart_outside_battle, t_mem_below_limit, t_mem_no_base_before_battle,
               t_defer_slow_in_critical, t_strict_game_in_front, t_ld_running_glitch_guard,
