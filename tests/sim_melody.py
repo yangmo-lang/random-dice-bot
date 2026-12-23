@@ -53,6 +53,7 @@ UP_COST = [100, 200, 400, 700]
 SP_REAL = [(0, 100), (27, 465), (61, 980), (90, 1730), (118, 2520), (151, 3730), (180, 4900), (208, 5880), (241, 7310),
            (270, 8850), (299, 10250), (332, 12060), (360, 13650), (421, 17600), (479, 21200), (540, 25000), (601, 28700)]
 CAP = 1800.0
+STAY66 = 5.0            # o["stop66"]：6 紅全 7 要連續幾秒才算達成
 DECK = "巨扭（旋律）"
 MAX_REDS = 6            # 完成的條件：紅巨石 1～6 顆（使用者：6 紅 6 藍）
 
@@ -138,7 +139,14 @@ def game(seed, o, trace=None, ally=None):
     階級 9 是 5，4 顆時三場全換（轉盤時還剩 3700～4700 血）。
     o["leak"]：第 14 回合有這個機率需要 1～3 發才清得掉小怪。怪在騎士前 16～6.5 秒走在扭曲範圍，bot 肯打的就在這時打掉；
     到前 6.5 秒還沒清完就是快漏怪，不管留幾顆都得一發一發打到清完（四場連線：騎士前 5～8 秒打了 0、3、1、2 發）。
-    o["lion"]：這一秒獅子王怒吼，每顆骰子三分之一機會少 1 點，1 點的直接不見（第 25 回合）。"""
+    o["lion"]：這一秒獅子王怒吼，每顆骰子三分之一機會少 1 點，1 點的直接不見（第 25 回合）。
+    以下是 2026-12-23 連線實測、倒轉殺會把巨石紅藍重抽之後加的（sim_pair 用）：
+    o["trig_gap"]：巨石觸發每幾秒一次（預設 3.0；全 7 點時實測約每秒 0.88 次）。
+    o["shots_log"]：給一個 list，每次觸發 append (開局後秒數, 藍的格, 紅的格)（互換之前的格號；sim_pair 拿來算讀圖誤讀的時段）。
+    o["stop66"]：只在 full 時有意義，數字 = 達成 6 紅全 7 之後再跑幾秒。t7 改成「15 格放對、全 7 點、已經維持期」的第一次（不看紅的顆數，
+    之後由倒轉殺湊）；多記 t66 = 第一次全 7 而且剛好 6 紅、連續 STAY66 秒（沒達成 = CAP；回音＋暗殺一次兩發，第一發湊到 6 紅、
+    0.2 秒後第二發又重抽掉的不算）、hold66 = t66 之後「全 7 而且 6 紅」占的時間比例（沒達成 = 0）。
+    達成 t66 之後不停，跑滿 stop66 秒（或到 CAP）才結束。"""
     rnd, clock = random.Random(seed), Clock()
     want = {i: w.split("_")[0] for i, w in B.WANT.items()}
     late = o["start"] == "late"
@@ -303,6 +311,8 @@ def game(seed, o, trace=None, ally=None):
         """藍 i 打點數最高的紅，一半機會兩顆整顆互換位置；藍的重新充能。打過的紅從 reds 拿掉（一輪一顆紅只打一次）。"""
         j = max(reds, key=lambda x: b[x].p)
         reds.remove(j)
+        if o.get("shots_log") is not None:
+            o["shots_log"].append((clock.now - t0, i, j))
         b[i].charge = clock.now + CHARGE_1 / b[i].p
         if rnd.random() < 0.5:
             b[i], b[j] = b[j], b[i]
@@ -328,7 +338,7 @@ def game(seed, o, trace=None, ally=None):
         """每 3 秒：點數最高的滿藍打點數最高的紅（跟 plan_boulders_all 同一套挑法），一半機會兩顆整顆互換位置；藍的重新充能。
         騎士前一回合只打多出來的（跟 WaveBossTracker.trigger_boulders 的 eff_keep 同一套算法）。
         o["leak"]：滿藍一次全放（怪進扭曲範圍就全放，2026-12-23 四場在騎士前 25 秒左右都放掉 3～5 顆），騎士前一回合開始時幾乎都沒充滿。"""
-        st["trig_at"] = clock.now + 3.0
+        st["trig_at"] = clock.now + (o.get("trig_gap") or 3.0)
         blues, reds = ready_blues(), [i for i, d in enumerate(b) if d is not None and d.k == "boulder" and d.col == "red" and not d.lock]
         if kn and kn - HOLD_SEC <= clock.now - t0 < kn:
             n = sum(d is not None and d.k == "boulder" and d.col == "blue" for d in b)
@@ -411,9 +421,13 @@ def game(seed, o, trace=None, ally=None):
     right_sum, last_t, cap_t = 0.0, t0, 300.0
     full = bool(o.get("full"))
     maint = False                                      # 維持期：goal 之後不再下指令
+    stop66 = full and o.get("stop66")
+    t66, since66, h_last, hold_sum = None, None, 0.0, 0.0      # 達成的秒數、這一次從什麼時候開始是 6 紅全 7；達成後「6 紅全 7」累計幾秒
     pw_sum, pw_cap = 0.0, 720.0
     if full:
         res["t7"] = CAP
+        if stop66:
+            res.update(t66=CAP, hold66=0.0)
     cpu0, wall0 = time.process_time(), time.perf_counter()
     with patched(**fakes):
         lr, seen, stable, clf = B.LayoutRunner(), {}, {}, Clf()
@@ -483,9 +497,29 @@ def game(seed, o, trace=None, ally=None):
                     reached = True
                     if not full and not kn:
                         break
+                    maint = not full
+                # 還有骰子被魔劍鎖定：到期會減半、變空格，等它過了、補好了才進維持期
+                if full and reached and not maint and 1 <= reds <= MAX_REDS and not any(d.lock for d in b):
                     maint = True
-                if maint and not kn and all(d.p == 7 for d in b) and 1 <= reds <= MAX_REDS:
+                if stop66:
+                    if maint and not kn and res["t7"] >= CAP and all(d.p == 7 for d in b):
+                        res["t7"] = t
+                elif maint and not kn and all(d.p == 7 for d in b) and 1 <= reds <= MAX_REDS:
                     res["t7"] = t
+                    break
+            if stop66:
+                now66 = nright == 15 and all(d.p == 7 for d in b) and sum(1 for d in b if d.k == "boulder" and d.col == "red") == 6
+                if t66 is not None:
+                    hold_sum += (t - h_last) * now66
+                    h_last = t
+                elif not now66 or kn:
+                    since66 = None
+                elif since66 is None:
+                    since66 = t
+                elif t - since66 >= STAY66:
+                    t66, h_last, hold_sum = since66, t, t - since66
+                    res["t66"] = t66
+                if t66 is not None and t - t66 >= stop66:
                     break
         if last_t - t0 < cap_t:                                    # 提早結束：最後的放對格數維持到 300 秒
             right_sum += sum(right(i) for i in range(15)) * (cap_t - (last_t - t0))
@@ -493,6 +527,8 @@ def game(seed, o, trace=None, ally=None):
             if last_t - t0 < pw_cap:
                 pw_sum += sum(d.p for i, d in enumerate(b) if right(i)) / 105.0 * (pw_cap - (last_t - t0))
             res["power"] = pw_sum / pw_cap
+        if stop66 and t66 is not None and h_last > t66:
+            res["hold66"] = hold_sum / (h_last - t66)
     res.update(right5=right_sum / cap_t, cpu=time.process_time() - cpu0, wall=time.perf_counter() - wall0, helps=lr.helps, ok=int(reached),
                summon1=summon_min[0], summon2=summon_min[1], **cnt)
     return res

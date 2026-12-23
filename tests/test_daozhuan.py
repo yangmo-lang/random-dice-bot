@@ -653,6 +653,275 @@ check("levels 有給就用它判斷已升幾級（時光已 2 級 → 下一項�
 b_ = D.Brain(D.Cfg(UPGRADE=["echo"]), 0.0, layout=LAY)
 check("UPGRADE 不含的種類從計畫略過（只留回音）", ("upgrade", "echo") in one_step(
       b_, FULLB, STAND, 50.0, can_summon=False, charge=(0, 0.2), up_ok={"timewinder": True, "echo": True}))
+# ---- 隊友全 7：讀穩、紅藍、停手（2026-12-23 連線實測）----
+print("── PartnerWatch：讀穩、紅的顆數、停手 ──")
+BCELLS = [i for i in range(15) if LAY[i] == "boulder"]
+ALL15 = set(range(15))
+
+
+def pcol(nred, charged=()):
+    """隊友全 7 的盤面：12 顆巨石前 nred 顆紅、其餘藍（charged 裡的藍讀成充滿）；扭曲照版面。"""
+    return {i: (("warp", 7, None) if LAY[i] == "warp" else
+                ("boulder", 7, "red" if BCELLS.index(i) < nred else "charged" if i in charged else "blue")) for i in range(15)}
+
+
+def feed_n(w, board, n, t, dt=0.3, fresh=None):
+    """餵 n 張一樣的隊友盤面，每張隔 dt 秒；回傳下一張的時間。"""
+    for _ in range(n):
+        w.feed(t, board, ALL15 if fresh is None else fresh, LAY)
+        t += dt
+    return t
+
+
+def swap_col(board, a, b):
+    out = dict(board)
+    out[a], out[b] = (board[a][0], board[a][1], board[b][2]), (board[b][0], board[b][1], board[a][2])
+    return out
+
+
+# 1) 單張讀錯不當真
+w = D.PartnerWatch()
+base = pcol(6)
+cc = BCELLS[7]                                     # 一顆藍巨石（第 2 行第 4 列以後的格，排在第 8 顆）
+t = feed_n(w, base, 6, 0.0)
+check("全 7、6 紅 6 藍：停手", w.full(LAY) and w.verdict(LAY, -1e9) == ("stop", 0))
+for nm, flash in (("1 點藍巨石", ("boulder", 1, "blue")), ("空格", ("empty", 0, None)), ("5 點藍巨石", ("boulder", 5, "blue"))):
+    fr = dict(base)
+    fr[cc] = flash
+    w.feed(t, fr, ALL15, LAY)
+    t += 0.7
+    check(f"單張讀成{nm}：那格還是 7 點、結論不變成 raise", w.board[cc][1] == 7 and w.verdict(LAY, -1e9)[0] != "raise")
+    t = feed_n(w, base, 2, t)
+low = ("boulder", 1, "blue")
+fr = dict(base)
+fr[cc] = low
+t0_ = t
+w.feed(t, fr, ALL15, LAY)
+w.feed(t + 0.5, fr, ALL15, LAY)
+check("同一個低讀數連 2 張：還不信", w.board[cc][1] == 7 and w.verdict(LAY, -1e9)[0] != "raise")
+w.feed(t + 0.9, fr, ALL15, LAY)
+check("連 3 張但沒跨滿 1 秒（0.9 秒）：還不信", w.board[cc][1] == 7)
+w.feed(t0_ + 1.1, fr, ALL15, LAY)
+check("同一個低讀數連續 4 張、跨滿 1 秒：相信（那格變 1 點、結論 raise）", w.board[cc][1] == 1 and w.verdict(LAY, -1e9) == ("raise", 0))
+fr[cc] = ("boulder", 4, "blue")
+w.feed(t0_ + 1.5, fr, ALL15, LAY)
+check("讀數變好（1 → 4 點）：馬上採用", w.board[cc][1] == 4)
+w.feed(t0_ + 1.8, base, ALL15, LAY)
+check("變回 7 點：馬上採用", w.board[cc][1] == 7 and w.verdict(LAY, -1e9)[0] != "raise")
+gone = dict(base)
+gone[cc] = ("unknown", 0, None)
+for k in range(8):                                 # 很久都認不出（不在 fresh）：7 點的照舊
+    w.feed(100.0 + 5 * k, gone, ALL15 - {cc}, LAY)
+check("很久都認不出的 7 點格：照舊當 7 點、結論不變成 raise", w.board[cc] == base[cc] and w.verdict(LAY, -1e9)[0] != "raise")
+w1 = D.PartnerWatch()
+mid = dict(base)
+mid[cc] = ("boulder", 4, "blue")
+feed_n(w1, mid, 2, 0.0)
+w1.feed(2.0, gone, ALL15 - {cc}, LAY)
+check("沒滿 7 點的格認不出：才當成認不出（這時反正還要打）", w1.board[cc][0] == "unknown")
+
+# 2) 紅的顆數
+w = D.PartnerWatch()
+sw = swap_col(base, BCELLS[0], BCELLS[7])          # 一顆紅一顆藍整顆互換位置
+t = 0.0
+for k in range(8):
+    t = feed_n(w, base if k % 2 == 0 else sw, 1, t)
+check("巨石互換位置（位置變、顆數不變）：結論不變、每張都數到 6 紅", w.verdict(LAY, -1e9) == ("stop", 0) and {x[1] for x in w.reds} == {6})
+n0 = len(w.reds)
+part = dict(base)
+part[BCELLS[3]] = ("unknown", 0, None)
+w.feed(t, part, ALL15 - {BCELLS[3]}, LAY)
+w.feed(t + 0.3, part, ALL15, LAY)
+part[BCELLS[3]] = ("empty", 0, None)
+w.feed(t + 0.6, part, ALL15, LAY)
+check("有一顆巨石沒讀到（沒在 fresh、讀成認不出、讀成空格）：那張不算", len(w.reds) == n0)
+w = D.PartnerWatch()
+feed_n(w, pcol(8), 6, 0.0)
+check("8 紅 4 藍：多 2 顆紅 → ('color', 2)", w.verdict(LAY, -1e9) == ("color", 2))
+w = D.PartnerWatch()
+feed_n(w, pcol(4), 6, 0.0)
+check("4 紅 8 藍：少 2 顆紅 → ('color', -2)", w.verdict(LAY, -1e9) == ("color", -2))
+w = D.PartnerWatch()
+feed_n(w, pcol(6, charged=BCELLS[6:9]), 6, 0.0)
+check("充滿的藍（charged）也算藍：6 紅 → 停手", w.verdict(LAY, -1e9) == ("stop", 0))
+w = D.PartnerWatch()
+feed_n(w, pcol(8), 1, 0.0)
+check("才 1 張：還沒數準 → ('wait', 0)", w.verdict(LAY, -1e9) == ("wait", 0))
+w = D.PartnerWatch()
+feed_n(w, pcol(8), 6, 0.0)
+check("暗殺還沒落地（落地時間 3.0 秒，之後沒有新畫面）→ ('wait', 0)", w.verdict(LAY, 3.0) == ("wait", 0))
+feed_n(w, pcol(8), 6, 3.1)
+check("落地之後又讀到 6 張一樣的 → 重新數出 ('color', 2)", w.verdict(LAY, 3.0) == ("color", 2))
+nw = D.PartnerWatch()
+feed_n(nw, {i: (d[0], d[1], None) for i, d in base.items()}, 6, 0.0)
+check("沒有顏色資訊（巨石都沒顏色）：湊不了紅藍，全 7 就停", nw.verdict(LAY, -1e9) == ("stop", 0))
+
+# 3) 停手以後
+w = D.PartnerWatch()
+t = feed_n(w, base, 6, 0.0)
+assert w.verdict(LAY, -1e9) == ("stop", 0)
+t = feed_n(w, pcol(7), 2, t)
+check("停手以後：顆數錯 1～2 張不理", w.verdict(LAY, -1e9) == ("stop", 0))
+t = feed_n(w, base, 1, t)
+t = feed_n(w, pcol(7), 4, t, dt=0.8)
+check("連續 4 張（跨 2.4 秒）都不是 6：還是不理", w.verdict(LAY, -1e9) == ("stop", 0))
+feed_n(w, pcol(7), 1, t, dt=0.8)
+check("連續 5 張、跨滿 3 秒都不是 6：又變成 ('color', 1)", w.verdict(LAY, -1e9) == ("color", 1))
+w = D.PartnerWatch()
+t = feed_n(w, base, 6, 0.0)
+w.verdict(LAY, -1e9)                               # Brain 每輪都會問一次：這樣才記得「已經停手」
+t = feed_n(w, pcol(7), 5, t, dt=0.5)
+check("連續 5 張但只跨 2 秒：不理", w.verdict(LAY, -1e9) == ("stop", 0))
+t = feed_n(w, pcol(7), 2, t, dt=0.5)
+check("同樣的讀數繼續、跨滿 3 秒：變成 ('color', 1)", w.verdict(LAY, -1e9) == ("color", 1))
+
+# 4) color_need
+print("── color_need ──")
+tone = {i: (k < 8, 10.0 + k) for k, i in enumerate(BCELLS)}           # 前 8 顆紅（越前面越久沒變色）、後 4 顆藍
+need_, nohit = D.color_need(tone, 2)
+picked = {i for i in range(15) if need_[i]}
+check("紅多 2 顆：只挑紅的、剛好 2 格（最久沒變色的 2 顆）", picked == set(BCELLS[:2]) and sum(need_) == 2)
+check("沒挑到的巨石格都在『不能打』集合（扭曲格不在）", nohit == set(BCELLS) - picked and not any(LAY[i] == "warp" for i in nohit))
+need_, nohit = D.color_need(tone, -3)
+picked = {i for i in range(15) if need_[i]}
+check("紅少 3 顆（藍只有 4 顆）：只挑藍的、剛好 3 格", len(picked) == 3 and picked <= set(BCELLS[8:]) and sum(need_) == 3)
+tone2 = dict(tone)
+need_, nohit = D.color_need(tone2, 5)
+check("要的比現有的多（紅差 5 顆但只有 8 顆紅）：最多 |off| 格", sum(need_) == 5)
+need_, _ = D.color_need({i: (k < 2, 1.0) for k, i in enumerate(BCELLS)}, 4)
+check("要挑的色比 |off| 少（只有 2 顆紅）：有幾顆挑幾顆，不補別色", sum(need_) == 2 and all(need_[i] for i in BCELLS[:2]))
+need_, _ = D.color_need(tone, 2, reach={BCELLS[6], BCELLS[7]})
+check("reach 裡的優先（即使比較晚變色）", {i for i in range(15) if need_[i]} == {BCELLS[6], BCELLS[7]})
+need_, _ = D.color_need(tone, 2, reach={BCELLS[6], BCELLS[11]})
+check("reach 裡只有一顆合色：先挑它，再補最久沒變色的", {i for i in range(15) if need_[i]} == {BCELLS[6], BCELLS[0]})
+need_, _ = D.color_need(tone, -1, reach={BCELLS[8], BCELLS[9]})
+check("藍的 reach 優先", {i for i in range(15) if need_[i]} == {BCELLS[8]} or {i for i in range(15) if need_[i]} == {BCELLS[9]})
+flat = {i: (k < 8, 20.0 if k % 2 else 5.0) for k, i in enumerate(BCELLS)}
+need_, _ = D.color_need(flat, 3)
+check("同樣都打得到：挑最久沒變色的（時間小的）", {i for i in range(15) if need_[i]} == {BCELLS[0], BCELLS[2], BCELLS[4]})
+need_, nohit = D.color_need(tone, 0)
+check("off = 0：一格都不挑，所有巨石格都不能打", sum(need_) == 0 and nohit == set(BCELLS))
+
+# 5) Brain
+print("── Brain：全 7 之後的紅藍 ──")
+MERGE = bd("A2 A2 A3 A3 A4 | A4 A5 A5 . . | . . . . .")
+lg = []
+b_ = D.Brain(CFG, 0.0, layout=LAY, log=lg.append)
+rg = Rig(b_, MERGE, pcol(6))
+rg.run(60.0, can_summon=True, charge=(2, 1.0))
+check("隊友全 7、6 紅 6 藍、盤面一堆能合的暗殺、有次數：60 秒沒有任何 drag／decompose",
+      not any(a[0] in ("drag", "decompose") for _, _, a in rg.log))
+check("停手時有空格照樣召喚", any(a[0] == "summon" for _, _, a in rg.log))
+check("log 有「停手」", any("停手" in m for m in lg))
+MERGE8 = bd("A2 A2 A3 A3 A4 | A4 A5 A5 A6 A6 | A1 A1 A2 A2 A3")
+RED8 = pcol(8)
+for trait, label in ((True, "有特性"), (False, "沒有特性")):
+    lg = []
+    b_ = D.Brain(D.Cfg(**HAND, TRAIT=trait), 0.0, layout=LAY, log=lg.append)
+    rg = Rig(b_, MERGE8, RED8)
+    rg.run(1.9, can_summon=False, charge=(2, 1.0))
+    shots = [a for _, _, a in rg.log if a[0] == "drag" and a[4] > 0]
+    n_shots = sum(a[4] for a in shots)
+    if trait:
+        check(f"隊友全 7、8 紅（{label}）：有打暗殺、目的格都是當下的紅巨石格", shots and all(RED8[a[2]][2] == "red" for a in shots))
+        check(f"8 紅（{label}）：落地前不會打第 3 發（共 {n_shots} 發）", 1 <= n_shots <= 2)
+    else:
+        check(f"隊友全 7、8 紅（{label}）：一次最多一手暗殺、一發（實際 {len(shots)} 手 {n_shots} 發）", 1 <= len(shots) <= 1 and n_shots <= 1)
+    check(f"8 紅（{label}）：log 有『打紅的重抽』", any("打紅的重抽" in m for m in lg))
+    if not trait:
+        continue
+    t_sw = rg.t
+    rg.partner = pcol(6)
+    rg.run(8.0, can_summon=False, charge=(2, 1.0))
+    check("盤面改成 6 紅之後就停（之後沒有任何暗殺）", not any(a[0] == "drag" and a[4] > 0 for tt, _, a in rg.log if tt > t_sw))
+    check("改成 6 紅後 log 有「停手」", any("停手" in m for m in lg))
+# 盤滿、沒有暗殺可合，只有時光對（能存檔）和回音對：平常等 STUCK_SEC 才解死結（直接存檔）；只差紅藍時 1 秒就合回音翻新盤面，不存檔
+NOSHOT = bd("T1 T1 E2 E2 A1 | A3 M3 T4 A5 M5 | T6 A6 M7 T7 A4")
+for nred, lack, label in ((8, 0, "只差紅藍"), (8, 1, "還差 1 點")):
+    part_ = pcol(nred)
+    if lack:
+        part_[BCELLS[0]] = ("boulder", 6, "red")
+    rg = Rig(D.Brain(D.Cfg(**{**HAND, "ENABLE_DECOMPOSE": False}), 0.0, layout=LAY), NOSHOT, part_)
+    rg.run(5.0, can_summon=False, ready=(2, 3), charge=(1, 0.5))
+    first = next(((tt, a) for tt, _, a in rg.log if a[0] == "drag"), None)
+    if lack:
+        check(f"{label}、盤滿沒暗殺可合：不到 STUCK_SEC（6 秒）不亂合", first is None)
+    else:
+        check(f"{label}、盤滿沒暗殺可合：3 秒內就合回音對翻新盤面、沒拿時光存檔（{first}）",
+              first is not None and first[0] < 3.0 and set(first[1][1:3]) == {2, 3} and not any(a[0] == "drag" and a[3] == "存檔" for _, _, a in rg.log))
+RG0, D.RED_GOAL = D.RED_GOAL, 0
+try:
+    lg = []
+    b_ = D.Brain(CFG, 0.0, layout=LAY, log=lg.append)
+    rg = Rig(b_, MERGE8, RED8)
+    rg.run(20.0, can_summon=False, charge=(2, 1.0))
+    check("RED_GOAL = 0：全 7 就停、不管紅藍（8 紅也不打）", not any(a[0] in ("drag", "decompose") for _, _, a in rg.log) and any("停手" in m for m in lg))
+finally:
+    D.RED_GOAL = RG0
+check("RED_GOAL 改回來", D.RED_GOAL == RG0 == 6)
+
+# 6) 真錄影重播：2026-12-23 連線錄到的 5 分鐘，隊友一直是全 7、6 紅 6 藍，但 438 張裡有 166 張讀得不完整
+print("── 真錄影重播（隊友全 7、6 紅 6 藍的 5 分鐘）──")
+TOK = {"R": "red", "B": "blue", "C": "charged"}
+
+
+def parse_tok(x):
+    if x == "?":
+        return ("unknown", 0, None)
+    if x == ".":
+        return ("empty", 0, None)
+    return ("warp", int(x[1:]), None) if x[0] == "W" else ("boulder", int(x[1:]), TOK[x[0]])
+
+
+with open(os.path.join(ROOT, "tests", "data", "partner_all7.json"), encoding="utf-8") as f_:
+    REC = [(t_, {i: parse_tok(x) for i, x in enumerate(s_.split())}) for t_, s_ in json.load(f_)]
+check("錄影 438 張、15 格、5 分鐘", len(REC) == 438 and all(len(p_) == 15 for _, p_ in REC) and REC[-1][0] > 300)
+n_incomplete = sum(any(d[0] in ("unknown", "empty") for d in p_.values()) for _, p_ in REC)
+n_need = sum(sum(D.partner_need(p_, None, LAY)) > 0 for _, p_ in REC)
+print(f"  讀得不完整 {n_incomplete} 張；單張直接算（不經 PartnerWatch）有 {n_need} 張被當成缺點數")
+check("對照：不經 PartnerWatch、單張直接算 partner_need，錄影裡有很多張（≥ 20）會被當成缺點數", n_need >= 20)
+w = D.PartnerWatch()
+verd = []
+for t_, p_ in REC:
+    w.feed(t_, p_, {i for i, d in p_.items() if d[0] != "unknown"}, LAY)
+    verd.append(w.verdict(LAY, -1e9)[0])
+check("PartnerWatch 吃整段錄影：結論從頭到尾沒有 raise／color（只有最前面 wait）",
+      set(verd) <= {"stop", "wait"} and verd[-1] == "stop" and verd.count("wait") <= 3)
+CLEAN7 = next(p_ for _, p_ in REC if all(d[1] == 7 for d in p_.values()))
+REC_T0 = 60.0
+
+
+class ReplaySim(S.CoopSim):
+    """自己這邊照 CoopSim 的骰子規則，隊友盤面前 60 秒是乾淨的全 7、之後照錄影重播；記下每一發暗殺的出手時間。"""
+
+    def __init__(self, seed):
+        super().__init__(seed=seed)
+        self.heap = []
+        self.shot_at = []
+
+    def _push(self, t, kind, arg=None):
+        if kind == "land":
+            self.shot_at.append(self.t)
+        super()._push(t, kind, arg)
+
+    def partner_true(self):
+        t_ = self.t - REC_T0
+        if t_ < 0:
+            return CLEAN7
+        k = 0
+        while k + 1 < len(REC) and REC[k + 1][0] <= t_:
+            k += 1
+        return REC[k][1]
+
+    def _land(self, arg):
+        self.waste += 1
+
+
+for seed in (1, 2, 3):
+    sm = ReplaySim(seed)
+    S.run_coop(lambda _s: D.Brain(D.Cfg(), 0.0, layout=D.partner_layout("巨扭（旋律）")), sm, seconds=REC_T0 + REC[-1][0], noise=False)
+    check(f"真錄影重播（種子 {seed}、{REC[-1][0] / 60:.1f} 分鐘）：新程式一發都不打（有 {sm.n_summon} 次召喚在跑，不是空轉）",
+          sm.shot_at == [] and sm.n_summon > 10)
 # ---- 拖曳驗證 ----
 b_ = D.Brain(CFG, 0.0, layout=LAY, log=logs.append)
 jb = bd("J2 E2 . . . | . . . . . | . . . . .")

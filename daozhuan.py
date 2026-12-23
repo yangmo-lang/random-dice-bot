@@ -46,6 +46,8 @@ PIP_MAX = 7
 SLOW_DRAG = (80, 0.15)              # 拖曳常常沒反應時，這場改用的 (DRAG_MS, MOVE_SEC)：2026-12-22 以前一直用的速度
 JOKER_HELP_AT = 10                  # 隊友放對幾格以後，才幫忙把錯位的小丑打到 7 點（見 helpful_jokers）
 SOURCE_HOLD = 300.0                 # 留給隊友小丑複製的 1 點骰子最多幾秒不打（見 held_sources）；0 = 不留
+RED_GOAL = 6                        # 隊友全部 7 點以後，12 顆巨石剛好這麼多顆紅的就停手（使用者：滿 7＋6 藍 6 紅就停）；0 = 不管紅藍，全 7 就停
+FIX_STUCK = 1.0                     # 只差紅藍、盤滿又沒暗殺可合時，等幾秒就先合別的翻新盤面（平常是 STUCK_SEC）：只缺一兩發，囤貨沒用了
 
 # 預設參數；牌組檔的 "rewind": {...} 區塊可以覆蓋（沒列在這裡、也不在 LEGACY_KEYS 的鍵會報錯）
 DEFAULTS = dict(
@@ -521,6 +523,17 @@ def cell_values(partner, need, layout=None, jokers=(), trait=True, hold=()):
         else:
             g.append(2 if layout is not None else 1)
     return g, False
+
+
+def color_need(tone, off, reach=()):
+    """隊友全部 7 點以後修紅藍：回傳 (每格要不要打, 現在不能打的巨石格)。
+    暗殺打中 7 點巨石，點數不變、紅藍重抽（約一半會變色）：紅的多了 off 顆就挑紅的打，少了就挑藍的。
+    一次最多挑「差幾顆」那麼多格，全部變色也剛好；等落地、重新數過再打下一批。
+    tone：{巨石格: (紅不紅, 從什麼時候開始)}；reach：現在有暗殺可以打到的格，優先挑；
+    再來挑最久沒變色的：巨石一直在互換位置，剛換過的那格，飛到的時候常常又換成另一色。"""
+    wrong = sorted((i for i, (red, _) in tone.items() if red == (off > 0)), key=lambda i: (i not in reach, tone[i][1], i))
+    pick = set(wrong[:abs(off)]) if off else set()
+    return [1 if i in pick else 0 for i in range(15)], set(tone) - pick
 
 
 # ---------------------------------------------------------------- 盤面價值函數 ----------------------------------------------------------------
@@ -1128,6 +1141,84 @@ class ShotLedger:
         return not (n >= self.cfg.TRAIT_MIN_SAMPLES and self.hits / n < self.cfg.TRAIT_MIN_RATE)
 
 
+# ============================================================ 隊友盤面讀穩、該不該停手 ============================================================
+class PartnerWatch:
+    """隊友盤面讀穩以後的結論：每格採用哪個讀數、紅巨石幾顆、該不該停手。
+    巨石互換位置的動畫會讓 7 點巨石閃成 1 點、5 點或空格。2026-12-23 連線，隊友全 7 之後 13 分鐘的錄影：1157 張有 205 張至少讀錯一格，
+    229 次讀錯全都不到 0.7 秒。以前讀錯一張就當成隊友又缺點數，全 7 之後還一直打；暗殺打中 7 點巨石會重抽紅藍，紅的顆數就一直變。"""
+    LOW_N, LOW_SEC = 3, 1.0        # 放對的骰子讀到變差（點數變低、換了種類、空格）：同一個讀數連續幾張、幾秒才相信；變好馬上相信
+    RED_N, RED_SEC = 2, 0.3        # 紅的顆數：只看「每顆巨石都讀成 7 點」的畫面，連續幾張、跨幾秒都一樣才算（錄影 2569 張這種畫面，沒有一張數錯）
+    AWAY_N, AWAY_SEC = 5, 3.0      # 停手以後，紅的顆數要連續這麼多張、這麼久都不對，才再打
+
+    def __init__(self):
+        self.board = {}            # 格 → 採用的讀數 (種類, 點數, 色)
+        self.low = {}              # 格 → [變差的讀數 (種類, 點數), 連續幾張, 從什麼時候]
+        self.tone = {}             # 巨石格 → (紅不紅, 從什麼時候開始是這個顏色)
+        self.reds = []             # 每顆巨石都讀成 7 點的畫面：(時間, 紅的幾顆；沒有顏色資訊 = None, 巨石幾顆)
+        self.done = False          # 停手中
+
+    @staticmethod
+    def right(layout, i, d):
+        """第 i 格的骰子 d 放對了嗎（沒有版面時，扭曲、巨石都算）。"""
+        return d[1] > 0 and (d[0] == layout[i] if layout is not None else d[0] in ("warp", "boulder"))
+
+    def feed(self, now, partner, fresh, layout):
+        """餵一張新讀到的隊友盤面；fresh = 這張真的讀到的格。"""
+        clean = len(partner) == 15
+        for i, d in partner.items():
+            old = self.board.get(i)
+            keep = old is not None and self.right(layout, i, old)
+            if i not in fresh or d[0] == "blocked":
+                clean = clean and keep and old[0] != "boulder"
+                # 很久都認不出來、或被王的深色方塊蓋住：還沒滿的先不打；已經 7 點的看不到就照舊，反正不用再打
+                if old is None or (d[0] in ("unknown", "blocked") and not (keep and old[1] >= PIP_MAX)):
+                    self.board[i] = d
+                continue
+            ok = self.right(layout, i, d)
+            clean = clean and ok and d[1] >= PIP_MAX
+            if keep and not (ok and d[1] >= old[1]):
+                r = self.low.get(i)
+                if r is None or r[0] != d[:2]:
+                    r = self.low[i] = [d[:2], 0, now]
+                r[1] += 1
+                if r[1] < self.LOW_N or now - r[2] < self.LOW_SEC:
+                    continue
+            self.low.pop(i, None)
+            self.board[i] = d
+            if d[0] != "boulder":
+                self.tone.pop(i, None)
+            elif i not in self.tone or self.tone[i][0] != (d[2] == "red"):
+                self.tone[i] = (d[2] == "red", now)
+        if clean and self.full(layout):
+            cols = [d[2] for d in partner.values() if d[0] == "boulder"]
+            self.reds = self.reds[-59:] + [(now, None if None in cols else cols.count("red"), len(cols))]
+
+    def full(self, layout):
+        """15 格都放對而且都 7 點。"""
+        return len(self.board) == 15 and all(self.right(layout, i, d) and d[1] >= PIP_MAX for i, d in self.board.items())
+
+    def verdict(self, layout, landed):
+        """→ (結論, 紅的多幾顆)：("raise", 0) 還有格子沒放對或沒滿 7；("wait", 0) 全 7，紅的顆數還沒數準（暗殺還在飛也是）；
+        ("color", n) 全 7，紅比 RED_GOAL 多 n 顆（負的 = 少）；("stop", 0) 停手。landed：最後一發暗殺落地的時間，之前的畫面不算。"""
+        if not self.full(layout):
+            self.done = False
+            return "raise", 0
+        run = []                                    # 最近連續幾張數到一樣的
+        for x in reversed(self.reds):
+            if x[0] < landed or (run and x[1:] != run[-1][1:]):
+                break
+            run.append(x)
+        if run and (RED_GOAL <= 0 or run[0][1] is None or run[0][2] != 2 * RED_GOAL):
+            self.done = True                        # 沒有紅藍可以湊（隊友不是 12 顆巨石、或沒有顏色資訊）：全 7 就停
+            return "stop", 0
+        n, sec = (self.AWAY_N, self.AWAY_SEC) if self.done else (self.RED_N, self.RED_SEC)
+        if len(run) < n or run[0][0] - run[-1][0] < sec:
+            return ("stop" if self.done else "wait"), 0
+        off = run[0][1] - RED_GOAL
+        self.done = off == 0
+        return ("color", off) if off else ("stop", 0)
+
+
 # ============================================================ 大腦 ============================================================
 class Brain:
     """把「這張圖讀到的狀態」變成動作清單。純邏輯，不碰 adb。動作：
@@ -1140,6 +1231,12 @@ class Brain:
         self.layout_on = layout is not None
         self.layout_bad = None
         self.hold_at = {}             # 留給隊友小丑複製的格 → 從什麼時候開始留（見 _held）
+        self.watch = PartnerWatch()
+        self.said = None              # 上次印出來的結論（停手、修紅藍）
+        self.land_at = -1e9           # 最後一發暗殺最晚什麼時候落地
+        self.quota = None             # 這一輪最多再打幾手暗殺（None = 不限；只有修紅藍、又沒有特性時才限）
+        self.fixing = False           # 隊友全 7、正在修紅藍
+        self.no_hit = frozenset()     # 這一輪不能打的隊友格（全 7 以後，不需要變色的巨石）
         self.logs = []
         self.pc = {}                  # 估值快取（Valuer.pc），整場共用
         self._log_fn = log
@@ -1250,6 +1347,8 @@ class Brain:
         if shots > 0:
             self.ledger.add(b, shots, now)
             self.fired += shots
+            n = sum(1 for x in acts if x[0] == "drag")         # 同一輪的手是一手一手拖的，後面的晚出手
+            self.land_at = max(self.land_at, now + n * self.cfg.MOVE_SEC + self.cfg.SHOT_FLY + 0.3)
         if tag.startswith("小丑複製") and self.cfg.JOKER_COPY_WAIT > 0:
             self.cool[a] = now + self.cfg.JOKER_COPY_WAIT
 
@@ -1341,10 +1440,11 @@ class Brain:
 
     # ---- 每輪 ----
     def step(self, now, board, fresh, stable, ready, partner, can_summon, anim, up_ok=None, partner_stable=None,
-             can_decompose=False, charge=(None, None), levels=None, sp=None, cost=None):
+             can_decompose=False, charge=(None, None), levels=None, sp=None, cost=None, partner_fresh=None):
         """board：自己盤面 {格: (名, 點, 色)}；fresh：這張圖真的讀到的格；stable：bot.merge_board_reads 的連續讀數；
         ready：可用的回音格集合；partner：隊友盤面或 None；can_summon：召喚鈕亮；anim：金色召回動畫；
-        up_ok：{骰子種類名: 升級鈕可按}；levels：{種類: 1–5}（5 = MAX，讀底部升級鈕）；sp、cost：目前 SP、下一次召喚費用（實機目前沒有）。
+        up_ok：{骰子種類名: 升級鈕可按}；levels：{種類: 1–5}（5 = MAX，讀底部升級鈕）；sp、cost：目前 SP、下一次召喚費用（實機目前沒有）；
+        partner_fresh：這一輪新讀到的隊友格（這輪沒重讀就給空集合；None = partner 就是新讀的，認得出的格都算）。
         回傳動作清單。"""
         cfg = self.cfg
         acts = []
@@ -1374,6 +1474,9 @@ class Brain:
             ps = {i: d[:2] for i, d in partner.items() if d[0] not in ("empty", "unknown", "blocked")
                   and (partner_stable is None or i in partner_stable)}
             self.ledger.observe(now, ps)
+            pf = {i for i, d in partner.items() if d[0] != "unknown"} if partner_fresh is None else partner_fresh
+            if pf or not self.watch.board:
+                self.watch.feed(now, partner, pf, self.layout if self.layout_on else None)
             if self.trait and not self.ledger.trait_ok():
                 self.trait = False
                 self.log(f"警告：看起來沒有特性（{self.ledger.hits + self.ledger.misses} 發有效樣本、命中 "
@@ -1382,6 +1485,11 @@ class Brain:
             return acts
         # ---- 隊友需求與每格價值 ----
         lay = self._layout_now(now, partner)
+        mode, off = "raise", 0
+        if partner is not None:
+            partner = self.watch.board            # 以下都用讀穩的盤面
+            mode, off = self.watch.verdict(lay, self.land_at)
+            self._say(mode, off)
         jk = helpful_jokers(partner, lay) if (partner is not None and lay is not None) else set()
         hold = self._held(now, partner, lay)
         if partner is None:
@@ -1390,10 +1498,22 @@ class Brain:
             need = partner_need(partner, self.ledger.pending(now) if self.trait else None, lay, jk, hold)
             prio = target_prio(partner, lay)
         g, standby = cell_values(partner, need, lay, jk, self.trait, hold)
+        usable = self._usable(now, board, fresh, stable)
+        self.quota, self.no_hit, self.fixing = None, frozenset(), mode == "color"
+        if mode == "stop":
+            need, g, standby = [0] * 15, [0] * 15, True
+            self.last_act = now                   # 停手不是卡住：之後要再打時，解死結重新計時
+        elif mode != "raise":                     # 全 7：只修紅藍
+            tone = self.watch.tone
+            g, standby = [1 if i in tone else 0 for i in range(15)], False
+            if self.trait:
+                need, self.no_hit = color_need(tone, off, {x for a, b, s, _, _ in merge_cands(board, usable, ready) if s for x in (a, b)})
+            else:                                 # 打到哪顆是隨機的：一次一手，打完重新數
+                need = [1 if off and i in tone and tone[i][0] == (off > 0) else 0 for i in range(15)]
+                self.quota = int(off != 0)
         cap = max(0, sum(need) - self.ledger.pending_total(now))
         n_dice = sum(1 for d in (partner or {}).values() if d[0] not in ("empty", "unknown", "blocked"))
         h = 1.0 if self.trait else (0.0 if cap <= 0 else sum(1 for x in need if x > 0) / max(1, n_dice))
-        usable = self._usable(now, board, fresh, stable)
         has_empty = any(d[0] == "empty" for d in board.values())
         full = not has_empty
         born = self._update_refill(now, board, fresh)
@@ -1404,10 +1524,14 @@ class Brain:
             self.stat_at = now
             n_pl = sum(1 for i in range(15) if partner[i][1] > 0 and partner[i][0] != "unknown"
                        and (partner[i][0] == lay[i] if lay is not None else partner[i][0] in ("warp", "boulder")))
-            self.log(f"狀態：隊友還差 {sum(need)} 點（就位 {n_pl} 格）｜召回 {self.clock.whole_charges()} 次、下次 "
+            reds = self.watch.reds[-1][1] if mode != "raise" and self.watch.reds else None
+            self.log((f"狀態：隊友還差 {sum(need)} 點（就位 {n_pl} 格）" if mode == "raise" else
+                      "狀態：隊友全 7" + ("" if reds is None else f"、紅 {reds} 顆") + ("（停手）" if standby else "")) +
+                     f"｜召回 {self.clock.whole_charges()} 次、下次 "
                      f"{self.clock.t_next(tw_sum):.0f} 秒｜囤貨潛力 {self.last_u:.1f}｜補一顆 {self.refill_sec:.1f} 秒｜累計 {self.fired} 發")
         if state == "burst":
-            self._burst_round(acts, now, board, fresh, ready, need, prio, h)
+            if not standby:
+                self._burst_round(acts, now, board, fresh, ready, need, prio, h)
             return acts
         # ---- 養盤 ----
         c = self.clock.whole_charges()
@@ -1415,7 +1539,7 @@ class Brain:
                   fut=sum(need) + 5.0 * sum(1 for i in range(15) if g[i] == 2 and need[i] == 0), pc=self.pc)
         self.last_u = ev.u_now
         if not standby:
-            if c >= 1 and sum(need) > 0:
+            if c >= 1 and sum(need) > 0 and mode == "raise":      # 修紅藍只差一兩發，不值得存檔
                 sv = self._plan_save(now, ev, board, usable, ready, need, prio, h, tw_sum, forced=False)
                 if sv:                   # 存檔這一輪不召喚，召回完再補
                     acts += sv
@@ -1438,6 +1562,21 @@ class Brain:
         if any(a[0] in ("summon", "drag", "decompose") for a in acts):
             self.last_act = now
         return acts
+
+    def _say(self, mode, off):
+        """停手、修紅藍、又要打：結論變了才印一次。"""
+        n = RED_GOAL + off
+        now_said = "stop" if mode == "stop" else (n if mode == "color" else self.said if mode == "wait" else None)
+        if now_said == self.said:
+            return
+        if mode == "stop":
+            self.log("隊友全部 7 點" + (f"、{RED_GOAL} 紅 {RED_GOAL} 藍" if self.watch.reds and self.watch.reds[-1][1] is not None else "")
+                     + "：停手，之後只補滿和升級")
+        elif mode == "color":
+            self.log(f"隊友全部 7 點、{n} 紅 {2 * RED_GOAL - n} 藍：打{'紅' if off > 0 else '藍'}的重抽，湊到 {RED_GOAL} 紅 {RED_GOAL} 藍就停")
+        elif self.said is not None:
+            self.log("隊友又有骰子沒滿 7 點：繼續打")
+        self.said = now_said
 
     # ---- 升級 ----
     def _upgrade_pick(self, now, up_ok):
@@ -1471,10 +1610,12 @@ class Brain:
         plain_sv = ev.sv_safe                              # 次數 0 而且離下一次還遠：時光＋時光、回音＋時光只是普通合成
         best = None
         for a, b, s, t, k in merge_cands(board, usable, ready):
-            if self._banned(now, a, b) or (k == "sv" and not plain_sv) or (k == "misc" and not loose):
+            if self._banned(now, a, b) or (k == "sv" and not plain_sv) or (k == "misc" and not loose) or (s and self.quota == 0):
                 continue
             tag = "暗殺" if s else ("轉移合成（換 SP）" if t else "合併")
             for src, dst in ((a, b), (b, a)):
+                if s and dst in self.no_hit:
+                    continue
                 gn = ev.merge_gain(board, src, dst, s, t)
                 if best is None or gn > best[0]:
                     best = (gn, src, dst, tag, s)
@@ -1509,6 +1650,8 @@ class Brain:
             else:
                 b2[src] = b2[dst] = ("empty", 0, None)
                 need2[dst] = max(0, need2[dst] - shots)
+                if shots and self.quota is not None:
+                    self.quota -= 1
             u2 -= {src, dst}
             ev.rebase(b2, need2)
         ev.rebase(board, need)
@@ -1520,7 +1663,7 @@ class Brain:
         c = ev.charges
         idle = now - self.last_act
         pairs = save_cands(board, usable, ready) if c >= 1 else []
-        limit = cfg.STUCK_SEC if c >= 1 else cfg.STUCK_LONG
+        limit = FIX_STUCK if self.fixing else cfg.STUCK_SEC if c >= 1 else cfg.STUCK_LONG
         if cfg.ENABLE_DECOMPOSE and can_decompose and now >= self.decomp_wait and idle >= 1.0:
             gains = [(ev.decompose_gain(board, i), i) for i in sorted(usable)]
             if gains:
@@ -1529,11 +1672,11 @@ class Brain:
                     return self._do_decompose(now, board, i, gn)
         if idle < limit or not (c >= 1 or self.bank >= 3):
             return []
-        if pairs:
+        best = self._best(ev, board, usable, ready, True)
+        if pairs and not (self.fixing and best):           # 修紅藍時先合別的：存檔要多等召回那幾秒
             sv = self._plan_save(now, ev, board, usable, ready, need, prio, h, tw_sum, forced=True)
             if sv:
                 return sv
-        best = self._best(ev, board, usable, ready, True)
         self.last_act = now
         if best is not None:
             _, src, dst, tag, shots = best
@@ -1566,6 +1709,7 @@ class Brain:
 
         def plan(a, b, pip, rd):
             n = int((clock.countdown(pip) - cfg.SAVE_GAP - cfg.BURST_MARGIN) / cfg.MOVE_SEC)
+            n = n if self.quota is None else min(n, self.quota)
             return burst_plan(board, rd - {a, b}, need, max(0, n), cfg, usable - {a, b}, prio, self.trait, mu, h)
 
         best = None
@@ -1623,6 +1767,7 @@ class Brain:
     def _burst_round(self, acts, now, board, fresh, ready, need, prio, h):
         cfg = self.cfg
         n = int((self.clock.expect_at - now - cfg.BURST_MARGIN) / cfg.MOVE_SEC) if self.clock.expect_at else 0
+        n = n if self.quota is None else min(n, self.quota)
         if n < 1:
             return
         locked = {x for k in self.pend for x in k}
@@ -1919,6 +2064,7 @@ def main(argv=None):
                 else:
                     ready_mem.pop(i, None)
         ready = {i for i, (ok, t) in ready_mem.items() if ok and board.get(i, ("",))[0] == "echo" and tnow - t < B.UNKNOWN_HOLD}
+        p_new = set()                         # 這一輪新讀到的隊友格
         if tnow - p_at >= cfg.PARTNER_EVERY or brain.clock.state == "burst":
             p_at = tnow
             if args.fake_partner:
@@ -1926,6 +2072,7 @@ def main(argv=None):
                 p_fresh = set(range(15))
             else:
                 partner, p_fresh = pr.read(img, tnow)
+            p_new = p_fresh
         if args.dry:
             print(show_board(board, ready))
             print("— 隊友盤面 —")
@@ -1948,7 +2095,7 @@ def main(argv=None):
         can_decomp = B.decompose_ready(img)
         acts = brain.step(now, board, fresh, stable, ready, partner, can_summon, anim, up_ok=up_ok,
                           partner_stable=p_stable, can_decompose=can_decomp,
-                          charge=read_charges(img, B.DICE.index("timewinder")), levels=read_levels(img, B.DICE))
+                          charge=read_charges(img, B.DICE.index("timewinder")), levels=read_levels(img, B.DICE), partner_fresh=p_new)
         if brain.clock.state in ("recall", "silence"):
             seen.clear()            # 召回後盤面整個換掉：舊讀數作廢
             stable.clear()

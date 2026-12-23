@@ -670,14 +670,17 @@ def coop_steps(brain, sim, seconds=720.0, noise=True, log=None, give_info=True):
                 else:
                     ready_mem.pop(i, None)
         ready = {i for i, (ok, tt) in ready_mem.items() if ok and board.get(i, ("",))[0] == "echo" and t0 - tt < B.UNKNOWN_HOLD}
+        p_new = set()                                                      # 這一輪新讀到的隊友格
         if praw is not None:
-            partner, _pf = B.merge_board_reads(praw, p_seen, p_stable_raw, t0, base=p_board)
+            partner, p_new = B.merge_board_reads(praw, p_seen, p_stable_raw, t0, base=p_board)
             p_board = partner
         p_stable = {i for i, st in p_stable_raw.items() if st[1] >= 2}
         kw = dict(can_summon=can_summon, anim=anim, up_ok=up_ok, partner_stable=p_stable, can_decompose=can_dec, charge=charge)
         for k, v in (("levels", levels), ("sp", sp), ("cost", cost)):
             if give_info and k in params:
                 kw[k] = v
+        if "partner_fresh" in params:
+            kw["partner_fresh"] = p_new
         acts = brain.step(sim.t, board, fresh, stable, ready, partner, **kw)
         if brain.clock.state in ("recall", "silence"):
             seen.clear()
