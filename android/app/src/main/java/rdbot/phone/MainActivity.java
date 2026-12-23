@@ -1,12 +1,17 @@
 package rdbot.phone;
 
 import android.Manifest;
+import android.annotation.SuppressLint;
 import android.app.Activity;
+import android.app.AlertDialog;
+import android.content.ActivityNotFoundException;
+import android.content.ComponentName;
 import android.content.Context;
 import android.content.Intent;
 import android.content.SharedPreferences;
 import android.content.pm.PackageManager;
 import android.content.res.ColorStateList;
+import android.content.res.Configuration;
 import android.graphics.Typeface;
 import android.graphics.drawable.GradientDrawable;
 import android.media.projection.MediaProjectionConfig;
@@ -16,6 +21,7 @@ import android.os.Build;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
+import android.os.PowerManager;
 import android.os.SystemClock;
 import android.provider.Settings;
 import android.text.SpannableStringBuilder;
@@ -23,6 +29,7 @@ import android.text.Spanned;
 import android.text.TextUtils;
 import android.text.style.ForegroundColorSpan;
 import android.util.Log;
+import android.util.TypedValue;
 import android.view.Gravity;
 import android.view.View;
 import android.widget.FrameLayout;
@@ -66,6 +73,7 @@ public class MainActivity extends Activity {
     private static final Pattern TIME = Pattern.compile("^\\d{2}:\\d{2}:\\d{2}");
 
     private final Handler ui = new Handler(Looper.getMainLooper());
+    private final Maker maker = Maker.of(Build.MANUFACTURER, Build.BRAND);
     private SharedPreferences prefs;
 
     private View dot;
@@ -74,6 +82,11 @@ public class MainActivity extends Activity {
     private View[] pages;
     private int tab;                                // 0 牌組、1 紀錄
     private View accessCard;
+    private TextView accessTitle;
+    private TextView accessText;
+    private boolean accessOn;                       // 系統設定裡開了沒，回到畫面時查
+    private long accessOffAt;                       // 設定開著但服務沒跑，從什麼時候開始算
+    private TextView batteryNote;
     private LinearLayout grid;
     private final List<DeckCard> cards = new ArrayList<>();
     private boolean decksShown;
@@ -147,6 +160,14 @@ public class MainActivity extends Activity {
     }
 
     @Override
+    protected void onResume() {
+        super.onResume();
+        batteryNote.setText(batteryFree() ? "已開啟" : "沒開的話，跑到一半可能被手機關掉");
+        accessOn = accessEnabled();
+        accessOffAt = 0;
+    }
+
+    @Override
     protected void onStop() {
         ui.removeCallbacks(tick);
         super.onStop();
@@ -186,9 +207,26 @@ public class MainActivity extends Activity {
         return c;
     }
 
+    /** 平板、摺疊機打開時不要拉得太寬。 */
+    private LinearLayout narrow() {
+        LinearLayout l = new LinearLayout(this) {
+            @Override
+            protected void onMeasure(int w, int h) {
+                int max = dp(600);
+                if (MeasureSpec.getSize(w) > max) {
+                    w = MeasureSpec.makeMeasureSpec(max, MeasureSpec.EXACTLY);
+                }
+                super.onMeasure(w, h);
+            }
+        };
+        l.setOrientation(LinearLayout.VERTICAL);
+        return l;
+    }
+
     private void build() {
         LinearLayout root = column();
-        root.addView(header(), params(-1, dp(60)));
+        LinearLayout upper = narrow();
+        upper.addView(header(), params(-1, -2));
 
         LinearLayout bar = new LinearLayout(this);
         bar.setBackground(Ui.round(this, Ui.CARD, 12));
@@ -198,18 +236,23 @@ public class MainActivity extends Activity {
             int which = i;
             tabs[i].setGravity(Gravity.CENTER);
             tabs[i].setOnClickListener(v -> showTab(which));
-            bar.addView(tabs[i], new LinearLayout.LayoutParams(0, -1, 1));
+            tabs[i].setMinHeight(dp(36));       // 字放大時跟著長高
+            tabs[i].setPadding(dp(4), dp(4), dp(4), dp(4));
+            bar.addView(tabs[i], new LinearLayout.LayoutParams(0, -2, 1));
         }
-        LinearLayout.LayoutParams barAt = params(-1, dp(42));
+        LinearLayout.LayoutParams barAt = params(-1, -2);
         barAt.setMargins(dp(16), 0, dp(16), 0);
-        root.addView(bar, barAt);
+        upper.addView(bar, barAt);
 
         FrameLayout content = new FrameLayout(this);
         pages = new View[] {deckPage(), logPage()};
         for (View page : pages) {
             content.addView(page);
         }
-        root.addView(content, new LinearLayout.LayoutParams(-1, 0, 1));
+        upper.addView(content, new LinearLayout.LayoutParams(-1, 0, 1));
+        LinearLayout.LayoutParams upperAt = new LinearLayout.LayoutParams(-1, 0, 1);
+        upperAt.gravity = Gravity.CENTER_HORIZONTAL;
+        root.addView(upper, upperAt);
         root.addView(bottom());
         setContentView(root);
     }
@@ -217,12 +260,15 @@ public class MainActivity extends Activity {
     private View header() {
         LinearLayout head = new LinearLayout(this);
         head.setGravity(Gravity.CENTER_VERTICAL);
-        head.setPadding(dp(16), 0, dp(16), 0);
+        head.setPadding(dp(16), dp(8), dp(16), dp(8));
+        head.setMinimumHeight(dp(60));
         ImageView icon = new ImageView(this);
         icon.setImageResource(R.drawable.icon);
         head.addView(icon, params(dp(34), dp(34)));
         TextView title = Ui.bold(Ui.label(this, getString(R.string.app_name), 20, Ui.TEXT));
-        title.setPadding(dp(10), 0, 0, 0);
+        title.setPadding(dp(10), 0, dp(8), 0);
+        title.setSingleLine();
+        title.setEllipsize(TextUtils.TruncateAt.END);
         head.addView(title, new LinearLayout.LayoutParams(0, -2, 1));
 
         LinearLayout capsule = new LinearLayout(this);
@@ -232,6 +278,7 @@ public class MainActivity extends Activity {
         capsule.addView(dot, params(dp(8), dp(8)));
         pill = Ui.label(this, "", 13, Ui.TEXT);
         pill.setPadding(dp(6), 0, 0, 0);
+        pill.setSingleLine();
         capsule.addView(pill);
         head.addView(capsule);
         return head;
@@ -246,8 +293,10 @@ public class MainActivity extends Activity {
         back.setStroke(dp(1), Ui.WARN);
         warn.setBackground(back);
         warn.setPadding(dp(14), dp(12), dp(14), dp(6));
-        warn.addView(Ui.bold(Ui.label(this, "先開啟點擊權限", 15, Ui.TEXT)));
-        warn.addView(Ui.label(this, "在無障礙的「已下載的應用程式」裡打開「RD手機版」，腳本才能幫你點。", 13, Ui.TEXT), below(4));
+        accessTitle = Ui.bold(Ui.label(this, "", 15, Ui.TEXT));
+        warn.addView(accessTitle);
+        accessText = Ui.label(this, "", 13, Ui.TEXT);
+        warn.addView(accessText, below(4));
         TextView help = Ui.label(this, "按不開、顯示受限制？", 12, Ui.ACCENT);
         help.setPadding(0, dp(10), 0, dp(10));
         help.setOnClickListener(v -> {
@@ -268,11 +317,21 @@ public class MainActivity extends Activity {
         option(options, "只辨識一次，不點", "印出讀到的盤面，確認有沒有讀對", "dry");
         options.addView(line());
         option(options, "練習模式自動加 SP", "合作對戰不受影響", "practiceSp");
-        if ("Xiaomi".equalsIgnoreCase(Build.MANUFACTURER)) {
+        options.addView(line());
+        LinearLayout battery = row(options, "允許在背景執行", "");
+        batteryNote = (TextView) ((LinearLayout) battery.getChildAt(0)).getChildAt(1);
+        battery.addView(Ui.label(this, "›", 22, Ui.DIM));
+        battery.setOnClickListener(v -> openBattery());
+        if (maker.name != null) {
             options.addView(line());
-            LinearLayout row = row(options, "省電策略設成「無限制」", "小米手機沒設的話，在背景可能被關掉");
+            LinearLayout row = row(options, maker.name + "手機還要設這個", "不設的話，跑到一半可能被手機關掉");
             row.addView(Ui.label(this, "›", 22, Ui.DIM));
-            row.setOnClickListener(v -> openAppInfo());
+            row.setOnClickListener(v -> new AlertDialog.Builder(this)
+                    .setTitle(maker.name + "手機還要設這個")
+                    .setMessage(maker.steps)
+                    .setPositiveButton("去設定", (d, which) -> openAppInfo())
+                    .setNegativeButton("知道了", null)
+                    .show());
         }
         list.addView(options, below(16));
 
@@ -366,13 +425,19 @@ public class MainActivity extends Activity {
         main = Ui.bold(Ui.label(this, "", 18, Ui.TEXT));
         main.setGravity(Gravity.CENTER);
         main.setOnClickListener(v -> press());
-        LinearLayout.LayoutParams at = params(-1, dp(56));
+        main.setMinHeight(dp(56));
+        main.setPadding(dp(12), dp(8), dp(12), dp(8));
+        LinearLayout inner = narrow();
+        LinearLayout.LayoutParams at = params(-1, -2);
         at.setMargins(dp(16), dp(12), dp(16), 0);
-        box.addView(main, at);
+        inner.addView(main, at);
         TextView hint = Ui.label(this, "音量下鍵也能停；離開遊戲會自動暫停", 12, Ui.DIM);
         hint.setGravity(Gravity.CENTER);
         hint.setPadding(dp(16), dp(8), dp(16), dp(10));
-        box.addView(hint);
+        inner.addView(hint);
+        LinearLayout.LayoutParams innerAt = params(-1, -2);
+        innerAt.gravity = Gravity.CENTER_HORIZONTAL;
+        box.addView(inner, innerAt);
         return box;
     }
 
@@ -434,9 +499,47 @@ public class MainActivity extends Activity {
             main.setBackground(Ui.ripple(Ui.round(this, step.back, 16)));
             main.setEnabled(step.enabled);
         }
-        accessCard.setVisibility(TouchService.self == null ? View.VISIBLE : View.GONE);
+        refreshAccess();
         refreshStatus();
         refreshLog();
+    }
+
+    private void refreshAccess() {
+        boolean off = TouchService.self == null;
+        accessCard.setVisibility(off ? View.VISIBLE : View.GONE);
+        if (!off || !accessOn) {
+            accessOffAt = 0;
+        } else if (accessOffAt == 0) {
+            accessOffAt = SystemClock.elapsedRealtime();
+        }
+        boolean stuck = accessOffAt != 0 && SystemClock.elapsedRealtime() - accessOffAt > 3000;
+        String title = stuck ? "點擊權限要重開一次" : "先開啟點擊權限";
+        if (!title.contentEquals(accessTitle.getText())) {
+            accessTitle.setText(title);
+            accessText.setText(stuck ? "設定裡是開的，但手機沒有讓它跑。把它關掉再打開；還是不行就重新開機。"
+                    : "在無障礙的「" + maker.serviceList + "」裡打開「RD手機版」，腳本才能幫你點。");
+        }
+    }
+
+    /** 系統設定裡的清單有沒有我們（縮寫和完整寫法都算）。 */
+    private boolean accessEnabled() {
+        String list = Settings.Secure.getString(getContentResolver(),
+                Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES);
+        if (list == null) {
+            return false;
+        }
+        ComponentName me = new ComponentName(this, TouchService.class);
+        for (String s : list.split(":")) {
+            if (me.equals(ComponentName.unflattenFromString(s))) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private boolean batteryFree() {
+        PowerManager p = getSystemService(PowerManager.class);
+        return p.isIgnoringBatteryOptimizations(getPackageName());
     }
 
     private void refreshStatus() {
@@ -535,19 +638,22 @@ public class MainActivity extends Activity {
         }
         Arrays.sort(names);
         LinearLayout row = null;
+        // 很窄或字放很大時一排一張，兩張擠在一起骰子會看不清楚
+        Configuration config = getResources().getConfiguration();
+        int columns = config.screenWidthDp < 360 || config.fontScale > 1.3f ? 1 : 2;
         for (int i = 0; i < names.length; i++) {
-            if (i % 2 == 0) {
+            if (i % columns == 0) {
                 row = new LinearLayout(this);
                 row.setBaselineAligned(false);
                 grid.addView(row, below(10));
             }
             DeckCard c = deckCard(data, names[i]);
             LinearLayout.LayoutParams at = new LinearLayout.LayoutParams(0, -1, 1);
-            at.leftMargin = i % 2 == 0 ? 0 : dp(10);
+            at.leftMargin = i % columns == 0 ? 0 : dp(10);
             row.addView(c.view, at);
             cards.add(c);
         }
-        if (names.length % 2 == 1) {        // 落單的那張不要變兩倍寬
+        if (names.length % columns == 1) {        // 落單的那張不要變兩倍寬
             LinearLayout.LayoutParams at = new LinearLayout.LayoutParams(0, 0, 1);
             at.leftMargin = dp(10);
             row.addView(new View(this), at);
@@ -595,6 +701,7 @@ public class MainActivity extends Activity {
         body.addView(dice, below(8));
 
         TextView check = Ui.bold(Ui.label(this, "✓", 11, Ui.INK));
+        check.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 11);       // 圈是固定大小，字不跟著放大
         check.setGravity(Gravity.CENTER);
         check.setIncludeFontPadding(false);
         check.setBackground(Ui.round(this, Ui.ACCENT, 9));
@@ -643,13 +750,46 @@ public class MainActivity extends Activity {
         Toast.makeText(this, s, Toast.LENGTH_LONG).show();
     }
 
+    /** 開別的畫面。精簡過的系統（例如雲手機）可能沒有那一頁，不能閃退。 */
+    private boolean open(Intent i) {
+        try {
+            startActivity(i);
+            return true;
+        } catch (ActivityNotFoundException | SecurityException e) {
+            RunLog.add("打不開畫面：" + i.getAction() + "（" + e + "）");
+            return false;
+        }
+    }
+
     private void openAccessibility() {
-        startActivity(new Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS));
+        // 支援的手機會直接捲到並標出本 App，不支援的會忽略
+        String key = ":settings:fragment_args_key";
+        String me = new ComponentName(this, TouchService.class).flattenToString();
+        Bundle args = new Bundle();
+        args.putString(key, me);
+        if (!open(new Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)
+                .putExtra(key, me)
+                .putExtra(":settings:show_fragment_args", args))) {
+            toast("打不開無障礙設定，請自己到手機的「設定」裡找");
+        }
     }
 
     private void openAppInfo() {
-        startActivity(new Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
-                Uri.parse("package:" + getPackageName())));
+        if (!open(new Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                Uri.parse("package:" + getPackageName())))) {
+            toast("打不開設定頁，請自己到手機的「設定」裡找");
+        }
+    }
+
+    @SuppressLint("BatteryLife")
+    private void openBattery() {
+        if (!batteryFree() && open(new Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS,
+                Uri.parse("package:" + getPackageName())))) {
+            return;
+        }
+        if (!open(new Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS))) {
+            openAppInfo();
+        }
     }
 
     private void begin() {
@@ -685,13 +825,27 @@ public class MainActivity extends Activity {
 
     private void askCapture() {
         MediaProjectionManager m = getSystemService(MediaProjectionManager.class);
-        Intent i = Build.VERSION.SDK_INT >= 34
-                ? m.createScreenCaptureIntent(MediaProjectionConfig.createConfigForDefaultDisplay())
-                : m.createScreenCaptureIntent();
-        startActivityForResult(i, ASK_CAPTURE);
+        if (m == null) {
+            noCapture("沒有 MediaProjectionManager");
+            return;
+        }
+        try {
+            Intent i = Build.VERSION.SDK_INT >= 34
+                    ? m.createScreenCaptureIntent(MediaProjectionConfig.createConfigForDefaultDisplay())
+                    : m.createScreenCaptureIntent();
+            startActivityForResult(i, ASK_CAPTURE);
+        } catch (ActivityNotFoundException | SecurityException e) {
+            noCapture(e.toString());
+            return;
+        }
         if (Build.VERSION.SDK_INT >= 34) {      // 手機廠商可能還是會讓人選
             toast("要選「整個螢幕」，不要選單一應用程式");
         }
+    }
+
+    private void noCapture(String why) {
+        RunLog.add("這台手機的系統不支援錄螢幕（" + why + "）");
+        toast("這台手機的系統不支援錄螢幕");
     }
 
     @Override
@@ -713,8 +867,8 @@ public class MainActivity extends Activity {
                 .putExtra(RunService.EXTRA_ARGS, args));
         showTab(1);
         Intent game = getPackageManager().getLaunchIntentForPackage(GAME);
-        if (game != null) {
-            startActivity(game);
+        if (game != null && !open(game)) {
+            toast("打不開遊戲，請自己切過去");
         }
     }
 
@@ -722,7 +876,9 @@ public class MainActivity extends Activity {
         Intent send = new Intent(Intent.ACTION_SEND)
                 .setType("text/plain")
                 .putExtra(Intent.EXTRA_TEXT, RunLog.tailBytes(100_000));
-        startActivity(Intent.createChooser(send, "分享紀錄"));
+        if (!open(Intent.createChooser(send, "分享紀錄"))) {
+            toast("這台手機打不開分享");
+        }
     }
 
     /** 第一次開或版本不同時，在背景把 assets/data.zip 解開。 */
@@ -758,7 +914,7 @@ public class MainActivity extends Activity {
             return;
         }
         Files.deleteIfExists(version.toPath());
-        for (String name : new String[] {"templates", "templates_boss", "decks"}) {
+        for (String name : new String[] {"templates", "templates_boss", "templates_phone", "decks"}) {
             delete(new File(dir, name));        // logs 留著
         }
         String root = dir.getCanonicalPath() + File.separator;

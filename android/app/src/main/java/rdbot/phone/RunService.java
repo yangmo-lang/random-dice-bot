@@ -6,6 +6,7 @@ import android.app.NotificationManager;
 import android.app.PendingIntent;
 import android.app.Service;
 import android.content.Intent;
+import android.content.pm.PackageManager;
 import android.content.pm.ServiceInfo;
 import android.hardware.display.DisplayManager;
 import android.hardware.display.VirtualDisplay;
@@ -48,6 +49,10 @@ public class RunService extends Service {
     private MediaProjection projection;
     private MediaProjection.Callback callback;
     private VirtualDisplay display;
+    private DisplayManager.DisplayListener displayListener;
+    private int screenW;
+    private int screenH;
+    private int density;
     private PowerManager.WakeLock wakeLock;
 
     /** 停掉腳本。沒在跑就不做事。 */
@@ -106,10 +111,12 @@ public class RunService extends Service {
             } else {
                 startForeground(NOTE_ID, note);
             }
+            logDevice();
             capture(intent);
             wake();
             TouchService touch = TouchService.self;
             if (touch != null) {
+                touch.clearBounds();
                 touch.kick();
             }
             Thread t = new Thread(null, () -> runPython(deck, args), "rdbot-python", 16L << 20);
@@ -121,7 +128,7 @@ public class RunService extends Service {
         }
     }
 
-    @SuppressWarnings("deprecation")
+    @SuppressWarnings("deprecation")           // 舊版的 getParcelableExtra
     private void capture(Intent intent) {
         int code = intent.getIntExtra(EXTRA_CODE, 0);
         Intent data = Build.VERSION.SDK_INT >= 34        // 13 的新版寫法有錯，會閃退
@@ -140,17 +147,93 @@ public class RunService extends Service {
         };
         projection.registerCallback(callback, main);
 
+        DisplayMetrics m = metrics();
+        screenW = m.widthPixels;
+        screenH = m.heightPixels;
+        density = m.densityDpi;
+        int scale = scale(screenW, screenH);
+        Bridge b = new Bridge();
+        bridge = b;
+        Surface surface = b.open(screenW, screenH, screenW / scale, screenH / scale);
+        display = projection.createVirtualDisplay("rdbot", screenW / scale, screenH / scale, density,
+                DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR, surface, null, null);
+        RunLog.add("螢幕 " + screenW + "x" + screenH + "，影像 " + screenW / scale + "x" + screenH / scale);
+        displayListener = new DisplayManager.DisplayListener() {
+            @Override
+            public void onDisplayAdded(int id) {
+            }
+
+            @Override
+            public void onDisplayRemoved(int id) {
+            }
+
+            @Override
+            public void onDisplayChanged(int id) {
+                if (id == Display.DEFAULT_DISPLAY) {
+                    reshape();
+                }
+            }
+        };
+        getSystemService(DisplayManager.class).registerDisplayListener(displayListener, main);
+    }
+
+    /** 現在這個方向的螢幕大小。 */
+    @SuppressWarnings("deprecation")
+    private DisplayMetrics metrics() {
         DisplayMetrics m = new DisplayMetrics();
         getSystemService(DisplayManager.class).getDisplay(Display.DEFAULT_DISPLAY).getRealMetrics(m);
-        int sw = Math.min(m.widthPixels, m.heightPixels);
-        int sh = Math.max(m.widthPixels, m.heightPixels);
-        int scale = sw >= 1080 ? 2 : 1;
-        Bridge b = new Bridge(sw, sh, sw / scale, sh / scale);
-        bridge = b;
-        Surface surface = b.open();
-        display = projection.createVirtualDisplay("rdbot", sw / scale, sh / scale, m.densityDpi,
-                DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR, surface, null, null);
-        RunLog.add("螢幕 " + sw + "x" + sh + "，影像 " + sw / scale + "x" + sh / scale);
+        return m;
+    }
+
+    /** 對戰畫面（9:16）寬到 1080 以上就縮一半。 */
+    private static int scale(int w, int h) {
+        return Math.min(w / 540.0, h / 960.0) * 540 >= 1080 ? 2 : 1;
+    }
+
+    /**
+     * 旋轉、摺疊：同一個 VirtualDisplay 換大小和 Surface。
+     * Android 14 起同一個錄影授權不能再開第二個。
+     */
+    private void reshape() {
+        Bridge b = bridge;
+        VirtualDisplay d = display;
+        if (b == null || d == null) {
+            return;
+        }
+        DisplayMetrics m = metrics();
+        int w = m.widthPixels;
+        int h = m.heightPixels;
+        int dpi = m.densityDpi;
+        if (w == screenW && h == screenH && dpi == density) {
+            return;
+        }
+        screenW = w;
+        screenH = h;
+        density = dpi;
+        int scale = scale(w, h);
+        try {
+            b.resize(w, h, w / scale, h / scale, surface -> {
+                d.resize(w / scale, h / scale, dpi);
+                d.setSurface(surface);
+            });
+            RunLog.add("螢幕變成 " + w + "x" + h + "，影像 " + w / scale + "x" + h / scale);
+        } catch (RuntimeException e) {
+            RunLog.add(Log.getStackTraceString(e));
+            stop("螢幕大小變了，錄影接不上");
+        }
+    }
+
+    /** 使用者回報問題時要看的手機資訊。 */
+    private void logDevice() {
+        String version = "?";
+        try {
+            version = getPackageManager().getPackageInfo(getPackageName(), 0).versionName;
+        } catch (PackageManager.NameNotFoundException e) {
+            // 查自己不會找不到
+        }
+        RunLog.add("手機：" + Build.MANUFACTURER + "／" + Build.BRAND + " " + Build.MODEL
+                + "，Android " + Build.VERSION.RELEASE + "（SDK " + Build.VERSION.SDK_INT + "），"
+                + Build.SUPPORTED_ABIS[0] + "，App " + version);
     }
 
     /** 螢幕一鎖，錄影就被系統停掉，所以跑的時候讓螢幕亮著。 */
@@ -191,6 +274,11 @@ public class RunService extends Service {
 
     /** 放掉錄影和喚醒鎖，叫幾次都只做一次。一個壞掉不能害後面沒放。 */
     private void release() {
+        if (displayListener != null) {
+            DisplayManager.DisplayListener l = displayListener;
+            displayListener = null;
+            quietly(() -> getSystemService(DisplayManager.class).unregisterDisplayListener(l));
+        }
         if (display != null) {
             quietly(display::release);
             display = null;

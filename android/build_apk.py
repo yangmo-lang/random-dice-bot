@@ -71,7 +71,7 @@ def copy_sources():
 
 def make_data():
     files = []
-    for folder, pattern in (("templates", "*.npy"), ("templates_boss", "*"), ("decks", "*.json")):
+    for folder, pattern in (("templates", "*.npy"), ("templates_boss", "*"), ("templates_phone", "*.npz"), ("decks", "*.json")):
         # glob 本來就不含點開頭的檔（.cache_*）
         found = [p for p in glob.glob(os.path.join(glob.escape(ROOT), folder, pattern)) if os.path.isfile(p)]
         if not found:

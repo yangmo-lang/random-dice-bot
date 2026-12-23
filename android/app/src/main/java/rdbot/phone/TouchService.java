@@ -29,7 +29,9 @@ public class TouchService extends AccessibilityService {
     private Handler work;
     private Handler gestures;
     private volatile String front = "";
-    private volatile String bounds = "";
+    private volatile int[] bounds = new int[4];    // 最近一次遊戲的視窗；陣列換新的，不改內容
+    private volatile String eventPkg = "";          // 最近一次換畫面的 App，抓不到視窗時才用
+    private volatile int eventWindow = -1;
     private int lastId = -1;
     private String lastPkg = "";
     private boolean eating;                 // 吃掉了按下，放開也要吃掉
@@ -72,6 +74,11 @@ public class TouchService extends AccessibilityService {
 
     @Override
     public void onAccessibilityEvent(AccessibilityEvent event) {
+        if (event.getEventType() == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED) {
+            CharSequence p = event.getPackageName();
+            eventPkg = p == null ? "" : p.toString();
+            eventWindow = event.getWindowId();
+        }
         kick();
     }
 
@@ -98,6 +105,7 @@ public class TouchService extends AccessibilityService {
         self = null;
         RunService.stop("點擊權限（無障礙）被關掉了");
         front = "";
+        eventPkg = "";
         quitThreads();
     }
 
@@ -113,11 +121,21 @@ public class TouchService extends AccessibilityService {
     /** 只在 work 執行緒跑。找不到（例如通知欄拉下來）就是空字串，腳本會暫停。 */
     private void update() {
         String pkg = "";
-        String rect = "";
+        Rect r = new Rect();
         try {
-            for (AccessibilityWindowInfo w : getWindows()) {
-                if (!w.isActive() || w.getType() != AccessibilityWindowInfo.TYPE_APPLICATION) {
+            List<AccessibilityWindowInfo> windows = getWindows();
+            if (windows.isEmpty()) {            // 有些手機一個視窗都不給
+                pkg = rootPackage();
+                if (pkg.isEmpty()) {
+                    pkg = eventPkg;
+                }
+            }
+            for (AccessibilityWindowInfo w : windows) {
+                if (!w.isActive()) {
                     continue;
+                }
+                if (w.getType() != AccessibilityWindowInfo.TYPE_APPLICATION) {
+                    break;                      // 通知欄之類：就是空字串，不走後備
                 }
                 if (w.getId() != lastId || lastPkg.isEmpty()) {
                     AccessibilityNodeInfo root = w.getRoot();
@@ -126,25 +144,42 @@ public class TouchService extends AccessibilityService {
                     lastId = w.getId();
                 }
                 pkg = lastPkg;
-                Rect r = new Rect();
+                if (pkg.isEmpty()) {
+                    pkg = rootPackage();
+                }
+                // 事件要是同一個視窗的才信，不然可能是上一個 App 留下的
+                if (pkg.isEmpty() && w.getId() == eventWindow) {
+                    pkg = eventPkg;
+                }
                 w.getBoundsInScreen(r);
-                rect = r.toShortString();
                 break;
             }
         } catch (RuntimeException e) {
             pkg = "";
             lastId = -1;
         }
-        bounds = rect;
+        if (Bridge.GAME.equals(pkg) && !r.isEmpty()) {
+            bounds = new int[] {r.left, r.top, r.right, r.bottom};
+        }
         front = pkg;
+    }
+
+    private String rootPackage() {
+        AccessibilityNodeInfo root = getRootInActiveWindow();
+        CharSequence p = root == null ? null : root.getPackageName();
+        return p == null ? "" : p.toString();
     }
 
     String front() {
         return front;
     }
 
-    String bounds() {
+    int[] bounds() {
         return bounds;
+    }
+
+    void clearBounds() {
+        bounds = new int[4];
     }
 
     @Override
