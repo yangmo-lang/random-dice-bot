@@ -13,6 +13,7 @@ import os
 import sys
 import time
 import traceback
+import warnings
 
 import numpy as np
 from PIL import Image
@@ -323,6 +324,8 @@ def run(j, data_dir, deck, args="", view=None):
         os.environ.update(RDBOT_DECK=path, RDBOT_LD_INDEX="0", OPENBLAS_NUM_THREADS="1")
         sys.argv = [script + ".py"] + args.split()
         sys.stdout = sys.stderr = out
+        # arm64 的 numpy 偶爾誤報這句。同一批圖跟電腦比過：1,200 格讀數相同、沒有 NaN
+        warnings.filterwarnings("ignore", message="invalid value encountered in matmul")
         if view is None:
             view = View(*j.size())
         dev = Device(j, view)
