@@ -523,8 +523,12 @@ class CoopSim:
             self.acts_in_silence += 1
             return False
         if self.t >= self.decomp_ok and self.own[i] is not None and self.own[i][2] <= self.t:
+            n = self.own[i][1]
             self.own[i] = None
             self.decomp_ok = self.t + 60.0
+            others = [j for j, d in self.own.items() if d is not None and d[1] < 7]          # 分解 N 點，別的骰子有 N 顆各 +1 點（2026-12-23 連線實測）
+            for j in self.rng.sample(others, min(n, len(others))):
+                self.own[j][1] += 1
             return True
         self.bad_moves += 1
         return False

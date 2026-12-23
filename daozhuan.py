@@ -12,6 +12,7 @@
 - 回音（冷卻完）可跟任何同點骰合併並讓技能多觸發一次：回音＋暗殺 = 2 發、暗殺＋暗殺 = 1 發。
 - 時光＋時光（同點、有召回次數）→ 把「合併後的盤面」存檔，倒數後盤面還原：存檔後的爆發期內合掉的骰子都會回來，
   對方被 +1 的點數保留 → 白賺。所以平時養盤面、等到爆發一次能打很多發才存檔。
+- 隊友全 7 點、6 紅 6 藍就停手：之後不再召喚，把自己的盤面清空並保持空盤（暗殺只合在隊友扭曲對到的格，其他骰子照合，剩下的分解）。
 
 結構：決策全是純函式／純類別（不呼叫 adb、不讀畫面）：target_need、cell_values、盤面價值函數（class_value／Valuer／Eval）、
 burst_plan、RecallClock、ShotLedger、Brain；主迴圈 main() 只負責讀圖與執行動作。重用 bot.py 的盤面合併（merge_board_reads／is_stable）、
@@ -48,6 +49,7 @@ JOKER_HELP_AT = 10                  # 隊友放對幾格以後，才幫忙把錯
 SOURCE_HOLD = 300.0                 # 留給隊友小丑複製的 1 點骰子最多幾秒不打（見 held_sources）；0 = 不留
 RED_GOAL = 6                        # 隊友全部 7 點以後，12 顆巨石剛好這麼多顆紅的就停手（使用者：滿 7＋6 藍 6 紅就停）；0 = 不管紅藍，全 7 就停
 FIX_STUCK = 1.0                     # 只差紅藍、盤滿又沒暗殺可合時，等幾秒就先合別的翻新盤面（平常是 STUCK_SEC）：只缺一兩發，囤貨沒用了
+CLEAR_WAIT = 1.0                    # 停手清版：這麼久沒有不用回音的合成可做，才用小丑複製、回音、分解（剛合出來的骰子要先落下、讀穩）
 
 # 預設參數；牌組檔的 "rewind": {...} 區塊可以覆蓋（沒列在這裡、也不在 LEGACY_KEYS 的鍵會報錯）
 DEFAULTS = dict(
@@ -499,7 +501,7 @@ def cell_values(partner, need, layout=None, jokers=(), trait=True, hold=()):
     """每格 g∈{0,1,2} =「之後打這格最多還有幾發有效」。回傳 (g 清單, 待命?)。
     有版面：放對種類 → min(2, need)（7 點 0）；幫忙的小丑格同理；其餘（空格、認不出、放錯、還沒就位、hold 先留著的）→ 2（之後要打，值得留著）。
     沒版面：扭曲／巨石照 need，其餘 1。沒有隊友盤面 → 全 2。無特性：還有 need 或還有沒就位的格 → 全 2，否則全 0。
-    隊友 15 格都就位而且全 7 → 全 0 且待命（不合成、不存檔，只召喚補滿和升級）。"""
+    隊友 15 格都就位而且全 7 → 全 0 且待命（養盤不合成、不存檔；停手以後清空自己的盤面由 Brain._clear 做）。"""
     if partner is None:
         return [2] * 15, False
     placed = []
@@ -1148,7 +1150,7 @@ class PartnerWatch:
     229 次讀錯全都不到 0.7 秒。以前讀錯一張就當成隊友又缺點數，全 7 之後還一直打；暗殺打中 7 點巨石會重抽紅藍，紅的顆數就一直變。"""
     LOW_N, LOW_SEC = 3, 1.0        # 放對的骰子讀到變差（點數變低、換了種類、空格）：同一個讀數連續幾張、幾秒才相信；變好馬上相信
     RED_N, RED_SEC = 2, 0.3        # 紅的顆數：只看「每顆巨石都讀成 7 點」的畫面，連續幾張、跨幾秒都一樣才算（錄影 2569 張這種畫面，沒有一張數錯）
-    AWAY_N, AWAY_SEC = 5, 3.0      # 停手以後，紅的顆數要連續這麼多張、這麼久都不對，才再打
+    AWAY_N, AWAY_SEC = 5, 3.0      # 停手以後，讀到變差、或紅的顆數不對，都要連續這麼多張、這麼久才再打：讀錯一次就會重新召喚，又要清一次盤面
 
     def __init__(self):
         self.board = {}            # 格 → 採用的讀數 (種類, 點數, 色)
@@ -1181,7 +1183,8 @@ class PartnerWatch:
                 if r is None or r[0] != d[:2]:
                     r = self.low[i] = [d[:2], 0, now]
                 r[1] += 1
-                if r[1] < self.LOW_N or now - r[2] < self.LOW_SEC:
+                n, sec = (self.AWAY_N, self.AWAY_SEC) if self.done else (self.LOW_N, self.LOW_SEC)
+                if r[1] < n or now - r[2] < sec:
                     continue
             self.low.pop(i, None)
             self.board[i] = d
@@ -1252,6 +1255,9 @@ class Brain:
         self.cool = {}                # 格 → 小丑複製後不能動到什麼時候
         self.fired = 0                # 累計發出的暗殺
         self.decomp_wait = 0.0
+        self.stop_at = now            # 這次停手從什麼時候開始
+        self.clear_at = self.quiet = -1e9   # 清版上一次動作的時間；合時光之後，到 quiet 以前都不動
+        self.cleared = False          # 自己的盤面清空了（log 只印一次）
         self.moves_done = 0
         self.recent = []              # 最近 20 手拖曳有沒有反應
         self.refill = []              # (時間, 這輪有空格的秒數, 補進幾顆)
@@ -1332,11 +1338,14 @@ class Brain:
                 sec = self._fail(now, a, b)
                 self._note_drag(False)
                 self.log(f"{cell_zh(a)}→{cell_zh(b)} {p['tag']}沒反應，封鎖 {sec:.0f} 秒")
+                if p["tag"] == "分解":
+                    self.decomp_wait = now + sec         # 沒分解成功，遊戲的冷卻沒開始：鈕還亮著就再試
                 if p["shots"] > 0:
                     self.ledger.remove(b, p["t"], p["shots"])
                     self.fired -= p["shots"]
                 if p["tag"] == "存檔":
                     self.clock.cancel_save()
+                    self.quiet = -1e9                    # 清版時合的時光沒存成：不用等召回
 
     def _drag(self, acts, now, board, a, b, tag, shots):
         acts.append(("drag", a, b, tag, shots))
@@ -1516,8 +1525,13 @@ class Brain:
         h = 1.0 if self.trait else (0.0 if cap <= 0 else sum(1 for x in need if x > 0) / max(1, n_dice))
         has_empty = any(d[0] == "empty" for d in board.values())
         full = not has_empty
-        born = self._update_refill(now, board, fresh)
-        self._update_bank(dt, born, full, sp, cost)
+        # 停手，或全 7 還在數紅藍（可能馬上停手，多召喚一顆就要多清一顆）：不召喚。這時的空格不是 SP 不夠，不量補骰速度，SP 照盤滿算
+        hold_sp = mode in ("stop", "wait")
+        if hold_sp:
+            born, self.empty_prev = 0, None
+        else:
+            born = self._update_refill(now, board, fresh)
+        self._update_bank(dt, born, full or hold_sp, sp, cost)
         self._echo_track(now, board, fresh)
         self.n_steps += 1
         if now - self.stat_at >= 60.0 and partner is not None:
@@ -1526,7 +1540,7 @@ class Brain:
                        and (partner[i][0] == lay[i] if lay is not None else partner[i][0] in ("warp", "boulder")))
             reds = self.watch.reds[-1][1] if mode != "raise" and self.watch.reds else None
             self.log((f"狀態：隊友還差 {sum(need)} 點（就位 {n_pl} 格）" if mode == "raise" else
-                      "狀態：隊友全 7" + ("" if reds is None else f"、紅 {reds} 顆") + ("（停手）" if standby else "")) +
+                      "狀態：隊友全 7" + ("" if reds is None else f"、紅 {reds} 顆") + (f"（停手，自己還剩 {sum(1 for d in board.values() if is_die(d))} 顆）" if standby else "")) +
                      f"｜召回 {self.clock.whole_charges()} 次、下次 "
                      f"{self.clock.t_next(tw_sum):.0f} 秒｜囤貨潛力 {self.last_u:.1f}｜補一顆 {self.refill_sec:.1f} 秒｜累計 {self.fired} 發")
         if state == "burst":
@@ -1538,7 +1552,9 @@ class Brain:
         ev = Eval(cfg, board, g, need, h, c, self.clock.prog(), self.clock.t_next(tw_sum), self.bank, self.refill_sec, self.trait, tw_sum,
                   fut=sum(need) + 5.0 * sum(1 for i in range(15) if g[i] == 2 and need[i] == 0), pc=self.pc)
         self.last_u = ev.u_now
-        if not standby:
+        if standby:
+            acts += self._clear(now, ev, board, usable, ready, can_decompose)
+        else:
             if c >= 1 and sum(need) > 0 and mode == "raise":      # 修紅藍只差一兩發，不值得存檔
                 sv = self._plan_save(now, ev, board, usable, ready, need, prio, h, tw_sum, forced=False)
                 if sv:                   # 存檔這一輪不召喚，召回完再補
@@ -1550,10 +1566,10 @@ class Brain:
                 self._drag(acts, now, board, src, dst, tag, shots)
             if not moves and full:
                 acts += self._stuck(now, ev, board, usable, ready, need, prio, h, tw_sum, can_decompose)
-        if has_empty and can_summon:     # 一定排在拖曳後面：召喚後 0.1 秒內就拖，遊戲可能不理那一手（數字見 倒轉殺流程.md）
+        if has_empty and can_summon and not hold_sp:     # 一定排在拖曳後面：召喚後 0.1 秒內就拖，遊戲可能不理那一手（數字見 倒轉殺流程.md）
             acts.append(("summon",))
-        if full and not any(a[0] in ("drag", "decompose") for a in acts):
-            k = self._upgrade_pick(now, up_ok)         # 只在盤滿（這一輪不可能召喚）而且沒有別的動作時升
+        if (full or standby) and not any(a[0] in ("drag", "decompose") for a in acts):
+            k = self._upgrade_pick(now, up_ok)         # 只在這一輪不可能召喚（盤滿或停手）而且沒有別的動作時升
             if k:
                 acts.append(("upgrade", k))
                 self.ups[k] += 1
@@ -1571,7 +1587,8 @@ class Brain:
             return
         if mode == "stop":
             self.log("隊友全部 7 點" + (f"、{RED_GOAL} 紅 {RED_GOAL} 藍" if self.watch.reds and self.watch.reds[-1][1] is not None else "")
-                     + "：停手，之後只補滿和升級")
+                     + "：停手，不再召喚，把自己的盤面清空")
+            self.stop_at, self.cleared = self._now, False
         elif mode == "color":
             self.log(f"隊友全部 7 點、{n} 紅 {2 * RED_GOAL - n} 藍：打{'紅' if off > 0 else '藍'}的重抽，湊到 {RED_GOAL} 紅 {RED_GOAL} 藍就停")
         elif self.said is not None:
@@ -1689,14 +1706,88 @@ class Brain:
             return self._do_decompose(now, board, i, gn)
         return []
 
-    def _do_decompose(self, now, board, i, gn):
+    def _do_decompose(self, now, board, i, gn=None):
         self.decomp_wait = now + self.cfg.DECOMPOSE_COOLDOWN
         self.last_act = now
-        self.log(f"盤滿：分解 {ZHK[board[i][0]]}{board[i][1]}（{cell_zh(i)}），價值 {gn:+.2f}")
+        self.log(f"清版：分解 {ZHK[board[i][0]]}{board[i][1]}（{cell_zh(i)}）" if gn is None else
+                 f"盤滿：分解 {ZHK[board[i][0]]}{board[i][1]}（{cell_zh(i)}），價值 {gn:+.2f}")
         self.pend[(i, i)] = dict(da=board[i], db=board[i], t=now, tag="分解", shots=0)
         return [("decompose", i)]
 
+    # ---- 停手以後：清空自己的盤面 ----
+    def _clear(self, now, ev, board, usable, ready, can_decompose):
+        """停手以後不再召喚，把自己的盤面清空：合一次少一顆，合得掉的都合；合不掉的等分解（60 秒一次）。回傳動作清單。
+        暗殺只合在隊友扭曲對到的格：7 點的扭曲被打中什麼都不變，巨石被打中會重抽紅藍。沒有特性瞄不準，暗殺全部用分解（分解不會出手）。
+        順序：不用回音的合成（一輪最多 MULTI_MOVES 手）→ 小丑複製成一對 → 用回音合 → 分解。後三種等剛合出來的骰子落下、讀穩（CLEAR_WAIT）才做，一次一手。
+        有召回次數時合時光會存檔，之後召回把盤面還原，中間做的都白做：所以那一輪只做這一手，等召回過去再繼續。"""
+        if all(d[0] == "empty" for d in board.values()):
+            if not self.cleared:
+                self.cleared = True
+                self.log(f"清版完成：自己的盤面空了（停手後 {now - self.stop_at:.0f} 秒）")
+            return []
+        if usable:
+            self.cleared = False
+        if now < self.quiet:
+            return []
+        cfg = self.cfg
+        safe = {i for i, d in self.watch.board.items() if d[0] == "warp"} if self.trait else set()
+        save_ok = ev.charges >= 1 or ev.sv_safe           # 次數 0 但快有了：分不清合時光會不會存檔，先不合
+        todo = []                                         # (要用回音, 會存檔, 點數, 目的格不是扭曲, 來源, 目的, 標籤, 發數)，小的先做
+        for a, b, s, t, k in merge_cands(board, usable, ready):
+            if self._banned(now, a, b) or (k == "sv" and not save_ok):
+                continue
+            tag = "暗殺" if s else "轉移合成（換 SP）" if t else "合併"
+            for src, dst in ((a, b), (b, a)):
+                if (s and dst not in safe) or (board[src][0] == "joker" and board[dst][0] != "joker"):       # 小丑拖到別種骰子上是複製
+                    continue
+                todo.append(("echo" in (board[a][0], board[b][0]), k == "sv" and ev.charges >= 1, board[a][1], dst not in safe, src, dst, tag, s))
+        todo.sort()
+        acts, used = [], set()
+
+        def merge(_echo, saves, pip, _far, src, dst, tag, s):
+            used.update((src, dst))
+            if not saves:
+                self._drag(acts, now, board, src, dst, tag, s)
+                return
+            self._start_save(acts, now, board, src, dst)
+            self.quiet = now + 2 * self.clock.countdown(pip) + 1.5
+            self.log(f"清版：合時光（{pip} 點、有召回次數），等召回過去再動")
+
+        for m in todo:
+            echo, saves, src, dst = m[0], m[1], m[4], m[5]
+            if echo or (saves and acts) or len(acts) >= cfg.MULTI_MOVES:
+                break
+            if not {src, dst} & used:
+                merge(*m)
+                if saves:
+                    break
+        if not acts and now - self.clear_at >= CLEAR_WAIT:
+            copies = [(board[j][1], j, x) for j in usable for x in usable                                    # 複製出來的回音要從頭冷卻，不複製
+                      if board[j][0] == "joker" and board[x][0] in ("assassin", "timewinder", "metastasis")
+                      and board[j][1] == board[x][1] < PIP_MAX and not self._banned(now, j, x)
+                      and (board[x][0] != "assassin" or {j, x} & safe) and (board[x][0] != "timewinder" or save_ok)]
+            dec = [i for i in usable if not self._banned(now, i, i)]
+            if copies:
+                _, j, x = min(copies)
+                self._drag(acts, now, board, j, x, "小丑複製" + ZHK[board[x][0]], 0)
+            elif todo:                                    # 剩下的都要用回音
+                merge(*todo[0])
+            elif cfg.ENABLE_DECOMPOSE and can_decompose and now >= self.decomp_wait and dec:
+                # 小丑、回音跟誰都湊得成對，留到最後；合不掉的暗殺先；再來點數低的
+                acts += self._do_decompose(now, board, min(dec, key=lambda i: (
+                    board[i][0] in ("joker", "echo"), board[i][0] != "assassin" or i in safe, board[i][1], i)))
+        if acts:
+            self.clear_at = now
+        return acts
+
     # ---- 存檔 ----
+    def _start_save(self, acts, now, board, src, dst):
+        """拖時光對（或回音＋時光）存檔：進爆發期，記下這次存檔的起點。"""
+        self._drag(acts, now, board, src, dst, "存檔", 0)
+        self.clock.save(now, board[src][1])
+        self.save_fired, self.save_hits = self.fired, self.ledger.hits
+        self.saved_echo = {i: v for i, v in self.echo_seen.items() if i not in (src, dst)}
+
     def _plan_save(self, now, ev, board, usable, ready, need, prio, h, tw_sum, forced):
         """存檔決策。候選 = 同點時光對 ＋（可用回音，同點時光）；挑 net = W − OMEGA×永久損失 − 0.02×倒數 最大的，再看「等或存」和門檻。
         回傳動作清單（合時光、等一下、整批爆發手順）或 None。"""
@@ -1747,10 +1838,8 @@ class Brain:
         # 方向：g 較大的那格當來源（空出來會補新骰），g 較小的當目的格
         src, dst = (a, b) if ev.g[a] >= ev.g[b] else (b, a)
         acts = []
-        self._drag(acts, now, board, src, dst, "存檔", 0)
-        clock.save(now, pip)
-        self.save_fired, self.save_hits, self.saved_w = self.fired, self.ledger.hits, w
-        self.saved_echo = {i: v for i, v in self.echo_seen.items() if i not in (src, dst)}
+        self._start_save(acts, now, board, src, dst)
+        self.saved_w = w
         self.v_hist.append(w)
         mv = [m for m in mv if not self._banned(now, m[0], m[1])]
         if mv:

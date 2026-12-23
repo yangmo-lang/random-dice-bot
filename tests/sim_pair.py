@@ -2,7 +2,7 @@
 兩邊共用時間、互相用對方真正的盤面：倒轉殺的飛彈落在巨扭的真骰子上 +1，倒轉殺讀到的隊友盤面就是巨扭現在的盤面。
 隊友盤面在倒轉殺畫面上上下顛倒：畫面第 r 行第 c 列 = 巨扭自己的第 (2-r) 行第 c 列（daozhuan.partner_layout 同一個規則）。
 一場跑到「15 格全放對、全 7 點」（t7）或 1800 秒；goal 之後巨扭方不再動（維持期），只剩巨石觸發和倒轉殺繼續打。
---after 秒數 > 0（預設 180）：t7 不看紅的顆數（之後由倒轉殺湊），改記 t66 = 第一次「全 7 而且剛好 6 紅」而且連續 5 秒，t66 之後再跑 --after 秒才結束；
+--after 秒數 > 0（預設 600）：t7 不看紅的顆數（之後由倒轉殺湊），改記 t66 = 第一次「全 7 而且剛好 6 紅」而且連續 5 秒，t66 之後再跑 --after 秒才結束；
 hold66 = t66 之後「全 7 而且 6 紅」占的時間比例。--after 0 = 照舊，達成 t7（全 7、紅 1～6 顆）就結束。
 
 跑法：OPENBLAS_NUM_THREADS=1 python -X utf8 tests/sim_pair.py --games 60 --jobs 6
@@ -11,6 +11,9 @@ hold66 = t66 之後「全 7 而且 6 紅」占的時間比例。--after 0 = 照�
       （81% 認不出、9% 空格、10% 讀成 1 點藍巨石；預設 1），藍的充滿讀成 "charged"；--trig 秒 巨石觸發間隔（預設 1.1，全 7 時實測每秒 0.88 次）；
       --after 秒 見上
       f7／f66／after = 倒轉殺在 t7 之前、t7～t66 之間、t66 + 5 秒之後各打幾發；hit7 = 打中已經 7 點骰子的發數
+      停手以後清空自己的盤面（倒轉殺 Brain.said == "stop" 就算停手；舊版程式沒有 said，這幾項就是 None，bad、left 照算）：
+      clear = 最後一次停手到自己的盤面第一次全空的秒數（沒清空 = None）；n_stop = 停手那一刻自己有幾顆；left = 一局結束時自己還剩幾顆；
+      bad = t66 + 5 秒之後暗殺打中巨石的發數（會重抽紅藍，要是 0）；sum_after = 停手之後又召喚幾次。中途離開停手（隊友又缺點）就重算
       看單局：--log 種子（印倒轉殺的決策、飛彈落地、最後的巨扭盤面）；--json out.json 存每局原始數字
 """
 import argparse
@@ -46,12 +49,25 @@ class PairSim(R.CoopSim):
         self.shots = []                          # 巨石觸發紀錄 (秒, 藍的巨扭格, 紅的巨扭格)，play 填進同一個 list（sim_melody o["shots_log"]）
         self.shot_ts = []                        # 倒轉殺每一發暗殺出手的時間
         self.hit7 = 0                            # 打中已經 7 點的骰子幾發
+        self.boulder_hits = []                   # 暗殺打中巨石（不管幾點）的時間
+        self.brain = None
+        self.stop_t = self.n_stop = self.clear_t = self.summon0 = None      # 停手：開始時間、當時自己幾顆、清空花幾秒、當時的召喚數
         self.arng = random.Random(kw.get("seed", a[0] if a else 1) * 7919 + 13)   # 重抽顏色、讀圖誤讀用自己的亂數，不動 self.rng 的順序
 
     def _push(self, t, kind, arg=None):
         if kind == "land":
             self.shot_ts.append(self.t)
         super()._push(t, kind, arg)
+
+    def watch_stop(self):
+        """倒轉殺每走完一輪看一次：Brain 停手了嗎、自己的盤面空了沒。離開停手就重算。"""
+        if getattr(self.brain, "said", None) != "stop":
+            self.stop_t = self.n_stop = self.clear_t = self.summon0 = None
+            return
+        if self.stop_t is None:
+            self.stop_t, self.n_stop, self.summon0 = self.t, sum(d is not None for d in self.own.values()), self.n_summon
+        if self.clear_t is None and all(d is None for d in self.own.values()):
+            self.clear_t = self.t - self.stop_t
 
     def _cells(self):
         """(畫面格, 骰子或 None, 種類放對了嗎)。"""
@@ -101,6 +117,8 @@ class PairSim(R.CoopSim):
         cell, wid = arg
         j = FLIP[cell]
         d = self.b[j]
+        if d is not None and d.k == "boulder":
+            self.boulder_hits.append(self.t)
         if d is not None and d.k == "boulder" and self.recolor:        # 打中巨石（不管幾點）紅藍重抽、重新充能
             d.col = self.arng.choice(("red", "blue"))
             d.charge = 1000.0 + self.t + M.CHARGE_1 / d.p
@@ -137,6 +155,7 @@ def make_ally(sim, steps):
                 next(steps)
             except StopIteration:
                 break
+            sim.watch_stop()
     return ally
 
 
@@ -149,6 +168,7 @@ def play(seed, o, log=None):
     o = dict(o, shots_log=[])                          # 每局自己一份，不同局不能共用
     sim = PairSim(seed=seed)
     sim.verbose = bool(log)
+    sim.brain = brain
     sim.recolor, sim.anim_on, sim.shots = bool(o["recolor"]), bool(o["anim"]), o["shots_log"]
     steps = R.coop_steps(brain, sim, SEC, True, log, o["info"])
     last = {}
@@ -164,7 +184,10 @@ def _job(a):
     t7, t66 = res["t7"], res.get("t66", M.CAP)
     ts = sim.shot_ts
     extra = dict(t66=t66, hold66=100.0 * res.get("hold66", 0.0), hit7=sim.hit7, f7=sum(x < t7 for x in ts),
-                 f66=sum(t7 <= x < t66 for x in ts), after=sum(x >= t66 + 5.0 for x in ts) if t66 < M.CAP else 0)
+                 f66=sum(t7 <= x < t66 for x in ts), after=sum(x >= t66 + 5.0 for x in ts) if t66 < M.CAP else 0,
+                 clear=sim.clear_t, n_stop=sim.n_stop, left=sum(d is not None for d in sim.own.values()),
+                 bad=sum(x > t66 + 5.0 for x in sim.boulder_hits) if t66 < M.CAP else 0,
+                 sum_after=None if sim.summon0 is None else sim.n_summon - sim.summon0)
     return dict(**extra, seed=seed, t15=res["t15"], goal=res["goal"], t7=res["t7"], power=res["power"], eff=sim.delivered, waste=sim.waste,
                 fired=sim.fired, saves=sim.saves, restores=sim.restores, t_sim=sim.t,
                 right_end=sum(d is not None and d.k == want[i] for i, d in enumerate(b)), pips_end=sum(d.p for d in b if d is not None),
@@ -203,7 +226,7 @@ def main():
     ap.add_argument("--recolor", type=int, choices=(0, 1), default=1, help="1 = 暗殺打中巨石（含已 7 點的）紅藍重抽、重新充能（連線實測）；0 = 不重抽")
     ap.add_argument("--anim", type=int, choices=(0, 1), default=1, help="1 = 觸發後 0.6 秒那兩格讀不準（81%% 認不出、9%% 空格、10%% 讀成 1 點藍巨石）；0 = 讀得準")
     ap.add_argument("--trig", type=float, default=1.1, help="巨石觸發間隔秒數（全 7 點時實測約每秒 0.88 次）")
-    ap.add_argument("--after", type=float, default=180.0, help="達成 6 紅全 7（t66）之後再跑幾秒；0 = 照舊，達成 t7（全 7、紅 1～6 顆）就結束")
+    ap.add_argument("--after", type=float, default=600.0, help="達成 6 紅全 7（t66）之後再跑幾秒；0 = 照舊，達成 t7（全 7、紅 1～6 顆）就結束")
     ap.add_argument("--log", type=int, default=None, metavar="SEED", help="只跑這個種子一局，印文字紀錄")
     ap.add_argument("--json", default=None, help="每局原始數字存這個檔")
     a = ap.parse_args()
@@ -220,14 +243,21 @@ def main():
     print(f"程式碼：{M.CODE_DIR}｜see={a.see} hold={a.hold} recolor={a.recolor} anim={a.anim} trig={a.trig} after={a.after:g}（SOURCE_HOLD={D.SOURCE_HOLD if a.hold else 0}）info={int(o['info'])} {' '.join(a.set)}｜{a.games} 局，牆鐘 {wall:.0f} 秒")
     print(f"{'指標':<12}{'平均':>9}{'中位':>9}{'P90':>9}{'標準誤':>8}  備註")
     names = [("t15", "t15 秒"), ("goal", "goal 秒"), ("t7", "t7 秒"), *((("t66", "t66 秒"), ("hold66", "hold66 %")) if a.after else ()), ("power", "power(0~720s)"), ("eff", "倒轉殺有效發"), ("waste", "倒轉殺浪費發"),
-             ("fired", "倒轉殺總發數"), *((("f7", "t7 前打幾發"), ("f66", "t7~t66 發數"), ("after", "t66+5 後發數")) if a.after else ()), ("hit7", "打中 7 點發"), ("saves", "存檔"), ("restores", "召回"), ("right_end", "收尾放對格"), ("cpu", "CPU 秒/局"), ("wall", "單局牆鐘秒")]
+             ("fired", "倒轉殺總發數"), *((("f7", "t7 前打幾發"), ("f66", "t7~t66 發數"), ("after", "t66+5 後發數")) if a.after else ()), ("hit7", "打中 7 點發"),
+             *((("clear", "清空秒數"), ("n_stop", "停手時自己幾顆"), ("left", "收尾自己幾顆"), ("bad", "t66+5後打中巨石"), ("sum_after", "停手後召喚")) if a.after else ()), ("saves", "存檔"), ("restores", "召回"), ("right_end", "收尾放對格"), ("cpu", "CPU 秒/局"), ("wall", "單局牆鐘秒")]
     for key, zh in names:
-        m, md, p90, se = M.stats([r[key] for r in rows])
+        vals = [r[key] for r in rows if r[key] is not None]           # 清版那幾項：沒有值的局不算（舊版程式沒有停手）
+        if not vals:
+            print(f"{zh:<{12 - sum(ord(ch) > 255 for ch in zh)}}{'-':>9}")
+            continue
+        m, md, p90, se = M.stats(vals)
         note = f"超過{M.CAP:.0f}秒 {sum(r[key] >= M.CAP for r in rows)} 局" if key in ("t15", "goal", "t7", "t66") else ""
         fmt = ".3f" if key in ("cpu", "wall", "power") else ".1f"
         print(f"{zh:<{12 - sum(ord(ch) > 255 for ch in zh)}}{m:>9{fmt}}{md:>9{fmt}}{p90:>9{fmt}}{se:>8.2f}  {note}")
     if a.after:
         print(f"沒達成 t66（6 紅全 7）的局數：{sum(r['t66'] >= M.CAP for r in rows)}／{len(rows)}")
+        stopped = [r for r in rows if r["n_stop"] is not None]
+        print(f"停手過（收尾時還在停手）的局數：{len(stopped)}／{len(rows)}，其中沒清空的：{sum(r['clear'] is None for r in stopped)}／{len(stopped)}")
     if a.json:
         with open(a.json, "w", encoding="utf-8") as f:
             json.dump(dict(args=vars(a), games=rows), f, ensure_ascii=False)
