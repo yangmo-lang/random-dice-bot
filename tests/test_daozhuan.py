@@ -1109,6 +1109,28 @@ s6 = [t_ for t_, c_ in zip(sm.shot_at, sm.shot_cell) if t_ > 400.0 and c_ == 6]
 check(f"停手以後隊友又掉 1 點（第 2 行第 2 列 6 點）：又開始召喚（{len(n_aft)} 次）、又打暗殺到那格（{len(s6)} 發）、補到 7 點再停手",
       br_.said == "stop" and n_aft and s6 and sm.pp[6] == 7 and any("隊友又有骰子沒滿 7 點" in m for m in lg) and sum("停手，不再召喚" in m for m in lg) == 2)
 
+# 中途接手（重開程式、斷線回來）：隊友早就全 7、6 紅 6 藍，第一眼剛好有一格讀成 1 點
+bc = BCELLS[2]
+FLASH = dict(pcol(6))
+FLASH[bc] = ("boulder", 1, "blue")
+OWN = bd("A2 A2 A3 A3 A4 | A4 A5 A5 A6 A6 | A1 A1 A2 . .")
+got = {}
+for look in (0.0, D.FIRST_LOOK):
+    b_ = D.Brain(CFG, 0.0, layout=LAY, look=look)
+    rg = Rig(b_, OWN, FLASH)
+    rg.run(0.6, can_summon=True)
+    rg.partner = pcol(6)
+    rg.run(5.0, can_summon=True)
+    got[look] = ([a for _, _, a in rg.log if a[0] == "drag" and a[4] > 0 and a[2] not in WARPS], [a for _, _, a in rg.log if a[0] == "summon"], b_.said)
+check("（前提）沒有先看 1 秒：第一眼讀錯就召喚或打到巨石", got[0.0][0] or got[0.0][1])
+check("中途接手，第一眼有一格讀錯 0.6 秒：不打巨石、不召喚，直接停手", got[D.FIRST_LOOK] == ([], [], "stop"))
+b_ = D.Brain(CFG, 0.0, layout=LAY, look=D.FIRST_LOOK)
+rg = Rig(b_, bd("A1 J2 M3 T4 E5 | . . . . . | . . . . ."), {i: (LAY[i], 1, "blue" if LAY[i] == "boulder" else None) for i in range(15)})
+rg.run(4.0, can_summon=True)
+t_sm = [tt for tt, _, a in rg.log if a[0] == "summon"]
+check(f"隊友真的沒滿 7 點：看滿 {D.FIRST_LOOK:g} 秒就照常召喚（第一次在 {t_sm[0]:.2f} 秒）", D.FIRST_LOOK <= t_sm[0] < D.FIRST_LOOK + 0.5)
+check("主程式開始時、換場重來時都有先看", inspect.getsource(D.main).count("look=FIRST_LOOK") == 2)
+
 # ---- 拖曳驗證 ----
 b_ = D.Brain(CFG, 0.0, layout=LAY, log=logs.append)
 jb = bd("J2 E2 . . . | . . . . . | . . . . .")

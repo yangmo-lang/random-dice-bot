@@ -49,6 +49,7 @@ JOKER_HELP_AT = 10                  # 隊友放對幾格以後，才幫忙把錯
 SOURCE_HOLD = 300.0                 # 留給隊友小丑複製的 1 點骰子最多幾秒不打（見 held_sources）；0 = 不留
 RED_GOAL = 6                        # 隊友全部 7 點以後，12 顆巨石剛好這麼多顆紅的就停手（使用者：滿 7＋6 藍 6 紅就停）；0 = 不管紅藍，全 7 就停
 FIX_STUCK = 1.0                     # 只差紅藍、盤滿又沒暗殺可合時，等幾秒就先合別的翻新盤面（平常是 STUCK_SEC）：只缺一兩發，囤貨沒用了
+FIRST_LOOK = 1.0                    # 剛開始看隊友盤面的這麼多秒先不打、不召喚：巨石換位的動畫會讓第一眼讀成 1 點（中途接手、斷線回來時，隊友可能早就全 7）
 CLEAR_WAIT = 1.0                    # 停手清版：這麼久沒有不用回音的合成可做，才用小丑複製、回音、分解（剛合出來的骰子要先落下、讀穩）
 
 # 預設參數；牌組檔的 "rewind": {...} 區塊可以覆蓋（沒列在這裡、也不在 LEGACY_KEYS 的鍵會報錯）
@@ -1228,13 +1229,14 @@ class Brain:
     ("summon",)、("upgrade", 骰子種類名)、("wait", 秒)、("drag", src, dst, 原因, 發數)、("decompose", 格)。
     決策核心是「盤面價值函數」（Valuer／Eval）：養盤、存檔、解死結、分解都是比較 gain，不再有一堆互相打架的門檻。"""
 
-    def __init__(self, cfg=None, now=0.0, layout=None, log=None):
+    def __init__(self, cfg=None, now=0.0, layout=None, log=None, look=0.0):
         self.cfg = cfg or Cfg()
         self.layout = layout
         self.layout_on = layout is not None
         self.layout_bad = None
         self.hold_at = {}             # 留給隊友小丑複製的格 → 從什麼時候開始留（見 _held）
         self.watch = PartnerWatch()
+        self.look, self.look_at = look, None  # 剛開始先看幾秒（FIRST_LOOK）、從什麼時候開始看
         self.said = None              # 上次印出來的結論（停手、修紅藍）
         self.land_at = -1e9           # 最後一發暗殺最晚什麼時候落地
         self.quota = None             # 這一輪最多再打幾手暗殺（None = 不限；只有修紅藍、又沒有特性時才限）
@@ -1498,6 +1500,10 @@ class Brain:
         if partner is not None:
             partner = self.watch.board            # 以下都用讀穩的盤面
             mode, off = self.watch.verdict(lay, self.land_at)
+            if self.look_at is None:
+                self.look_at = now
+            if mode == "raise" and now - self.look_at < self.look:
+                mode = "wait"
             self._say(mode, off)
         jk = helpful_jokers(partner, lay) if (partner is not None and lay is not None) else set()
         hold = self._held(now, partner, lay)
@@ -2035,7 +2041,7 @@ def main(argv=None):
                 if key in m:
                     bb.event(code, cur["img"], info=_bb_info(brain, m[:160]))
 
-    brain = Brain(cfg, start, layout=layout, log=blog)
+    brain = Brain(cfg, start, layout=layout, log=blog, look=FIRST_LOOK)
     seen, stable = {}, {}
     ready_mem = {}
     last_board = None
@@ -2128,7 +2134,7 @@ def main(argv=None):
             paused = False
             if time.time() - paused_at > 15:      # 停很久 = 換了一場：大腦（召回次數估計）重來
                 c.force_layout("practice" if restart_practice.screen_state(img) == "practice" else "coop")
-                brain = Brain(cfg, time.time(), layout=layout, log=blog)
+                brain = Brain(cfg, time.time(), layout=layout, log=blog, look=FIRST_LOOK)
                 ready_mem.clear()
                 last_board = None
                 partner = None
