@@ -433,6 +433,9 @@ def test_popup_join_room():
     img[237:662, 26:514] = (231, 235, 239)      # 面板
     img[559:629, 178:362] = (253, 167, 20)      # 確認鈕
     assert B.popup_ok(img)
+    notice = img.copy()
+    notice[388:537, 45:495] = (211, 215, 223)   # 「網路連線不穩定」：字寫在一塊灰框裡，不是輸入框
+    assert B.popup_ok(notice)
     img[425:471, 98:442] = (199, 207, 223)      # 編號輸入框
     assert not B.popup_ok(img)
 
