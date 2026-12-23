@@ -1,5 +1,6 @@
 """phone.py（手機版那一層）的測試：假的 Java 物件、暫存資料夾，不碰模擬器、不連 adb。
 執行：OPENBLAS_NUM_THREADS=1 python -X utf8 tests/test_phone.py"""
+import ast
 import glob
 import json
 import os
@@ -622,6 +623,23 @@ def test_script_for():
         check(f"script_for {name} = {want}", phone.script_for(name, d) == want)
 
 
+# ---------------------------------------------------------------- 9. 打包清單
+def test_modules():
+    """腳本 import 的自家模組都要在 phone.MODULES：打包照這份清單複製，漏了手機上才會發現。"""
+    ours = {os.path.basename(p)[:-3] for p in glob.glob(os.path.join(HERE, "*.py"))}
+    missing = {}
+    for name in phone.MODULES:
+        with open(os.path.join(HERE, name + ".py"), encoding="utf-8") as f:
+            tree = ast.parse(f.read())
+        for node in ast.walk(tree):
+            used = ([a.name for a in node.names] if isinstance(node, ast.Import)
+                    else [node.module] if isinstance(node, ast.ImportFrom) else [])
+            for m in used:
+                if m in ours and m not in phone.MODULES:
+                    missing.setdefault(m, set()).add(name)
+    check("腳本用到的模組都有列在 phone.MODULES", not missing, missing)
+
+
 def main():
     import time
     t0 = time.time()
@@ -636,6 +654,7 @@ def main():
         test_run(tmp)
         test_watchdog()
         test_script_for()
+        test_modules()
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
     print(f"耗時 {time.time() - t0:.1f} 秒，通過 {N_OK} 項，失敗 {len(FAILS)} 項")
