@@ -1,0 +1,22 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- 略斜的骰子，全部在中央 66/108 的安全區裡 -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <group
+        android:pivotX="54"
+        android:pivotY="54"
+        android:rotation="-12">
+        <path
+            android:fillColor="#FFFFFF"
+            android:pathData="M42,31 H66 A11,11 0 0 1 77,42 V66 A11,11 0 0 1 66,77 H42 A11,11 0 0 1 31,66 V42 A11,11 0 0 1 42,31 Z" />
+        <path
+            android:fillColor="#1B1E27"
+            android:pathData="M37.5,42 a4.5,4.5 0 1 0 9,0 a4.5,4.5 0 1 0 -9,0 Z M61.5,42 a4.5,4.5 0 1 0 9,0 a4.5,4.5 0 1 0 -9,0 Z M37.5,66 a4.5,4.5 0 1 0 9,0 a4.5,4.5 0 1 0 -9,0 Z M61.5,66 a4.5,4.5 0 1 0 9,0 a4.5,4.5 0 1 0 -9,0 Z" />
+        <path
+            android:fillColor="#7AA2FF"
+            android:pathData="M49,54 a5,5 0 1 0 10,0 a5,5 0 1 0 -10,0 Z" />
+    </group>
+</vector>

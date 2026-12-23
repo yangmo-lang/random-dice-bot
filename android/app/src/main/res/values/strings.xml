@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">RD手機版</string>
+    <string name="touch_desc">只用來替 RD 腳本點遊戲畫面，和確認最前面是不是遊戲。不讀取、不傳送任何內容。</string>
+</resources>

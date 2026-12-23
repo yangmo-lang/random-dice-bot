@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- 只做深色。顏色要跟 Ui.java 一樣 -->
+    <style name="Theme.Rd" parent="@android:style/Theme.Material.NoActionBar">
+        <item name="android:windowBackground">@color/bg</item>
+        <item name="android:statusBarColor">@color/bg</item>
+        <item name="android:navigationBarColor">@color/card</item>
+        <item name="android:colorAccent">@color/accent</item>
+    </style>
+
+    <color name="bg">#12141A</color>
+    <color name="card">#1B1E27</color>
+    <color name="accent">#7AA2FF</color>
+</resources>

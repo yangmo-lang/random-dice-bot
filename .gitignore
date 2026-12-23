@@ -15,3 +15,7 @@ __pycache__/
 .claude/
 .launcher_state.json
 build/
+# 手機版：APK 每次打包都幾十 MB，用 android/build_apk.py 自己打包
+*.apk
+.gradle/
+local.properties
