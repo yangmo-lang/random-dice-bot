@@ -303,7 +303,7 @@ def main(argv=None):
         except (OSError, subprocess.SubprocessError) as e:
             if wd is None or not hasattr(wd, "capture_failed"):
                 raise
-            wd.capture_failed(e)         # 雷電關了就啟動；否則等一下再試，連續失敗才由例外外殼接手
+            wd.capture_failed(e)         # 模擬器被人關掉就停在這裡、當掉就重開；否則等一下再試，連續失敗才由例外外殼接手
             try:
                 img = c.screencap()
             except (OSError, subprocess.SubprocessError):
@@ -573,6 +573,8 @@ def _run_forever():
         except SystemExit:
             raise
         except Exception:
+            if hasattr(_WD, "stop_if_closed"):
+                _WD.stop_if_closed()     # 模擬器被人關掉時，點擊、拖曳也會出錯：直接停，不要重來
             # 長時間跑偶爾會遇到 ADB 斷線之類的例外：記下來、等幾秒重來，別整個停掉
             traceback.print_exc(file=sys.stdout)
             crashes = [t for t in crashes if time.time() - t < 300] + [time.time()]

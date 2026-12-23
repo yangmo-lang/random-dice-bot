@@ -52,7 +52,8 @@ with tempfile.TemporaryDirectory() as tmp:
 
 # ---- 兩台模擬器 ----
 FAKE = "import os, sys, time\nprint('IDX=%s DEV=%s' % (os.environ.get('RDBOT_LD_INDEX'), os.environ.get('RDBOT_DEVICE')), flush=True)\n" \
-       "time.sleep(0.4 if 'quit' in sys.argv else 60)\n"
+       "rc = [int(a[3:]) for a in sys.argv if a.startswith('rc=')]\n" \
+       "time.sleep(0.4 if rc or 'quit' in sys.argv else 60)\nsys.exit(rc[0] if rc else 0)\n"
 os.environ["RDBOT_DEVICE"] = "stale-device"        # 不能被帶進子程式
 decks = {d[0]: d for d in launcher.list_decks()}
 SECOND = launcher.SECOND_DECK
@@ -88,7 +89,8 @@ finally:
 
 def fake_build(d, m, secs, idx):
     args, env = REAL_BUILD(d, m, secs, idx)       # 環境變數用真的，只把指令換成假腳本
-    return [sys.executable, "-X", "utf8", "-u", fake_py] + (["quit"] if idx in quit_idx else []), env
+    extra = [f"rc={exit_idx[idx]}"] if idx in exit_idx else ["quit"] if idx in quit_idx else []
+    return [sys.executable, "-X", "utf8", "-u", fake_py] + extra, env
 
 
 def adb_fake(i):
@@ -114,6 +116,7 @@ with tempfile.TemporaryDirectory() as tmp:
     launcher.STATE_FILE = os.path.join(tmp, "state.json")
     REAL_BUILD = launcher.build_cmd
     quit_idx, adb_calls, adb_ok = set(), [], {0: True, 1: False}
+    exit_idx = {}                     # 第幾台的假腳本要用哪個代碼結束
     emus = [(0, "本", True), (1, "非本", True)]
     launcher.list_emulators = lambda: list(emus)
     launcher.adb_alive = adb_fake
@@ -156,6 +159,43 @@ with tempfile.TemporaryDirectory() as tmp:
     p0 = s0.proc
     check("子程式自己結束：只有那台變回待命", until(root, lambda: s0.proc is None) and p1.poll() is None and s1.proc is p1
           and s0.tile.s.cget("text") == "待命：巨扭" and s1.tile.s.cget("text").startswith("● 執行中"))
+
+    # 模擬器被關掉（代碼 4）
+    import recover
+    check("結束代碼跟 recover 一樣", launcher.EXIT_CLOSED == recover.EXIT_CLOSED == 4)
+    closed = "■ 已停止：模擬器被關掉了"
+    down, up = [(0, "本", False), (1, "非本", True)], [(0, "本", True), (1, "非本", True)]
+    emus[:] = down                                     # 模擬器已經關了（背景每 10 秒也會問到同樣結果）
+    app.apply_emus(emus)
+    exit_idx[0] = 4
+    app.start_slot(s0)
+    check("代碼 4：那一格顯示模擬器被關掉了", until(root, lambda: s0.proc is None) and s0.tile.s.cget("text") == closed
+          and s0.tile.s.cget("fg") == launcher.WARN, s0.tile.s.cget("text"))
+    check("代碼 4：狀態列一樣、另一台不受影響", app.status.cget("text") == closed and app.status.cget("fg") == launcher.WARN
+          and s1.proc is p1 and p1.poll() is None and s1.tile.s.cget("text").startswith("● 執行中"), app.status.cget("text"))
+    app.apply_emus(down)
+    check("那台還是關著：訊息留著", s0.tile.s.cget("text") == closed, s0.tile.s.cget("text"))
+    emus[:] = up
+    app.apply_emus(emus)
+    check("那台又開著：回到待命", s0.tile.s.cget("text") == "待命：巨扭", s0.tile.s.cget("text"))
+    emus[:] = down
+    app.apply_emus(emus)
+    app.start_slot(s0)
+    until(root, lambda: s0.proc is None)
+    del exit_idx[0]
+    quit_idx.discard(0)
+    app.start_slot(s0)
+    check("停止狀態下再按開始：顯示執行中", not s0.closed and s0.tile.s.cget("text") == "● 執行中：巨扭", s0.tile.s.cget("text"))
+    app.stop(s0)
+    until(root, lambda: s0.proc is None)
+    emus[:] = up
+    app.apply_emus(emus)
+    exit_idx[0] = 7
+    app.start_slot(s0)
+    check("其他非 0 代碼：照舊「結束（代碼 N）」", until(root, lambda: s0.proc is None) and app.status.cget("text") == "結束（代碼 7）"
+          and s0.tile.s.cget("text") == "待命：巨扭", app.status.cget("text"))
+    del exit_idx[0]
+    quit_idx.add(0)
 
     # ADB：只顯示目前選的那台
     app.pick_slot(s1)

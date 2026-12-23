@@ -36,6 +36,25 @@ class FakeBackend:
         self.crash_after = []         # 第 k 次開機後幾秒安卓當機（None = 不當機）
         self.async_disk = False
         self.stale = False            # adb 連線名稱過期（模擬器好好的，重連就會換成對的）
+        self.boot = 1                 # 虛擬機紀錄：第幾次開機
+        self.vlog = [(0.0, 1, False)]  # (看得到的時間, 第幾次開機, 有沒有正常關機)
+        self.readable = True          # 紀錄檔讀不讀得到
+        self.launch_works = True      # False = launch 沒作用（開不起來，紀錄也沒換新的）
+        self.log_lag = 0.0            # launch 後幾秒新紀錄才出現
+
+    def _write(self, off, lag=0.0):
+        self.vlog.append((self.clk.now() + lag, self.boot, off))
+
+    def boot_log(self):
+        if not self.readable:
+            return "", False
+        _, boot, off = [r for r in self.vlog if r[0] <= self.clk.now()][-1]
+        return f"boot{boot}", off
+
+    def user_close(self, lag=0.0):
+        """使用者自己關掉雷電；lag = 紀錄晚幾秒才寫到。"""
+        self.running = self.alive = False
+        self._write(True, lag)
 
     def adb_alive(self, timeout=5):
         self.calls.append("probe")
@@ -57,9 +76,14 @@ class FakeBackend:
     def ld_quit(self):
         self.calls.append("quit")
         self.running = False
+        self._write(True)
 
     def ld_launch(self):
         self.calls.append("launch")
+        if not self.launch_works:
+            return
+        self.boot += 1
+        self._write(False, self.log_lag)
         self.running = True
         self.alive = True
         self.launched_at = self.clk.now()
@@ -92,9 +116,11 @@ class FakeBackend:
         self.calls.append("reset_capture")
 
 
-def make():
+def make(setup=None):
     clk = Clock()
     be = FakeBackend(clk)
+    if setup:
+        setup(be)                 # 腳本開始前的狀態
     logs = []
     wd = recover.Watchdog(log=logs.append, backend=be, clock=clk.now, sleep=clk.sleep)
     return clk, be, logs, wd
@@ -114,8 +140,8 @@ def run(clk, wd, seconds, battle=True, frozen=False, step=1.0):
         wd.tick(fixed if frozen else frame(int(clk.t)), battle)
 
 
-def check(name, cond):
-    print(("通過 " if cond else "失敗 ") + name)
+def check(name, cond, detail=""):
+    print(("通過 " if cond else "失敗 ") + name + (f"（{detail}）" if detail and not cond else ""))
     if not cond:
         raise SystemExit(1)
 
@@ -171,11 +197,361 @@ def t_adb_three_fails():
     check("adb 連 3 次失敗：重開雷電", wd.n_ld == 1 and "quit" in be.calls)
 
 
-def t_ld_not_running():
+def exit_code(fn):
+    """跑 fn，回傳它要結束程式的代碼；沒有要結束回 None。"""
+    try:
+        fn()
+    except SystemExit as e:
+        return e.code
+    return None
+
+
+def stopped(code, logs):
+    return code == recover.EXIT_CLOSED == 4 and any("模擬器被關掉了：停止腳本" in m for m in logs)
+
+
+def by_tick(clk, be, wd, close):
+    """定期檢查這條路：剛好在下一次檢查前一秒發生。"""
+    wd.next_probe = clk.now() + recover.PROBE_EVERY
+    run(clk, wd, 59)
+    close()
+    return exit_code(lambda: run(clk, wd, 5))
+
+
+def by_capture(clk, be, wd, close):
+    """截圖失敗這條路。"""
+    run(clk, wd, 5)
+    close()
+    return exit_code(lambda: wd.capture_failed(OSError("截不到")))
+
+
+ROUTES = (("定期檢查", by_tick), ("截圖失敗", by_capture))
+
+
+def t_user_closed():
+    for name, route in ROUTES:
+        for lag, what in ((0, "被人關掉"), (4, "剛關掉、紀錄晚 4 秒才寫到")):
+            clk, be, logs, wd = make()
+            code = route(clk, be, wd, lambda: be.user_close(lag))
+            check(f"{what}（{name}）：停掉腳本、不重開", stopped(code, logs) and not seq(be) and wd.n_ld == 0)
+
+
+def t_abnormal_end():
+    for name, route in ROUTES:
+        clk, be, logs, wd = make()
+
+        def die():
+            be.running = be.alive = False      # 當掉、被強制結束：紀錄裡沒有關機
+        code = route(clk, be, wd, die)
+        check(f"不正常結束（{name}）：只 launch、不 quit", code is None and seq(be) == ["launch"] and wd.n_ld == 1)
+
+
+def t_log_unreadable():
+    for name, route in ROUTES:
+        clk, be, logs, wd = make(lambda be: setattr(be, "readable", False))
+        code = route(clk, be, wd, be.user_close)
+        check(f"紀錄檔讀不到（{name}）：照舊重開", code is None and seq(be) == ["launch"] and wd.n_ld == 1)
+
+
+def t_own_quit():
     clk, be, logs, wd = make()
-    be.running = False
-    run(clk, wd, 65)
-    check("雷電沒在跑：只 launch、不 quit", wd.n_ld == 1 and "launch" in be.calls and "quit" not in be.calls)
+    be.launch_works = False
+    code = exit_code(lambda: wd.restart_ld("測試"))
+    check("自己關掉後每次都開不起來：不算被人關", code is None and be.calls.count("launch") == 3 and wd.n_ld == 1
+          and any("都沒成功" in m for m in logs))
+    code = exit_code(lambda: run(clk, wd, 65, battle=False))
+    check("下次定期檢查再重開，不停掉腳本", code is None and wd.n_ld == 2 and be.calls.count("launch") == 6)
+
+    clk, be, logs, wd = make()
+    be.log_lag, be.booted_after = 6.0, 10.0
+    code = exit_code(lambda: wd.restart_ld("測試"))
+    check("新紀錄晚 6 秒才出現（中間讀到自己關掉的舊紀錄）：正常完成重開", code is None and seq(be) == ["quit", "launch"]
+          and wd.n_ld == 1 and any("遊戲已在前景" in m for m in logs))
+
+
+def t_closed_after_restart():
+    clk, be, logs, wd = make()
+    wd.restart_ld("測試")
+    code = by_capture(clk, be, wd, be.user_close)
+    check("自己重開成功後使用者再關掉：停", stopped(code, logs) and seq(be) == ["quit", "launch"] and wd.n_ld == 1)
+
+
+def t_closed_while_starting():
+    clk, be, logs, wd = make()
+
+    def booted():
+        be.user_close()              # 開機途中被關掉
+        return False
+    be.booted = booted
+    code = exit_code(lambda: wd.restart_ld("測試"))
+    check("開機途中被人關掉：停，launch 只有一次", stopped(code, logs) and seq(be) == ["quit", "launch"] and wd.n_ld == 1)
+
+    clk, be, logs, wd = make()
+    be.front = False
+    be.shell = lambda cmd: be.user_close()     # 叫遊戲途中被關掉
+    code = exit_code(lambda: wd.restart_ld("測試"))
+    check("叫遊戲途中被人關掉：停，launch 只有一次", stopped(code, logs) and seq(be) == ["quit", "launch"] and wd.n_ld == 1
+          and any("雷電開機完成" in m for m in logs))
+
+
+def t_closed_before_start():
+    def off(be):
+        be.running = be.alive = False
+        be._write(True)
+    for name, route in ROUTES:
+        clk, be, logs, wd = make(off)
+        code = route(clk, be, wd, lambda: None)
+        check(f"腳本開始前就關著（{name}）：照舊幫忙打開", code is None and seq(be) == ["launch"] and wd.n_ld == 1)
+        code = route(clk, be, wd, be.user_close)
+        check(f"打開後使用者再關掉（{name}）：停", stopped(code, logs) and seq(be) == ["launch"])
+
+
+def t_closed_at_limit():
+    clk, be, logs, wd = make()
+    for _ in range(3):
+        wd.restart_ld("測試")
+        clk.t += 600
+    check("到上限：第 4 次不執行", wd.restart_ld("測試") is False and wd.n_ld == 3)
+    before = seq(be)
+    be.user_close()
+    code = exit_code(lambda: wd.capture_failed(OSError("截不到")))
+    check("一小時內已重開 3 次時使用者關掉：也要停", stopped(code, logs) and seq(be) == before)
+
+
+def t_closed_window_frozen():
+    clk, be, logs, wd = make()
+    run(clk, wd, 5)
+    be.alive = False
+    be._write(True)                  # 視窗還在、畫面凍結，紀錄顯示已經被關掉
+    code = exit_code(lambda: run(clk, wd, 35, frozen=True))
+    check("畫面凍結、adb 沒回應、紀錄是被人關掉：停，不 quit、不 launch", stopped(code, logs) and not seq(be) and wd.n_ld == 0)
+
+
+def t_shut_down():
+    import ld_disk as D
+    run_ = "00:00:05.100000 Console: Machine state changed to 'Running'\n"
+    stopping = "00:35:37.836436 Console: Machine state changed to 'Stopping'\n"
+    off = ("00:35:39.000797 Console: Machine state changed to 'PoweredOff'\n"
+           "00:35:39.483127 VBoxHeadless: exiting\n")
+    check("關機紀錄：正常關掉", D.shut_down(run_ + stopping + off) is True)
+    check("關機紀錄：只寫到 Stopping", D.shut_down(run_ + stopping) is True)
+    check("關機紀錄：還在跑", D.shut_down(run_) is False)
+    check("關機紀錄：安卓當機重開過但沒關", D.shut_down(run_ + "00:10:00.000000 Reset initiated by ACPI\n") is False)
+    check("關機紀錄：開機失敗不算", D.shut_down("00:00:01.000000 Console: Machine state changed to 'PoweredOff'\n"
+                                          "00:00:01.100000 Power up failed (vrc=VERR_X, rc=E_FAIL (0X80004005))\n") is False)
+    check("關機紀錄：虛擬機服務掛掉不算", D.shut_down(run_ + stopping + "00:35:39.483127 VBoxHeadless: VBoxSVC became "
+                                             "unavailable, exiting.\n") is False)
+    check("關機紀錄：空字串", D.shut_down("") is False)
+
+
+def t_boot_log():
+    import tempfile
+    import core as c
+    old = c.LDCONSOLE
+    with tempfile.TemporaryDirectory() as td:
+        try:
+            c.LDCONSOLE = os.path.join(td, "ldconsole.exe")
+            d = os.path.join(td, "vms", f"leidian{c.LD_INDEX}", "Logs")
+            os.makedirs(d)
+            path = os.path.join(d, "VBox.log")
+            be = recover.Backend()
+            check("boot_log：檔案不存在", be.boot_log() == ("", False))
+            head = VBOX_LOG.format(h=3, m=0)
+            boot = "2026-12-22T03:00:00.123456700Z"
+            for extra, off, name in (("00:00:05.1 Console: Machine state changed to 'Running'\n", False, "還在跑"),
+                                     ("00:35:37.8 Console: Machine state changed to 'Stopping'\n"
+                                      "00:35:39.0 Console: Machine state changed to 'PoweredOff'\n", True, "正常關掉")):
+                with open(path, "w", encoding="utf-8") as f:
+                    f.write(head + extra)
+                check(f"boot_log：{name}", be.boot_log() == (boot, off))
+        finally:
+            c.LDCONSOLE = old
+
+
+# 子程式：跑真的主程式 run_forever()＋真的 Watchdog／Backend，雷電換成暫存資料夾裡的假 ldconsole.bat 和虛擬機紀錄
+CHILD = r"""
+import importlib, os, subprocess, sys
+import numpy as np
+import core as c, ld_disk, recover
+name, root = sys.argv[1], sys.argv[2]
+del sys.argv[1:]
+
+def boom(*a, **k):
+    raise OSError("假的：adb 沒開")
+c.LDCONSOLE = os.path.join(root, "ldconsole.bat")
+c.ADB = os.path.join(root, "no_adb.exe")
+c._service = boom
+ld_disk.ensure = lambda: (True, "")
+import bot
+mod = importlib.import_module(name)
+for m in (bot, mod):
+    for f in ("_tee_log", "_prune_files", "_prune_logs"):
+        if hasattr(m, f):
+            setattr(m, f, lambda: None)
+    if hasattr(m, "RECORD_BLACKBOX"):
+        m.RECORD_BLACKBOX = False
+bot.tune_priority = lambda: ""
+log_path = os.path.join(root, "vms", f"leidian{c.LD_INDEX}", "Logs", "VBox.log")
+
+def put(path, text, mode="w"):
+    with open(path, mode, encoding="utf-8") as f:
+        f.write(text)
+
+def close():
+    put(os.path.join(root, "state.txt"), "stop")
+    put(log_path, "00:35:37.8 Console: Machine state changed to 'Stopping'\n"
+                  "00:35:39.0 Console: Machine state changed to 'PoweredOff'\n", "a")
+
+def start(mode):
+    put(os.path.join(root, "state.txt"), "running")
+    put(log_path, "00:00:00.004 Log opened 2026-12-23T0%d:00:00.000000000Z\n" % mode)
+    bot.WD = None
+    if mod is not bot:
+        mod._WD = None
+    n = [0]
+
+    def shot():
+        n[0] += 1
+        if n[0] > 12:
+            raise KeyboardInterrupt       # 保險：沒停下來就別一直跑
+        if mode == 1 and n[0] > 3:
+            close()
+            raise OSError("截不到")
+        if mode == 2 and n[0] == 2:
+            close()
+        return np.zeros((960, 540, 3), np.uint8)
+
+    def tap(x, y):
+        close()
+        raise subprocess.CalledProcessError(1, "adb")
+    c.screencap = shot
+    recover.PROBE_EVERY = 0.0 if mode == 2 else 60.0
+    bot.popup_ok = (lambda img: True) if mode == 3 else (lambda img: False)
+    c.tap = tap
+    print("=== 關法 %d" % mode, flush=True)
+    mod.run_forever()
+
+for mode in (1, 2):
+    try:
+        start(mode)
+    except SystemExit as e:
+        print("關法 %d 代碼 %s" % (mode, e.code), flush=True)
+start(3)
+"""
+
+
+def t_mains_exit():
+    import subprocess
+    import tempfile
+    root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    procs = []
+    with tempfile.TemporaryDirectory() as td:
+        # 三支同時跑，編號要分開（同一個編號會互相擋）；都是不存在的編號
+        for name, deck, idx in (("bot", "月劍魂", "96"), ("juniu", "巨扭", "95"), ("daozhuan", "倒轉殺（第二台）", "94")):
+            d = os.path.join(td, name)
+            os.makedirs(os.path.join(d, "vms", "leidian" + idx, "Logs"))
+            with open(os.path.join(d, "ldconsole.bat"), "w", encoding="ascii", newline="\r\n") as f:
+                f.write('@echo off\necho %*>>"%~dp0calls.txt"\nif "%1"=="isrunning" type "%~dp0state.txt"\n')
+            env = dict(os.environ, RDBOT_LD_INDEX=idx, RDBOT_DECK=deck, PYTHONIOENCODING="utf-8")
+            env.pop("RDBOT_DEVICE", None)
+            procs.append((name, d, subprocess.Popen([sys.executable, "-X", "utf8", "-c", CHILD, name, d], cwd=root, env=env,
+                                                    stdout=subprocess.PIPE, stderr=subprocess.STDOUT)))
+        try:
+            for name, d, p in procs:
+                out = p.communicate(timeout=60)[0].decode("utf-8", "replace")
+                calls = ""
+                if os.path.exists(os.path.join(d, "calls.txt")):
+                    with open(os.path.join(d, "calls.txt"), encoding="utf-8", errors="replace") as f:
+                        calls = f.read()
+                ok = (p.returncode == 4 and "關法 1 代碼 4" in out and "關法 2 代碼 4" in out
+                      and out.count("模擬器被關掉了：停止腳本") == 3 and "Traceback" not in out
+                      and "isrunning" in calls and "launch" not in calls and "quit" not in calls)
+                if not ok:
+                    print(f"代碼 {p.returncode}\n{out}\n{calls}")
+                check(f"{name} 主程式：三種關法都結束（代碼 4）、不 launch", ok)
+        finally:
+            for _, _, p in procs:
+                if p.poll() is None:
+                    p.kill()
+                    p.wait()
+
+
+def t_trial():
+    import contextlib
+    import io
+    import subprocess
+    import tempfile
+    import time
+    import core as c
+    import restart_practice
+    import trial
+
+    class Child:
+        def __init__(self, rc, after_wait=None):
+            self.returncode, self.after_wait, self.terminated = rc, after_wait, False
+
+        def poll(self):
+            return self.returncode
+
+        def wait(self, timeout=None):
+            if self.after_wait is None:
+                raise subprocess.TimeoutExpired("假子程式", timeout)
+            self.returncode = self.after_wait
+
+        def terminate(self):
+            self.terminated = True
+
+    class NoClassifier:
+        def __init__(self, **k):
+            pass
+
+    old = (trial._spawn, trial.Classifier, c.claim, c.screencap, c.force_layout, c.app_dir, time.sleep,
+           restart_practice.screen_state, sys.argv)
+    shots, spawned = [], []
+    with tempfile.TemporaryDirectory() as td:
+        def shot():
+            shots.append(1)
+            if len(shots) > 1:          # 開始時那張之後都截不到
+                raise OSError("截不到")
+            return np.zeros((960, 540, 3), np.uint8)
+
+        def go(child):
+            shots.clear()
+            spawned.clear()
+
+            def spawn(*a):
+                spawned.append(a)
+                return child
+            trial._spawn = spawn
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                try:
+                    trial.main()
+                    result = None
+                except SystemExit as e:
+                    result = e.code
+                except OSError as e:
+                    result = str(e)
+            return result, out.getvalue()
+        try:
+            trial.Classifier = NoClassifier
+            c.claim, c.screencap, c.force_layout, c.app_dir = lambda keep=True: None, shot, lambda m: None, lambda: td
+            time.sleep = lambda s: None
+            restart_practice.screen_state = lambda img: "coop"
+            sys.argv = ["trial.py", "300"]
+            r, out = go(Child(4))
+            check("trial：子程式代碼 4 不重開、以 4 結束、有印原因", r == 4 and len(spawned) == 1
+                  and "模擬器被關掉了：停止測試" in out, f"{r} {len(spawned)}")
+            r, out = go(Child(None, after_wait=4))
+            check("trial：截圖失敗、子程式隨後以 4 結束：一樣停", r == 4 and len(spawned) == 1
+                  and "模擬器被關掉了：停止測試" in out, f"{r}")
+            child = Child(None)
+            r, out = go(child)
+            check("trial：截圖失敗、子程式還在跑：照舊丟原本的例外", r == "截不到" and child.terminated
+                  and "停止測試" not in out, f"{r}")
+        finally:
+            (trial._spawn, trial.Classifier, c.claim, c.screencap, c.force_layout, c.app_dir, time.sleep,
+             restart_practice.screen_state, sys.argv) = old
 
 
 def t_limit():
@@ -642,11 +1018,14 @@ def t_loop_gap():
 
 
 if __name__ == "__main__":
-    for f in (t_priority, t_loop_gap, t_claim, t_monkey_leftover, t_freeze_adb_alive, t_freeze_adb_dead, t_adb_three_fails, t_ld_not_running, t_limit,
+    for f in (t_priority, t_loop_gap, t_claim, t_monkey_leftover, t_freeze_adb_alive, t_freeze_adb_dead, t_adb_three_fails, t_limit,
               t_away, t_no_false_freeze, t_freeze_capture_stuck, t_freeze_adb_moving_none, t_launch_retry, t_boot_stuck,
               t_mem_restart_outside_battle, t_mem_below_limit, t_mem_no_base_before_battle,
               t_defer_slow_in_critical, t_strict_game_in_front, t_ld_running_glitch_guard,
               t_adb_stale_name, t_guest_crash_running, t_guest_crash_frozen, t_guest_reset_before_start, t_crash_after_boot, t_crash_while_booting,
-              t_game_never_front, t_boot_always_crash, t_async_warning, t_ld_disk):
+              t_game_never_front, t_boot_always_crash, t_async_warning, t_ld_disk,
+              t_user_closed, t_abnormal_end, t_log_unreadable, t_own_quit, t_closed_after_restart, t_closed_while_starting,
+              t_closed_before_start, t_closed_at_limit, t_closed_window_frozen, t_shut_down, t_boot_log, t_trial,
+              t_mains_exit):
         f()
     print("全部通過")

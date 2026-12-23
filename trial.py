@@ -11,6 +11,7 @@ from PIL import Image
 
 import core as c
 import bot as B
+import recover
 from vision import Classifier
 
 
@@ -51,14 +52,23 @@ def main():
         while True:
             if p.poll() is not None:
                 left = secs - (time.time() - t0)
-                if p.returncode not in (0, 3) and left > 30 and restarts < 5:      # 3 = 這台已經有別支腳本
+                if p.returncode not in (0, 3, recover.EXIT_CLOSED) and left > 30 and restarts < 5:      # 3 = 這台已經有別支腳本、4 = 模擬器被關掉了
                     restarts += 1
                     print(f"[{int(time.time() - t0)}s] {script} 意外結束（代碼 {p.returncode}），重開第 {restarts} 次", flush=True)
                     p = _spawn(script, int(left), extra, log_path, "a")
                 else:
                     break
             time.sleep(30)
-            img = c.screencap()
+            try:
+                img = c.screencap()
+            except (OSError, subprocess.SubprocessError):
+                try:
+                    p.wait(20)          # 主程式這時多半也截不到圖、正要自己停
+                except subprocess.TimeoutExpired:
+                    pass
+                if p.returncode == recover.EXIT_CLOSED:
+                    break
+                raise
             c.set_layout(img)
             b = clf.read_board(img)
             keep, _, _ = B.split_board(b)
@@ -69,6 +79,9 @@ def main():
     finally:
         if p.poll() is None:
             p.terminate()
+    if p.returncode == recover.EXIT_CLOSED:
+        print("模擬器被關掉了：停止測試", flush=True)
+        sys.exit(recover.EXIT_CLOSED)
 
 
 if __name__ == "__main__":

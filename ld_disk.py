@@ -128,6 +128,13 @@ def guest_resets(log):
     return log.count("Reset initiated by ACPI")
 
 
+def shut_down(log):
+    """這次開機是正常關掉的：按視窗的關閉、ldconsole quit 都先留 Stopping，關完再留 PoweredOff（2026-12-23 八份實際紀錄都是，
+    最久差 4 秒），分不出是誰關的。被強制結束的來不及寫這兩行；開機失敗、虛擬機服務掛掉也可能寫，但會另外註明原因。"""
+    return (re.search(r"Machine state changed to '(?:Stopping|PoweredOff)'", log) is not None
+            and re.search(r"Power up failed|VBoxSVC became unavailable", log) is None)
+
+
 def is_async(log):
     """這次開機用的是會當機的非同步模式；紀錄裡看不出來回 None。"""
     m = re.findall(r"UseNewIo\s+<integer> = \S+ \((\d+)\)", log)

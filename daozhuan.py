@@ -2243,6 +2243,8 @@ def _run_forever():
         except SystemExit:
             raise
         except Exception:
+            if hasattr(_WD, "stop_if_closed"):
+                _WD.stop_if_closed()     # 模擬器被人關掉時，點擊、拖曳也會出錯：直接停，不要重來
             traceback.print_exc(file=sys.stdout)
             crashes = [t for t in crashes if time.time() - t < 300] + [time.time()]
             ERRORS[0] += 1

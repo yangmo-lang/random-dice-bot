@@ -6,7 +6,8 @@
    沒回應 = 重開雷電。
 2. adb 探測：每 PROBE_EVERY 秒 `echo ok`，沒回應先重連再試，連續 PROBE_FAILS 次失敗 → 重開雷電。
    （視窗擷取在 Android 當掉時照樣有圖，不能只靠截圖成敗判斷。）
-3. 雷電沒在跑 → 啟動雷電。
+3. 雷電沒在跑 → 看虛擬機紀錄：被人關掉的就停掉腳本、不重開（EmulatorClosed）；當機、被強制結束、看不出來 → 啟動雷電。
+   腳本自己關的、腳本開始前就關著的不算被人關掉。
 4. 遊戲不在前景超過 AWAY_SEC 秒 → 叫回遊戲。
 5. 雷電記憶體比基準多 MEM_LIMIT_MB → 不在對戰時重開雷電。
 6. 安卓核心當機後自己重開（虛擬機紀錄多一次重置）→ 重開雷電：這時畫面多半卡死，adb 卻還有回應，前面幾項都查不到。
@@ -45,11 +46,20 @@ BOOT_POLL = 3.0
 AFTER_BOOT_WAIT = 10.0
 LAUNCH_RETRY = 15.0      # 開機後叫遊戲：每幾秒確認一次有沒有進前景
 LAUNCH_TIMEOUT = 120.0
+CLOSE_WAIT = 10.0        # 雷電剛關掉時虛擬機紀錄可能還沒寫到，最多等這麼久再判斷是不是被人關掉的
+EXIT_CLOSED = 4          # 模擬器被人關掉而停止時的結束代碼（3 = 已有另一支腳本）；啟動器和 trial.py 靠它認
 GAME_PKG = "com.percent.royaldice"
 # 叫回遊戲：與點擊桌面圖示相同（MAIN + LAUNCHER，NEW_TASK|RESET_TASK_IF_NEEDED）
 LAUNCH = ("am start -a android.intent.action.MAIN -c android.intent.category.LAUNCHER "
           "-f 0x10200000 -n com.percent.royaldice/com.google.firebase.MessagingUnityPlayerActivity")
 HASH_EVERY = 0.5         # 畫面凍結雜湊最短檢查間隔（秒）：30 秒凍結門檻不需在 20 FPS 王波下每 50ms 重算雜湊
+
+
+class EmulatorClosed(SystemExit):
+    """模擬器被人關掉了：主程式正常收尾、結束。用 SystemExit 是因為主程式的「出錯就重來」不會接它。"""
+
+    def __init__(self):
+        super().__init__(EXIT_CLOSED)
 
 
 class Backend:
@@ -163,6 +173,12 @@ class Backend:
         log = ld_disk.read_log()
         return 0 if ld_disk.log_id(log) == self._old_log else ld_disk.guest_resets(log)
 
+    def boot_log(self):
+        """最近一次開機的 (編號, 是不是被關掉的)；紀錄讀不到回 ("", False)。"""
+        log = ld_disk.read_log()
+        boot = ld_disk.log_id(log)
+        return boot, bool(boot) and ld_disk.shut_down(log)
+
     def ld_launch(self):
         self._ld_procs = []
         self._fix_ld_window_config()
@@ -269,11 +285,14 @@ class Watchdog:
         self.mem_high = False
         self.off_since = None       # 連續不在對戰從什麼時候開始
         self.resets = self.b.guest_resets()   # 安卓自己重開過幾次的基準（bot 啟動前的不算）
+        boot, off = self.b.boot_log()
+        self.not_user = {boot} if off else set()   # 關掉了但不算被人關的開機編號：腳本開始前就關著的、腳本自己關的
         msg = self.b.fix_disk()
         if msg:
             self.log(msg)
         if self.b.disk_async():
-            self.log("這次開機的雷電還在用舊的磁碟模式，可能突然當機卡死：有空時關掉重開一次雷電就會換成新模式")
+            self.log("這次開機的雷電還在用舊的磁碟模式，可能突然當機卡死：有空時關掉重開一次雷電就會換成新模式"
+                     "（關掉時腳本會停，開好再按開始）")
 
     def log(self, msg):
         self._log(time.strftime("%H:%M:%S") + " " + msg)
@@ -333,7 +352,7 @@ class Watchdog:
         if t >= self.next_probe:
             self.next_probe = t + PROBE_EVERY
             if not self.b.ld_running():
-                self.log("雷電沒在跑：啟動雷電")
+                self.stop_if_closed(CLOSE_WAIT)
                 self.restart_ld("雷電沒在跑", quit_first=False)
                 return
             if self._guest_crashed():
@@ -389,15 +408,26 @@ class Watchdog:
     def capture_failed(self, err):
         """截圖丟例外（雷電關了、adb 斷了）：馬上查一次雷電與 adb，免得主程式一直重來。"""
         self.log(f"截圖失敗：{err}")
-        t = self.now()
-        if t < self.limit_until:
+        running = self.b.ld_running()
+        if not running:
+            self.stop_if_closed(CLOSE_WAIT)      # 到了重開次數上限也要停，所以先查
+        if running or self.now() < self.limit_until:
             self.sleep(3)
-            return
-        if not self.b.ld_running():
-            self.log("雷電沒在跑：啟動雷電")
-            self.restart_ld("雷電沒在跑", quit_first=False)
         else:
-            self.sleep(3)
+            self.restart_ld("雷電沒在跑", quit_first=False)
+
+    def stop_if_closed(self, wait=0.0):
+        """模擬器被人關掉了就停掉腳本（丟 EmulatorClosed），不要重開；其他情況直接返回，照原本的流程恢復。
+        2026-12-23 使用者關了三次，三次都被腳本重開；以前這樣重開也從來沒有接回過對戰。
+        wait：剛關掉時紀錄可能還沒寫到，最多等幾秒。"""
+        t0 = self.now()
+        boot, off = self.b.boot_log()
+        while not off and self.now() - t0 < wait:
+            self.sleep(1.0)
+            boot, off = self.b.boot_log()
+        if off and boot not in self.not_user:
+            self.log("模擬器被關掉了：停止腳本（虛擬機紀錄是正常關機，也不是腳本自己關的，所以不重開）")
+            raise EmulatorClosed()
 
     def _adb_ok(self):
         """adb 有沒有回應；沒回應就先重連一次再判斷。
@@ -430,12 +460,23 @@ class Watchdog:
         self.last_change = self.now()
         self.away_since = None
 
+    def _quit(self):
+        """自己關掉雷電，並記下這次開機是腳本關的（等完再記，那時紀錄一定還是同一份）。"""
+        self.b.ld_quit()
+        self.sleep(QUIT_WAIT)
+        self.not_user.add(self.b.boot_log()[0])
+
+    def _crashed(self):
+        """剛開好的這次安卓有沒有又當機；開到一半又被人關掉就直接停掉腳本。"""
+        self.stop_if_closed()
+        return self.b.guest_resets() > 0
+
     def _wait_boot(self):
         """等開機完成。成功回空字串，失敗回原因。"""
         t0 = self.now()
         while True:
             self.b.adb_connect()
-            if self.b.guest_resets():
+            if self._crashed():
                 return "開機途中安卓當機"
             if self.b.booted():
                 self.log("雷電開機完成")
@@ -451,14 +492,14 @@ class Watchdog:
         # 2026-12-18 實測：開機完成 10 秒後送 LAUNCH 會被吃掉（停在桌面）→ 確認遊戲進前景，沒有就每 15 秒重送，最多 2 分鐘
         t0 = self.now()
         while True:
-            if self.b.guest_resets():
+            if self._crashed():
                 return "開機後安卓當機"
             try:
                 self.b.shell(LAUNCH)
             except (OSError, subprocess.SubprocessError):
                 self.b.adb_connect()
             self.sleep(LAUNCH_RETRY)
-            if self.b.guest_resets():
+            if self._crashed():
                 return "開機後安卓當機"
             if self.b.game_in_front(strict=True):
                 self.log("遊戲已在前景")
@@ -469,6 +510,7 @@ class Watchdog:
 
     def restart_ld(self, reason, quit_first=True):
         """重開（或啟動）雷電並等開機、叫起遊戲。回傳是否執行。"""
+        self.stop_if_closed()        # 所有會開雷電的路都經過這裡
         t = self.now()
         self.restarts = [x for x in self.restarts if t - x < RESTART_WINDOW]
         if not LD_AUTO_RESTART:
@@ -485,14 +527,12 @@ class Watchdog:
         self.log(f"{'重開' if quit_first else '啟動'}雷電（{reason}）")
         try:
             if quit_first:
-                self.b.ld_quit()
-                self.sleep(QUIT_WAIT)
+                self._quit()
             why = ""
             for k in range(BOOT_TRIES):
                 if k:
                     self.log(f"{why}：關掉、等 {int(QUIT_WAIT)} 秒再開（第 {k + 1} 次）")
-                    self.b.ld_quit()
-                    self.sleep(QUIT_WAIT)
+                    self._quit()
                 self.b.ld_launch()
                 why = self._wait_boot() or self._start_game()
                 if not why:

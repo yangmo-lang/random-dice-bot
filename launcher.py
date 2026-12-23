@@ -43,10 +43,12 @@ ADB = r"C:\LDPlayer\LDPlayer9\adb.exe"
 LDCONSOLE = r"C:\LDPlayer\LDPlayer9\ldconsole.exe"
 SECOND_DECK = "倒轉殺（第二台）"     # 第 1 台沒有記錄時的預設牌組
 NOWIN = subprocess.CREATE_NO_WINDOW if hasattr(subprocess, "CREATE_NO_WINDOW") else 0
+EXIT_CLOSED = 4        # 跟 recover.EXIT_CLOSED 一樣；不 import recover，免得啟動器一開就載入 numpy
+CLOSED_TEXT = "■ 已停止：模擬器被關掉了"
 
 # 模式：(標題, 說明, 指令參數產生函式, 要不要秒數, 分組)
 MODES = [
-    ("正式跑", "一直跑，按停止才停", lambda s: ["bot.py"], False, "對局"),
+    ("正式跑", "跑到按停止或關模擬器", lambda s: ["bot.py"], False, "對局"),
     ("練習測試 N 秒", "自動進空盤練習 → 跑 N 秒，存截圖", lambda s: ["trial.py", str(s), "--fresh"], True, "練習模式"),
     ("測試 N 秒", "照目前盤面跑，存截圖", lambda s: ["trial.py", str(s)], True, "對局"),
     ("只跑 N 秒", "跑完自動停", lambda s: ["bot.py", "--seconds", str(s)], True, "對局"),
@@ -206,6 +208,7 @@ class Slot:
         self.index, self.name, self.up = index, name, up
         self.deck, self.mode, self.secs = None, MODES[1][0], "300"   # 牌組名稱、模式標題、秒數
         self.proc = None
+        self.closed = False             # 上次是因為模擬器被關掉而停的
         self.status = ("待命", DIM)
         self.adb = None                 # None＝檢查中、True／False＝結果
         self.log = self.wrap = self.tile = None
@@ -405,6 +408,8 @@ class App:
         deck = s.deck or ""
         if s.proc:
             sub, color = f"● 執行中：{deck}", OK
+        elif s.closed:
+            sub, color = CLOSED_TEXT, WARN
         elif s.up:
             sub, color = f"待命：{deck}", DIM
         else:
@@ -421,6 +426,8 @@ class App:
             if s is None:
                 s, changed = self.make_slot(i, name, up), True
             s.name, s.up = name, up
+            if up:
+                s.closed = False
         for i in list(self.slots):          # 清單裡沒有、也沒在跑的（例如預設的雷電 1）拿掉
             s = self.slots[i]
             if i not in ids and not s.proc:
@@ -592,6 +599,7 @@ class App:
         args, env = build_cmd(d, mi, secs, s.index)
         self.write(s, f"\n━━ {title}｜牌組 {d[0]} ━━\n", "head")
         flags = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
+        s.closed = False
         s.proc = subprocess.Popen(args, cwd=HERE, env=env, stdout=subprocess.PIPE,
                                   stderr=subprocess.STDOUT, creationflags=flags)
         threading.Thread(target=self.reader, args=(s, s.proc), daemon=True).start()
@@ -656,7 +664,9 @@ class App:
                     if proc is s.proc:
                         s.proc = None
                         ok = rc == 0
-                        self.set_status(s, "✓ 完成" if ok else f"結束（代碼 {rc}）", OK if ok else WARN)
+                        s.closed = rc == EXIT_CLOSED
+                        text = CLOSED_TEXT if s.closed else "✓ 完成" if ok else f"結束（代碼 {rc}）"
+                        self.set_status(s, text, OK if ok else WARN)
                         self.refresh_tile(s)
                         if s is self.cur:
                             self.refresh_buttons()
