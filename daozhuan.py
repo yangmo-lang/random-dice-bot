@@ -64,8 +64,9 @@ DEFAULTS = dict(
     SHOT_FLY=1.7,             # 暗殺飛行時間（飛行中的發數要從目標需求扣掉）
     ECHO_CD=34.0,             # 回音冷卻（每升一級 −3 秒）
     UPGRADE=["timewinder", "echo"],# 允許升級的骰子種類（不在裡面的會從 UPGRADE_PLAN 略過）
-    UPGRADE_PLAN=["timewinder", "echo", "echo", "timewinder", "echo", "echo"],# 升級順序（每項 = 升一次）
-    UP_TIME_GIVEUP=40.0,      # 同一項升級這麼久都升不動、別種卻升得動 → 當作已滿、跳下一項
+    UPGRADE_PLAN=["timewinder", "echo", "echo", "timewinder", "echo", "echo", "timewinder", "timewinder"],# 升級順序（每項 = 升一次）：兩種都升到 MAX
+    UPGRADE_EARLY=6,          # 停手以前只升前幾項，後面的停手後才升：時光每升一級，召回要多等 0.5 秒，提早升滿沒有比較快（模擬數字見 倒轉殺流程.md）
+    UP_TIME_GIVEUP=40.0,      # 讀不到等級時：同一項升級這麼久都升不動、別種卻升得動 → 當作已滿、跳下一項
     DRAG_MS=48,               # 拖曳毫秒（2026-12-22 實測：48 ms＋放開後 0.04 秒，每手 0.113 秒、連續 6 手全成；放開只等 0.025 秒會漏手）
     MOVE_SEC=0.115,           # 估計每一手合併要幾秒（拖曳 48 ms ＋ 放開等待；存檔後整批連發、不重讀圖）
     SAVE_GAP=0.08,            # 合時光後等幾秒才開始連發（讓存檔先成立）
@@ -1269,6 +1270,7 @@ class Brain:
         self.ups = {k: 0 for k in KINDS}      # 各種骰子升了幾級
         self.up_skip = set()
         self.up_blocked = None        # (計畫第幾項, 從什麼時候開始升不動)
+        self.lv_read = set()          # 畫面上讀到過等級的骰子種類
         self.echo_seen = {}           # 格 → (點數, 出現時間)：估回音冷卻
         self.saved_echo = {}
         self.v_hist = []              # 最近幾次存檔的 W
@@ -1466,6 +1468,7 @@ class Brain:
             for k, v in levels.items():
                 if k in self.ups:
                     self.ups[k] = max(0, int(v) - 1)
+                    self.lv_read.add(k)
         tw_sum = sum(d[1] for d in board.values() if is_die(d) and d[0] == "timewinder")
         prev = self.prev_state
         state = self.clock.update(now, tw_sum, anim)
@@ -1575,7 +1578,7 @@ class Brain:
         if has_empty and can_summon and not hold_sp:     # 一定排在拖曳後面：召喚後 0.1 秒內就拖，遊戲可能不理那一手（數字見 倒轉殺流程.md）
             acts.append(("summon",))
         if (full or standby) and not any(a[0] in ("drag", "decompose") for a in acts):
-            k = self._upgrade_pick(now, up_ok)         # 只在這一輪不可能召喚（盤滿或停手）而且沒有別的動作時升
+            k = self._upgrade_pick(now, up_ok, mode == "stop")     # 只在這一輪不可能召喚（盤滿或停手）而且沒有別的動作時升
             if k:
                 acts.append(("upgrade", k))
                 self.ups[k] += 1
@@ -1602,8 +1605,9 @@ class Brain:
         self.said = now_said
 
     # ---- 升級 ----
-    def _upgrade_pick(self, now, up_ok):
-        """照 UPGRADE_PLAN 的順序升；下一項升不起就等；同一項太久升不動、別種卻升得動 → 當作已滿、跳下一項。"""
+    def _upgrade_pick(self, now, up_ok, stopped=True):
+        """照 UPGRADE_PLAN 的順序升；下一項升不起就等。等級讀得到的一直等到升得起（滿了會讀到 MAX）；
+        讀不到等級的，同一項太久升不動、別種卻升得動 → 當作已滿、跳下一項。stopped：已經停手（UPGRADE_EARLY 之後的項目才看）。"""
         if not up_ok:
             return None
         cfg = self.cfg
@@ -1613,10 +1617,12 @@ class Brain:
             seen[k] = seen.get(k, 0) + 1
             if idx in self.up_skip or self.ups.get(k, 0) >= seen[k]:
                 continue
+            if idx >= cfg.UPGRADE_EARLY and not stopped:
+                return None
             if up_ok.get(k):
                 self.up_blocked = None
                 return k
-            if any(up_ok.get(o) for o in cfg.UPGRADE if o != k):
+            if k not in self.lv_read and any(up_ok.get(o) for o in cfg.UPGRADE if o != k):
                 if self.up_blocked is None or self.up_blocked[0] != idx:
                     self.up_blocked = (idx, now)
                 elif now - self.up_blocked[1] >= cfg.UP_TIME_GIVEUP:

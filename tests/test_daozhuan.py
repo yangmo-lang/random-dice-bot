@@ -81,7 +81,7 @@ cl = D.Cfg(SAVE_MIN_SHOTS=4, SAVE_PATIENCE=20.0, KEEP_ASSASSIN=5, KEEP_TIME=2, K
 check("已停用的舊鍵（SAVE_MIN_SHOTS、KEEP_*、SEC_PER_PIP… 舊牌組檔還可能有）讀到就忽略、不報錯", cl.TRAIT is True and not hasattr(cl, "SAVE_MIN_SHOTS"))
 check("Cfg 預設值 = 規格", (CFG.CD, CFG.CD_TICK, CFG.CD_PER_PIP, CFG.CHARGE_MAX, CFG.SILENCE_SEC, CFG.SHOT_FLY, CFG.DRAG_MS, CFG.MOVE_SEC, CFG.SAVE_GAP)
       == (100.0, 10.0, 1.6, 2, 0.3, 1.7, 48, 0.115, 0.08) and CFG.UPGRADE == ["timewinder", "echo"]
-      and CFG.UPGRADE_PLAN == ["timewinder", "echo", "echo", "timewinder", "echo", "echo"])
+      and CFG.UPGRADE_PLAN == ["timewinder", "echo", "echo", "timewinder", "echo", "echo", "timewinder", "timewinder"] and CFG.UPGRADE_EARLY == 6)
 for nm, trait in (("倒轉殺（有特性）", True), ("倒轉殺（無特性）", False), ("倒轉殺（第二台）", True)):
     dk = D.load_deck(nm)
     cf = D.Cfg.from_deck(dk)
@@ -649,9 +649,30 @@ acts_g = one_step(b_, UPB, STAND, 50.0, can_summon=False, charge=(0, 0.2), up_ok
 check("下一項（時光）升不起：等，不跳過去升回音", not any(a[0] == "upgrade" for a in acts_g))
 b_.up_blocked = (0, 0.0)
 acts_g2 = one_step(b_, UPB, STAND, 60.0, can_summon=False, charge=(0, 0.2), up_ok={"timewinder": False, "echo": True})
-check("同一項 UP_TIME_GIVEUP 秒都升不動、別種卻升得動 → 當作已滿、跳下一項", ("upgrade", "echo") in acts_g2)
+check("讀不到等級：同一項 UP_TIME_GIVEUP 秒都升不動、別種卻升得動 → 當作已滿、跳下一項", ("upgrade", "echo") in acts_g2)
 b_ = D.Brain(CFG, 0.0, layout=LAY)
-check("levels 有給就用它判斷已升幾級（時光已 2 級 → 下一項回音）", ("upgrade", "echo") in one_step(
+LV1 = {"timewinder": 1, "echo": 1}
+acts_g3 = [one_step(b_, UPB, STAND, t_, can_summon=False, charge=(0, 0.2), up_ok={"timewinder": False, "echo": True}, levels=LV1) for t_ in (50.0, 80.0, 120.0)]
+check("讀得到等級（還沒 MAX）：SP 不夠升這一項，等再久也不跳過（以前 40 秒後就永遠不升它）", not any(a[0] == "upgrade" for a_ in acts_g3 for a in a_)
+      and ("upgrade", "timewinder") in one_step(b_, UPB, STAND, 121.0, can_summon=False, charge=(0, 0.2), up_ok={"timewinder": True, "echo": True}, levels=LV1))
+for lv_, want in ((3, True), (4, True), (5, False)):
+    b_ = D.Brain(CFG, 0.0, layout=LAY)
+    got = one_step(b_, UPB, STAND, 50.0, can_summon=False, charge=(0, 0.2), up_ok={"timewinder": lv_ < 5, "echo": False}, levels={"timewinder": lv_, "echo": 5})
+    check(f"回音 MAX、時光 {'MAX' if lv_ == 5 else f'LV.{lv_}'}：{'繼續升時光（使用者 2026-12-23：時光沒升滿）' if want else '全部升滿，不再按升級'}", (("upgrade", "timewinder") in got) == want
+          and not any(a == ("upgrade", "echo") for a in got))
+b_ = D.Brain(CFG, 0.0, layout=LAY)
+EMP, LV35 = {i: ("empty", 0, None) for i in range(15)}, {"timewinder": 3, "echo": 5}
+got = [one_step(b_, EMP, STAND, t_, can_summon=True, charge=(0, 0.2), up_ok={"timewinder": t_ >= 60.0, "echo": False}, levels=LV35) for t_ in (50.0, 55.0, 60.0)]
+check("停手、盤面已經清空、SP 後來才夠：照樣把時光升滿，而且不召喚", [("upgrade", "timewinder") in a_ for a_ in got] == [False, False, True]
+      and not any(a == ("summon",) for a_ in got for a in a_))
+ALL7_8R = {i: (("warp", 7, None) if LAY[i] == "warp" else ("boulder", 7, "red" if [x for x in range(15) if LAY[x] == "boulder"].index(i) < 8 else "blue")) for i in range(15)}
+for nm, prt, lv_, want in (("隊友還有沒滿 7 點的", PART, 3, False), ("隊友還有沒滿 7 點的", PART, 2, True), ("隊友全 7、8 紅 4 藍（還在修紅藍）", ALL7_8R, 3, False)):
+    b_ = D.Brain(CFG, 0.0, layout=LAY)
+    for t_ in (49.0, 49.4, 49.8, 50.2):
+        got = one_step(b_, UPB, prt, t_, can_summon=True, charge=(0, 0.2), up_ok={"timewinder": True, "echo": False}, levels={"timewinder": lv_, "echo": 5 if lv_ == 3 else 3})
+    check(f"{nm}、時光 LV.{lv_}：{'升時光' if want else '先不升，停手後才升滿（升了召回要多等，提早升滿沒有比較快）'}", (("upgrade", "timewinder") in got) == want)
+b_ = D.Brain(CFG, 0.0, layout=LAY)
+check("levels 有給就用它判斷已升幾級（時光 LV.2 → 下一項回音）", ("upgrade", "echo") in one_step(
       b_, UPB, STAND, 50.0, can_summon=False, charge=(0, 0.2), up_ok={"timewinder": True, "echo": True}, levels={"timewinder": 2, "echo": 1}))
 b_ = D.Brain(D.Cfg(UPGRADE=["echo"]), 0.0, layout=LAY)
 check("UPGRADE 不含的種類從計畫略過（只留回音）", ("upgrade", "echo") in one_step(
@@ -1101,7 +1122,7 @@ for trait in (True, False):
           all(not any(t_ > br_.stop_at for t_ in sm.summon_at)
               and all(c_ in WARPS for t_, c_ in zip(sm.shot_at, sm.shot_cell) if t_ > br_.stop_at + 3.0)
               and (trait or not any(t_ > br_.stop_at + 3.0 for t_ in sm.shot_at)) for br_, sm, _ in res))
-    check(f"（{lab}）清版中升級照升（回音 ≥ 3 級、時光 ≥ 2 級）", all(sm.levels["echo"] >= 3 and sm.levels["timewinder"] >= 2 for _, sm, _ in res))
+    check(f"（{lab}）清版中升級照升，時光、回音都升到 MAX", all(sm.levels["echo"] == 5 and sm.levels["timewinder"] == 5 for _, sm, _ in res))
     check(f"（{lab}）沒有無效拖曳、召回中零動作", all(sm.bad_moves == 0 and sm.acts_in_silence == 0 and sm.summon_in_burst == 0 and sm.tw_merge_in_burst == 0 for _, sm, _ in res))
 br_, sm, lg = full7(1, True, 900.0, t_full=100.0, drop_at=400.0)
 n_aft = [t_ for t_ in sm.summon_at if t_ > 400.0]
