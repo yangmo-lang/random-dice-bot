@@ -10,11 +10,11 @@
 |---|---|
 | `bot.py` | 通用主迴圈：辨識盤面 → 巨石觸發／召喚／合成／分解／魔劍／升級（月劍扭、月劍魂用） |
 | `juniu.py` | 巨扭專用主程式（長時間掛機）：重用 bot.py 的辨識與規劃，排好後進維持期（只留巨石觸發與 boss），45 回合後錄影到 `logs/late/`。啟動器選巨扭時跑這支 |
-| `daozhuan.py` | 倒轉殺專用主程式（暗殺、回音、小丑、時光、轉移）：養盤 → 時光存檔 → 爆發合暗殺殺隊友 → 召回還原，隊友全 7 點、6 紅 6 藍就停手、把自己的盤面清空；決策是純函式／純類別（`tests/sim_rewind.py` 迷你遊戲模擬器可離線驗證）。啟動器選倒轉殺時跑這支 |
+| `daozhuan.py` | 倒轉殺專用主程式（暗殺、回音、小丑、時光、轉移）：養盤 → 時光存檔 → 爆發合暗殺殺隊友 → 召回還原，隊友全 7 點、6 紅 6 藍就停手、把自己的盤面清空；隊友有聖劍時自動改成殺到金劍（有特性全部變金、沒特性 2 把以上）；決策是純函式／純類別（`tests/sim_rewind.py` 迷你遊戲模擬器可離線驗證）。啟動器選倒轉殺時跑這支 |
 | `recover.py` | 斷線／當機恢復 `Watchdog`：畫面凍結、adb 無回應、安卓當機、雷電當掉或被強制結束、遊戲不在前景 → 重開遊戲或雷電；你自己關掉模擬器 → 停掉那支腳本，不重開（三個主程式每輪呼叫） |
 | `ld_disk.py` | 修掉雷電安卓當機、開機卡死：虛擬磁碟改用同步讀寫。bot 啟動時與開雷電前自動檢查，所有模擬器共用（見下方「模擬器當機」） |
 | `sim.py` | 離線模擬器：拿錄影資料夾（如 `mon4/`）的畫面當截圖、虛擬時鐘，跑 juniu 或 bot 主迴圈，不碰雷電、不連 adb |
-| `tests/` | 離線測試（`test_recover.py`、`test_juniu.py`、`test_trigger.py`、`test_rules.py`、`test_wave_infer.py`、`test_layout.py`、`test_melody.py`、`test_daozhuan.py`、`test_launcher.py`、`test_phone.py`）與規則模擬（`sim_layout.py` 巨扭排版收尾、`sim_melody.py` 巨扭（旋律）從空盤排完、`sim_rewind.py` 倒轉殺、`sim_pair.py` 兩邊一起），不碰模擬器 |
+| `tests/` | 離線測試（`test_recover.py`、`test_juniu.py`、`test_trigger.py`、`test_rules.py`、`test_wave_infer.py`、`test_layout.py`、`test_melody.py`、`test_daozhuan.py`、`test_goldsword.py`、`test_launcher.py`、`test_phone.py`）與規則模擬（`sim_layout.py` 巨扭排版收尾、`sim_melody.py` 巨扭（旋律）從空盤排完、`sim_rewind.py` 倒轉殺、`sim_pair.py` 兩邊一起），不碰模擬器 |
 | `core.py` | ADB、點擊（常駐 `monkey`，2 ms）、截圖（直接擷取雷電視窗，13 ms、不漏記憶體） |
 | `vision.py`、`pips.py` | 模板比對辨識骰子種類與點數（含磁碟快取加速啟動） |
 | `launcher.py`、`啟動器.bat` | 圖形啟動器：選模擬器、牌組、模式；兩台模擬器各選各的，可以同時跑兩支腳本 |

@@ -618,6 +618,62 @@ class CoopSim:
         return out
 
 
+class SwordSim(CoopSim):
+    """隊友是聖劍牌組（月劍魂、月劍扭）。聖劍每次出現、被打中都重抽，GOLD_P 變金劍；7 點的打中點數不變、一樣重抽。
+    打中後 BLIND 秒那格看不清楚；聖劍攻擊時會蓋住自己，每張有 HIDE 的機率看不清楚（5 分鐘實錄 28%）。"""
+    GOLD_P, BLIND, HIDE = 0.15, 0.6, 0.28
+
+    def __init__(self, seed=1, layout=(), start7=False, **kw):
+        super().__init__(seed=seed, **kw)
+        self.p_kind = list(layout)
+        others = sorted(set(layout))
+        self.p_wrong = [None if w is None else self.rng.choice(others) for w in self.p_wrong]
+        self.others = others
+        self.p_gold = [self.rng.random() < self.GOLD_P for _ in range(15)]
+        self.hit_t = [-9.0] * 15
+        self.vrng = random.Random(seed + 5000)
+        self.t_all7 = self.t_goal = self.t_goal2 = None       # 全 7；全 7 而且全金；全 7 而且 2 金以上
+        self.gold_lost = self.blue_hit = 0          # 打掉幾把 7 點金劍、打 7 點藍劍幾發
+        if start7:                                  # 直接從全 7 開始，只看修金劍
+            self.heap = []
+            self.placed, self.p_wrong, self.p_pip = [True] * 15, [None] * 15, [7] * 15
+
+    def _place(self, i):
+        super()._place(i)
+        self.p_gold[i] = self.rng.random() < self.GOLD_P
+
+    def _reset(self):
+        super()._reset()
+        self.p_wrong = [None if w is None else w if w in self.others else self.rng.choice(self.others) for w in self.p_wrong]
+
+    def _land(self, arg):
+        i = arg[0]
+        if self.placed[i] and self.p_kind[i] == "holysword":
+            if self.p_pip[i] >= 7:
+                self.gold_lost += self.p_gold[i]
+                self.blue_hit += not self.p_gold[i]
+            self.p_gold[i] = self.rng.random() < self.GOLD_P
+            self.hit_t[i] = self.t
+        super()._land(arg)
+
+    def _tick(self, dt):
+        super()._tick(dt)
+        sw = [i for i in range(15) if self.p_kind[i] == "holysword"]
+        if self.need() == 0 and self.n_placed() == 15:
+            n = sum(self.p_gold[i] for i in sw)
+            self.t_all7 = self.t_all7 or self.t
+            self.t_goal = self.t_goal or (self.t if n == len(sw) else None)
+            self.t_goal2 = self.t_goal2 or (self.t if n >= min(2, len(sw)) else None)
+
+    def partner_true(self):
+        out = super().partner_true()
+        for i, d in out.items():
+            if d[0] == "holysword":
+                hide = self.t - self.hit_t[i] < self.BLIND or self.vrng.random() < self.HIDE
+                out[i] = ("unknown", 0, None) if hide else (d[0], d[1], "gold" if self.p_gold[i] and self.placed[i] else "blue")
+        return out
+
+
 def run_coop(brain_factory, sim, seconds=720.0, noise=True, log=None, give_info=True):
     """跑虛擬時間 seconds 秒，流程照 daozhuan.main()：截圖 → 辨識 0.22 秒 → brain.step → 逐一執行動作 → 睡。
     brain_factory(sim) → Brain。log(字串) 有給就印 Brain 訊息、動作與模擬器重點事件。回傳 (brain, sim)。"""

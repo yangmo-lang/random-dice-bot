@@ -13,6 +13,7 @@
 - 時光＋時光（同點、有召回次數）→ 把「合併後的盤面」存檔，倒數後盤面還原：存檔後的爆發期內合掉的骰子都會回來，
   對方被 +1 的點數保留 → 白賺。所以平時養盤面、等到爆發一次能打很多發才存檔。
 - 隊友全 7 點、6 紅 6 藍就停手：之後不再召喚，把自己的盤面清空並保持空盤（暗殺只合在隊友扭曲對到的格，其他骰子照合，剩下的分解）。
+- 隊友有聖劍時（自動認）：有特性殺到全 7 點、每把聖劍都變金劍才停手；沒特性全 7 點、2 把以上金劍就停手。
 
 結構：決策全是純函式／純類別（不呼叫 adb、不讀畫面）：target_need、cell_values、盤面價值函數（class_value／Valuer／Eval）、
 burst_plan、RecallClock、ShotLedger、Brain；主迴圈 main() 只負責讀圖與執行動作。重用 bot.py 的盤面合併（merge_board_reads／is_stable）、
@@ -36,7 +37,7 @@ import numpy as np
 import bot as B
 import blackbox
 import core as c
-from vision import Classifier
+from vision import Classifier, UNKNOWN_SIM, feature
 
 HERE = c.app_dir()
 
@@ -49,6 +50,8 @@ JOKER_HELP_AT = 10                  # 隊友放對幾格以後，才幫忙把錯
 SOURCE_HOLD = 300.0                 # 留給隊友小丑複製的 1 點骰子最多幾秒不打（見 held_sources）；0 = 不留
 RED_GOAL = 6                        # 隊友全部 7 點以後，12 顆巨石剛好這麼多顆紅的就停手（使用者：滿 7＋6 藍 6 紅就停）；0 = 不管紅藍，全 7 就停
 FIX_STUCK = 1.0                     # 只差紅藍、盤滿又沒暗殺可合時，等幾秒就先合別的翻新盤面（平常是 STUCK_SEC）：只缺一兩發，囤貨沒用了
+GOLD_ENOUGH = 2                     # 沒有特性時，隊友全 7 點、金劍（天上聖劍）有這麼多把就停手；有特性要全部變金（使用者 2026-12-23）
+GOLD_FEW = 3                        # 有特性、只剩這麼多把藍劍時，盤滿卡住只等 FIX_STUCK 秒就翻新盤面
 FIRST_LOOK = 1.0                    # 剛開始看隊友盤面的這麼多秒先不打、不召喚：巨石換位的動畫會讓第一眼讀成 1 點（中途接手、斷線回來時，隊友可能早就全 7）
 CLEAR_WAIT = 1.0                    # 停手清版：這麼久沒有不用回音的合成可做，才用小丑複製、回音、分解（剛合出來的骰子要先落下、讀穩）
 
@@ -311,6 +314,61 @@ def fix_seven(crop, d):
     return (d[0], 1, d[2]) if s is not None and s[0] < STAR_FLAT and s[1] <= STAR_R else d
 
 
+# ---- 隊友的聖劍：藍的、金的（天上聖劍）----
+# 聖劍每次被召喚有 15% 變成金劍（遊戲內說明），暗殺打中 = 重新召喚：7 點的藍劍打中有機會變金，7 點的金劍打中 85% 變回藍的。
+# vision 的模板金、藍混在一起，金劍的點數又常讀錯（金底上圓點不明顯），所以金劍另外比對。
+_GOLD_T = []
+_GOLD_MASK = np.zeros((52, 52), bool)
+for _sx, _sy in ((14, 14), (37, 14), (14, 25.5), (37, 25.5), (14, 37), (37, 37), (25.5, 25.5)):
+    _GOLD_MASK |= np.hypot(_xx - _sx, _yy - _sy) <= 8.5
+GOLD_TONE = 200        # 暖色減冷色像素多於這個才可能是金劍（模板最少 680）
+BLUE_TONE = -300       # 少於這個才算藍劍（藍劍模板最多 -685）；中間 = 被特效蓋住，看不出來
+GOLD_FIT = 0.5         # 跟標準圖吻合的像素比例。月劍魂滿盤 5 分鐘錄影：這樣讀出來的 9,036 格金劍全部是 7 點，沒有一格讀錯
+
+
+def sword_tone(crop):
+    """骰面內框暖色像素減冷色像素。"""
+    x = np.asarray(crop)[6:-6, 6:-6, :3].astype(np.int16)
+    r, b = x[:, :, 0], x[:, :, 2]
+    return int((r > b + 40).sum()) - int((b > r + 40).sum())
+
+
+def gold_pip(crop):
+    """這格是金劍的話回傳幾點，不是金劍回 None，被蓋住看不清楚回 0。
+    跟 1–7 點的標準圖（templates_boss/gold_sword.npy）逐像素比，每個像素的誤差有上限：金劍攻擊時射出的橘球會蓋住骰面，蓋住的部分不會左右結果。"""
+    if not _GOLD_T:
+        p = os.path.join(B.BOSS_DIR, "gold_sword.npy")
+        _GOLD_T.append(np.load(p)[:, _GOLD_MASK].astype(np.int16) if os.path.exists(p) else None)
+    t = _GOLD_T[0]
+    if t is None:
+        return None
+    d = np.abs(t - np.asarray(crop)[_GOLD_MASK][:, :3].astype(np.int16)).sum(axis=2)
+    e = np.minimum(d, 150).mean(axis=1)
+    k, k2 = np.argsort(e)[:2]
+    if (d[k] < 90).mean() < GOLD_FIT:
+        return None
+    return int(k) + 1 if e[k2] - e[k] >= 1.0 else 0
+
+
+def color_swords(raw, img, rows):
+    """聖劍牌組的辨識器讀完以後，補上聖劍的顏色："gold"／"blue"；看不出是哪一色的當認不出來（沿用幾秒內的讀數）。"""
+    a = np.asarray(img)
+    for i, d in raw.items():
+        if d[0] in ("empty", "blocked"):
+            continue
+        x, y = c.COLS_X[i % 5], rows[i // 5]
+        crop = a[y - 26:y + 26, x - 26:x + 26]
+        tone = sword_tone(crop)
+        n = gold_pip(crop) if tone > GOLD_TONE else None
+        if n:
+            raw[i] = ("holysword", n, "gold")
+        elif n == 0 or (d[0] == "holysword" and tone > BLUE_TONE):
+            raw[i] = ("unknown", 0, None)
+        elif d[0] == "holysword":
+            raw[i] = ("holysword", d[1], "blue")
+    return raw
+
+
 def read_rows(clf, img, rows):
     """用 Classifier 讀指定 3 行 y 的盤面（暫時把 c.ROWS_Y 換掉，讀完還原）。"""
     old = list(c.ROWS_Y)
@@ -334,16 +392,67 @@ def read_own(clf, img):
 
 
 class PartnerReader:
-    """讀隊友盤面（上方 y=177/237/297）。認不出（unknown）的格沿用最近 6 秒內的讀數（B.UNKNOWN_HOLD）。"""
+    """讀隊友盤面（上方 y=177/237/297）。認不出（unknown）的格沿用最近 6 秒內的讀數（B.UNKNOWN_HOLD）。
+    clf 認巨扭的骰子；load_sword 是載入聖劍牌組辨識器的函式（用到才載入），None = 不管聖劍。
+    平常只用現在這副讀。當成巨扭時有 3 格以上認不出來、當成聖劍牌組時每 2 秒一次，就逐格比哪一副的模板比較像：
+    另一副多贏 3 格以上，連續 3 次、跨 1 秒都這樣就換過去（換成聖劍牌組還要真的看到聖劍）。
+    實測：73 張巨扭隊友盤面，聖劍那副一格都沒贏過；153 張月劍滿盤，巨扭那副最多贏 1 格、聖劍那副通常贏 9 格以上。"""
+    UNSURE, MORE, VOTES, VOTE_SEC, RECHECK, EDGE = 3, 3, 3, 1.0, 2.0, 0.05
 
-    def __init__(self, clf, rows=None):
+    def __init__(self, clf, rows=None, load_sword=None):
         self.clf = clf
         self.rows = rows or PARTNER_ROWS
+        self.load_sword, self.sword_clf = load_sword, None
+        self.reset()
+
+    def reset(self):
+        """換了一場：從巨扭重新認。"""
+        self.sword = False                 # 隊友現在當成聖劍牌組來讀
+        self.votes, self.look_at = [], -1e9
         self.seen, self.stable = {}, {}
         self.board = None
 
-    def read(self, img, now):
-        raw = read_rows(self.clf, img, self.rows)
+    def _read_as(self, img, sword):
+        if not sword:
+            return read_rows(self.clf, img, self.rows)
+        if self.sword_clf is None:
+            self.sword_clf = self.load_sword()
+        return color_swords(read_rows(self.sword_clf, img, self.rows), img, self.rows)
+
+    def _lead(self, img):
+        """逐格比兩副的模板 → 聖劍牌組比巨扭多贏幾格（兩副都不像的格不算）。"""
+        a, n = np.asarray(img), 0
+        for y in self.rows:
+            for x in c.COLS_X:
+                f = feature(a[y - 26:y + 26, x - 26:x + 26])
+                p, q = float((self.clf.X @ f).max()), float((self.sword_clf.X @ f).max())
+                if max(p, q) >= UNKNOWN_SIM and abs(p - q) > self.EDGE:
+                    n += 1 if q > p else -1
+        return n
+
+    def _which(self, img, raw, now, quick):
+        """該不該換成另一副來讀；換了就回傳另一副讀到的盤面。"""
+        if self.load_sword is None:
+            return raw
+        if not self.votes and (now - self.look_at < self.RECHECK if self.sword else sum(d[0] == "unknown" for d in raw.values()) < self.UNSURE):
+            return raw
+        self.look_at = now
+        other = self._read_as(img, not self.sword)
+        lead = self._lead(img)
+        if (-lead if self.sword else lead) < self.MORE or not (self.sword or any(d[0] == "holysword" for d in other.values())):
+            self.votes = []
+            return raw
+        self.votes.append(now)
+        if not quick and (len(self.votes) < self.VOTES or now - self.votes[0] < self.VOTE_SEC):
+            return raw
+        sword = not self.sword
+        self.reset()
+        self.sword, self.look_at = sword, now
+        return other
+
+    def read(self, img, now, quick=False):
+        """quick：一張就決定要不要換（--dry 只讀一次）。"""
+        raw = self._which(img, self._read_as(img, self.sword), now, quick)
         board, fresh = B.merge_board_reads(raw, self.seen, self.stable, now, base=self.board)
         self.board = board
         return board, fresh
@@ -384,7 +493,42 @@ def partner_dice(deck_name):
         return None
 
 
+def sword_decks():
+    """decks/ 裡每副有聖劍的牌組（使用者自己加的也算）→ (骰子種類, [(牌組名稱, 我們畫面上看到的版面)], 中文名)。"""
+    dice, lays, zh = [], [], {}
+    for p in sorted(glob.glob(os.path.join(c.res_dir("decks"), "*.json"))):
+        try:
+            d = load_deck(p)
+        except (OSError, ValueError):
+            continue
+        if "holysword" not in (d.get("dice") or ()):
+            continue
+        dice += [k for k in d["dice"] if k not in dice]
+        zh.update(d.get("zh") or {})
+        lay = partner_layout(p)
+        if lay is not None:
+            lays.append((d.get("name") or os.path.basename(p), lay))
+    return dice, lays, zh
+
+
 # ============================================================ 決策（純函式）============================================================
+CORE = ("warp", "boulder")          # 不看版面時，隊友的哪些骰子要打（巨扭）
+SWORD_CORE = ("holysword", "moon", "warp", "scope", "snowball", "soul")    # 同上，隊友是聖劍牌組
+SAFE7 = ("warp", "moon", "snowball")        # 7 點時被暗殺打中什麼都不變的骰子；搜魂會把吸到的靈魂丟給旁邊，巨石、聖劍會重抽顏色
+UNSURE_LAY = ["?"] * 15             # 還看不出隊友排哪一副版面：當成每格都還沒放對
+PICK_MIN, PICK_LEAD = 5, 2          # 放對這麼多格、又比別副多這麼多格，才採用那副聖劍版面
+SETTLE = 180.0                      # 聖劍牌組的隊友 15 格滿、這麼久沒換過骰子 = 自己的排法：每格都算放對（還在排的，60 秒就能分解一顆）
+
+
+def pick_layout(partner, layouts, cur=None):
+    """隊友盤面最像哪一副版面 [(名稱, 版面)] → (名稱, 版面)；沒把握就回 cur。"""
+    n = [sum(d[1] > 0 and d[0] == lay[i] for i, d in partner.items()) for _, lay in layouts]
+    if not n:
+        return cur
+    k = n.index(max(n))
+    return layouts[k] if n[k] >= PICK_MIN and n[k] - max(n[:k] + n[k + 1:], default=0) >= PICK_LEAD else cur
+
+
 def is_die(d):
     return d is not None and d[0] in KINDS
 
@@ -439,13 +583,13 @@ def target_need(partner, pending=None, layout=None, jokers=(), hold=()):
 
 
 def target_prio(partner, layout=None):
-    """打哪格的優先度：扭曲 > 巨石；同類先把點數高的補到 7（早點完成）。"""
+    """打哪格的優先度：扭曲 > 巨石、聖劍 > 其他；同類先把點數高的補到 7（早點完成）。"""
     out = []
     for i in range(15):
         d = (partner or {}).get(i)
         w = 0.0
         if d is not None and d[0] not in ("empty", "unknown", "blocked"):
-            w = (2.0 if d[0] == "warp" else 1.0) + d[1] / 10.0
+            w = (2.0 if d[0] in ("warp", "holysword") else 1.0) + d[1] / 10.0
         out.append(w)
     return out
 
@@ -487,19 +631,19 @@ def _match(nodes, edges):
 
 
 
-def partner_need(partner, pending=None, layout=None, jokers=(), hold=()):
-    """每格還差幾點到 7（扣掉飛行中）。有版面 = target_need；沒版面（退路）只算扭曲／巨石。"""
+def partner_need(partner, pending=None, layout=None, jokers=(), hold=(), core=CORE):
+    """每格還差幾點到 7（扣掉飛行中）。有版面 = target_need；沒版面（退路）只算 core（扭曲／巨石）。"""
     if layout is not None:
         return target_need(partner, pending, layout, jokers, hold)
     pending = pending or [0] * 15
     out = []
     for i in range(15):
         d = (partner or {}).get(i)
-        out.append(max(0, PIP_MAX - d[1] - pending[i]) if d is not None and d[0] in ("warp", "boulder") and d[1] > 0 else 0)
+        out.append(max(0, PIP_MAX - d[1] - pending[i]) if d is not None and d[0] in core and d[1] > 0 else 0)
     return out
 
 
-def cell_values(partner, need, layout=None, jokers=(), trait=True, hold=()):
+def cell_values(partner, need, layout=None, jokers=(), trait=True, hold=(), core=CORE):
     """每格 g∈{0,1,2} =「之後打這格最多還有幾發有效」。回傳 (g 清單, 待命?)。
     有版面：放對種類 → min(2, need)（7 點 0）；幫忙的小丑格同理；其餘（空格、認不出、放錯、還沒就位、hold 先留著的）→ 2（之後要打，值得留著）。
     沒版面：扭曲／巨石照 need，其餘 1。沒有隊友盤面 → 全 2。無特性：還有 need 或還有沒就位的格 → 全 2，否則全 0。
@@ -510,7 +654,7 @@ def cell_values(partner, need, layout=None, jokers=(), trait=True, hold=()):
     for i in range(15):
         d = partner.get(i)
         ok = (d is not None and d[1] > 0 and d[0] not in ("empty", "unknown", "blocked")
-              and ((layout[i] == d[0]) if layout is not None else d[0] in ("warp", "boulder")))
+              and ((layout[i] == d[0]) if layout is not None else d[0] in core))
         placed.append(ok)
     if all(placed[i] and partner[i][1] >= PIP_MAX for i in range(15)):
         return [0] * 15, True
@@ -1154,17 +1298,38 @@ class PartnerWatch:
     RED_N, RED_SEC = 2, 0.3        # 紅的顆數：只看「每顆巨石都讀成 7 點」的畫面，連續幾張、跨幾秒都一樣才算（錄影 2569 張這種畫面，沒有一張數錯）
     AWAY_N, AWAY_SEC = 5, 3.0      # 停手以後，讀到變差、或紅的顆數不對，都要連續這麼多張、這麼久才再打：讀錯一次就會重新召喚，又要清一次盤面
 
-    def __init__(self):
+    def __init__(self, core=CORE):
+        self.core = core           # 沒有版面時，哪些骰子算放對
+        self.gold = {}             # 聖劍格 → [金不金, [這個顏色最近讀到的時間…]]
+        self.kind = {}             # 格 → [種類, 從什麼時候開始, 正在懷疑的新種類, 從什麼時候]
         self.board = {}            # 格 → 採用的讀數 (種類, 點數, 色)
         self.low = {}              # 格 → [變差的讀數 (種類, 點數), 連續幾張, 從什麼時候]
         self.tone = {}             # 巨石格 → (紅不紅, 從什麼時候開始是這個顏色)
         self.reds = []             # 每顆巨石都讀成 7 點的畫面：(時間, 紅的幾顆；沒有顏色資訊 = None, 巨石幾顆)
         self.done = False          # 停手中
 
-    @staticmethod
-    def right(layout, i, d):
-        """第 i 格的骰子 d 放對了嗎（沒有版面時，扭曲、巨石都算）。"""
-        return d[1] > 0 and (d[0] == layout[i] if layout is not None else d[0] in ("warp", "boulder"))
+    def right(self, layout, i, d):
+        """第 i 格的骰子 d 放對了嗎（沒有版面時，core 裡的都算）。"""
+        return d[1] > 0 and (d[0] == layout[i] if layout is not None else d[0] in self.core)
+
+    def _note(self, now, i, d):
+        """記下聖劍的顏色、這格換了種類沒有。d：這張真的讀到的。"""
+        if d[0] == "holysword" and d[2] in ("gold", "blue"):
+            g = self.gold.get(i)
+            if g is None or g[0] != (d[2] == "gold"):
+                g = self.gold[i] = [d[2] == "gold", []]
+            g[1] = g[1][-39:] + [now]
+        k = self.kind.get(i)
+        if k is None or (k[0] != d[0] and k[2] == d[0] and now - k[3] >= self.LOW_SEC):
+            self.kind[i] = [d[0], now, None, now]
+        elif k[0] == d[0]:
+            k[2] = None
+        elif k[2] != d[0]:
+            k[2:] = [d[0], now]
+
+    def settled(self, now, sec):
+        """15 格都是 core 的骰子，而且這麼久沒換過種類。"""
+        return len(self.kind) == 15 and all(k[0] in self.core and now - k[1] >= sec for k in self.kind.values())
 
     def feed(self, now, partner, fresh, layout):
         """餵一張新讀到的隊友盤面；fresh = 這張真的讀到的格。"""
@@ -1178,6 +1343,7 @@ class PartnerWatch:
                 if old is None or (d[0] in ("unknown", "blocked") and not (keep and old[1] >= PIP_MAX)):
                     self.board[i] = d
                 continue
+            self._note(now, i, d)
             ok = self.right(layout, i, d)
             clean = clean and ok and d[1] >= PIP_MAX
             if keep and not (ok and d[1] >= old[1]):
@@ -1223,6 +1389,33 @@ class PartnerWatch:
         self.done = off == 0
         return ("color", off) if off else ("stop", 0)
 
+    def _sure(self, i, landed, n, sec):
+        """第 i 格聖劍現在的顏色，在 landed（最後一發落地）之後連續看到 n 張、跨 sec 秒了嗎。"""
+        t = [x for x in self.gold[i][1] if x >= landed] if i in self.gold else []
+        return len(t) >= n and t[-1] - t[0] >= sec
+
+    def gold_verdict(self, layout, landed, goal=None):
+        """隊友是聖劍牌組時代替 verdict → (結論, 金劍格, 藍劍格, 現在可以打的藍劍格)，都只算放對而且 7 點的。
+        結論："raise" 還有格子沒放對或沒滿 7；"gold" 全 7、金劍不夠；"wait" 看起來夠了、還沒看穩；"stop" 停手。
+        goal：要幾把金劍（None = 全部）；landed：每格最後一發暗殺落地的時間，之前看到的顏色不算數。
+        看到金的馬上算金的（不能再打），藍的要看穩才可以打。"""
+        sw = {i for i, d in self.board.items() if d[0] == "holysword" and d[1] >= PIP_MAX and self.right(layout, i, d)}
+        gold = {i for i in sw if i in self.gold and self.gold[i][0]}
+        blue = sw - gold
+        ready = {i for i in blue if self._sure(i, landed[i], self.RED_N, self.RED_SEC)}
+        if not self.full(layout):
+            self.done = False
+            return "raise", gold, blue, ready
+        goal = len(sw) if goal is None else min(goal, len(sw))
+        if self.done:                               # 停手以後：藍的看到夠久才算真的變回藍的
+            if len(sw) - sum(self._sure(i, landed[i], self.AWAY_N, self.AWAY_SEC) for i in blue) >= goal:
+                return "stop", gold, blue, set()
+            self.done = False
+        if len(gold) < goal:
+            return "gold", gold, blue, ready
+        self.done = sum(self._sure(i, landed[i], self.RED_N, self.RED_SEC) for i in gold) >= goal
+        return "stop" if self.done else "wait", gold, blue, set()
+
 
 # ============================================================ 大腦 ============================================================
 class Brain:
@@ -1235,6 +1428,10 @@ class Brain:
         self.layout = layout
         self.layout_on = layout is not None
         self.layout_bad = None
+        self.sword = False            # 隊友是聖劍牌組（set_deck）
+        self.layouts = []             # 聖劍牌組的幾副版面
+        self.lay_name = None          # 採用了哪一副
+        self.hit_at = [-1e9] * 15     # 隊友每格最後一發暗殺最晚什麼時候落地
         self.hold_at = {}             # 留給隊友小丑複製的格 → 從什麼時候開始留（見 _held）
         self.watch = PartnerWatch()
         self.look, self.look_at = look, None  # 剛開始先看幾秒（FIRST_LOOK）、從什麼時候開始看
@@ -1286,6 +1483,17 @@ class Brain:
     def pop_logs(self):
         out, self.logs = self.logs, []
         return out
+
+    def set_deck(self, sword, layouts=(), layout=None):
+        """認出隊友換成另一種牌組：聖劍牌組給 layouts（[(名稱, 版面)]，之後自己挑最像的），巨扭給 layout。"""
+        self.sword, self.layouts, self.lay_name = sword, list(layouts), None
+        self.layout = UNSURE_LAY if sword else layout
+        self.layout_on, self.layout_bad = self.layout is not None, None
+        self.watch = PartnerWatch(SWORD_CORE if sword else CORE)
+        self.ledger = ShotLedger(self.cfg)            # 之前用錯的辨識器記的點數、命中都不算
+        self.hold_at, self.look_at, self.said, self.fixing, self.no_hit = {}, None, None, False, frozenset()
+        self.log("隊友有聖劍：殺到全部 7 點、" + ("聖劍全部變金劍" if self.trait else f"{GOLD_ENOUGH} 把以上金劍") + "就停手" if sword else
+                 "隊友沒有聖劍，改回巨扭的打法")
 
     # ---- 內部 ----
     def _usable(self, now, board, fresh, stable):
@@ -1362,6 +1570,7 @@ class Brain:
             self.fired += shots
             n = sum(1 for x in acts if x[0] == "drag")         # 同一輪的手是一手一手拖的，後面的晚出手
             self.land_at = max(self.land_at, now + n * self.cfg.MOVE_SEC + self.cfg.SHOT_FLY + 0.3)
+            self.hit_at[b] = now + n * self.cfg.MOVE_SEC + self.cfg.SHOT_FLY + 0.3
         if tag.startswith("小丑複製") and self.cfg.JOKER_COPY_WAIT > 0:
             self.cool[a] = now + self.cfg.JOKER_COPY_WAIT
 
@@ -1418,7 +1627,16 @@ class Brain:
         return out
 
     def _layout_now(self, now, partner):
-        """版面不符的退路：開局 LAYOUT_AFTER 秒後，隊友盤面 ≥8 格有骰子、放對的不到一半、連續 LAYOUT_BAD_SEC 秒 → 不用版面。"""
+        """版面不符的退路：開局 LAYOUT_AFTER 秒後，隊友盤面 ≥8 格有骰子、放對的不到一半、連續 LAYOUT_BAD_SEC 秒 → 不用版面。
+        聖劍牌組：先挑最像的那副版面；隊友排滿很久沒動過，沒放對的也算（自己的排法），之後都不看版面。"""
+        if self.sword and self.layout_on and partner is not None:
+            pick = pick_layout(partner, self.layouts, (self.lay_name, self.layout))
+            if pick[0] != self.lay_name:
+                self.lay_name, self.layout = pick
+                self.log(f"隊友的版面像「{self.lay_name}」")
+            if self.watch.settled(now, SETTLE) and any(k[0] != self.layout[i] for i, k in self.watch.kind.items()):
+                self.layout_on = False
+                self.log(f"隊友盤面 {SETTLE:.0f} 秒沒換過骰子：照隊友自己的排法，每格都打到 7 點")
         lay = self.layout
         if lay is None or partner is None:
             return lay if self.layout_on else None
@@ -1430,10 +1648,10 @@ class Brain:
                     self.layout_bad = now
                 elif now - self.layout_bad >= self.cfg.LAYOUT_BAD_SEC:
                     self.layout_on = False
-                    self.log(f"警告：隊友盤面放對的只有 {ratio:.0%}，版面可能不對，改成只要是扭曲／巨石就打")
+                    self.log(f"警告：隊友盤面放對的只有 {ratio:.0%}，版面可能不對，改成" + ("每格都打" if self.sword else "只要是扭曲／巨石就打"))
             else:
                 self.layout_bad = None
-        elif ratio is not None and ratio >= 0.6:
+        elif ratio is not None and ratio >= 0.6 and not self.sword:
             self.layout_on = True
             self.layout_bad = None
             self.log(f"隊友盤面放對的回到 {ratio:.0%}，恢復使用版面")
@@ -1441,7 +1659,7 @@ class Brain:
 
     def _held(self, now, partner, lay):
         """held_sources 加上時間上限：同一顆留超過 SOURCE_HOLD 秒就照打（隊友可能沒打算排完）。沒特性時打哪顆是隨機的，不用留。"""
-        h = held_sources(partner, lay) if self.trait else set()
+        h = held_sources(partner, lay) if self.trait and not self.sword else set()
         self.hold_at = {i: self.hold_at.get(i, now) for i in h}
         return {i for i, t in self.hold_at.items() if now - t < SOURCE_HOLD}
 
@@ -1500,27 +1718,39 @@ class Brain:
         # ---- 隊友需求與每格價值 ----
         lay = self._layout_now(now, partner)
         mode, off = "raise", 0
+        gold = blue = hit7 = frozenset()          # 隊友 7 點的聖劍：金的、藍的、藍的裡面現在可以打的
         if partner is not None:
             partner = self.watch.board            # 以下都用讀穩的盤面
-            mode, off = self.watch.verdict(lay, self.land_at)
+            if self.sword:
+                mode, gold, blue, hit7 = self.watch.gold_verdict(lay, self.hit_at if self.trait else [self.land_at] * 15,
+                                                                 None if self.trait else GOLD_ENOUGH)
+            else:
+                mode, off = self.watch.verdict(lay, self.land_at)
             if self.look_at is None:
                 self.look_at = now
             if mode == "raise" and now - self.look_at < self.look:
                 mode = "wait"
-            self._say(mode, off)
+            if self.sword:
+                self._say_gold(mode, len(gold), len(gold) + len(blue))
+            else:
+                self._say(mode, off)
         jk = helpful_jokers(partner, lay) if (partner is not None and lay is not None) else set()
         hold = self._held(now, partner, lay)
         if partner is None:
             need, prio = [0] * 15, [0.0] * 15
         else:
-            need = partner_need(partner, self.ledger.pending(now) if self.trait else None, lay, jk, hold)
+            need = partner_need(partner, self.ledger.pending(now) if self.trait else None, lay, jk, hold, self.watch.core)
             prio = target_prio(partner, lay)
-        g, standby = cell_values(partner, need, lay, jk, self.trait, hold)
+        g, standby = cell_values(partner, need, lay, jk, self.trait, hold, self.watch.core)
         usable = self._usable(now, board, fresh, stable)
         self.quota, self.no_hit, self.fixing = None, frozenset(), mode == "color"
         if mode == "stop":
             need, g, standby = [0] * 15, [0] * 15, True
             self.last_act = now                   # 停手不是卡住：之後要再打時，解死結重新計時
+        elif self.sword and partner is not None:
+            need, g, standby = self._gold_need(now, mode, need, g, blue, hit7)
+            if self.trait:                        # 金劍打中多半會變回藍的、搜魂會丟掉靈魂：7 點以後都不能再打
+                self.no_hit = gold | {i for i, d in partner.items() if d[0] == "soul" and d[1] >= PIP_MAX}
         elif mode != "raise":                     # 全 7：只修紅藍
             tone = self.watch.tone
             g, standby = [1 if i in tone else 0 for i in range(15)], False
@@ -1545,11 +1775,10 @@ class Brain:
         self.n_steps += 1
         if now - self.stat_at >= 60.0 and partner is not None:
             self.stat_at = now
-            n_pl = sum(1 for i in range(15) if partner[i][1] > 0 and partner[i][0] != "unknown"
-                       and (partner[i][0] == lay[i] if lay is not None else partner[i][0] in ("warp", "boulder")))
-            reds = self.watch.reds[-1][1] if mode != "raise" and self.watch.reds else None
+            n_pl = sum(1 for i in range(15) if partner[i][0] != "unknown" and self.watch.right(lay, i, partner[i]))
+            reds = self.watch.reds[-1][1] if mode != "raise" and self.watch.reds and not self.sword else None
             self.log((f"狀態：隊友還差 {sum(need)} 點（就位 {n_pl} 格）" if mode == "raise" else
-                      "狀態：隊友全 7" + ("" if reds is None else f"、紅 {reds} 顆") + (f"（停手，自己還剩 {sum(1 for d in board.values() if is_die(d))} 顆）" if standby else "")) +
+                      "狀態：隊友全 7" + ("" if reds is None else f"、紅 {reds} 顆") + (f"、金劍 {len(gold)}／{len(gold) + len(blue)}" if self.sword else "") + (f"（停手，自己還剩 {sum(1 for d in board.values() if is_die(d))} 顆）" if standby else "")) +
                      f"｜召回 {self.clock.whole_charges()} 次、下次 "
                      f"{self.clock.t_next(tw_sum):.0f} 秒｜囤貨潛力 {self.last_u:.1f}｜補一顆 {self.refill_sec:.1f} 秒｜累計 {self.fired} 發")
         if state == "burst":
@@ -1559,12 +1788,12 @@ class Brain:
         # ---- 養盤 ----
         c = self.clock.whole_charges()
         ev = Eval(cfg, board, g, need, h, c, self.clock.prog(), self.clock.t_next(tw_sum), self.bank, self.refill_sec, self.trait, tw_sum,
-                  fut=sum(need) + 5.0 * sum(1 for i in range(15) if g[i] == 2 and need[i] == 0), pc=self.pc)
+                  fut=sum(need) + 5.0 * sum(1 for i in range(15) if g[i] == 2 and (need[i] == 0 or i in hit7)), pc=self.pc)
         self.last_u = ev.u_now
         if standby:
             acts += self._clear(now, ev, board, usable, ready, can_decompose)
         else:
-            if c >= 1 and sum(need) > 0 and mode == "raise":      # 修紅藍只差一兩發，不值得存檔
+            if c >= 1 and sum(need) > 0 and (mode == "raise" or (mode == "gold" and self.trait)):      # 修紅藍只差一兩發，不值得存檔；金劍平均一把要打 6、7 發
                 sv = self._plan_save(now, ev, board, usable, ready, need, prio, h, tw_sum, forced=False)
                 if sv:                   # 存檔這一輪不召喚，召回完再補
                     acts += sv
@@ -1601,6 +1830,40 @@ class Brain:
         elif mode == "color":
             self.log(f"隊友全部 7 點、{n} 紅 {2 * RED_GOAL - n} 藍：打{'紅' if off > 0 else '藍'}的重抽，湊到 {RED_GOAL} 紅 {RED_GOAL} 藍就停")
         elif self.said is not None:
+            self.log("隊友又有骰子沒滿 7 點：繼續打")
+        self.said = now_said
+
+    def _gold_need(self, now, mode, need, g, blue, hit7):
+        """隊友是聖劍牌組時，7 點的藍劍也要打 → (每格要不要打, 每格價值, 停手中)。
+        有特性：看穩了的藍劍各打 1 發。同一把連兩發只有最後一發算數（每發都重抽），所以落地、看過顏色才再打；
+        反正平均要 6、7 發，跟其他格補點數一起做，那格的價值也照「還要打很多發」算。
+        沒特性：打到誰是隨機的，隨時可能打掉已經有的金劍，所以全 7 以後一次一手，看過結果再打。"""
+        if mode == "wait":
+            self.quota = 0
+            return [0] * 15, g, False
+        if self.trait:
+            need = [1 if i in hit7 else x for i, x in enumerate(need)]
+            g = [2 if i in blue else x for i, x in enumerate(g)]
+            self.fixing = mode == "gold" and len(blue) <= GOLD_FEW
+            return need, g, False
+        if mode == "raise":
+            return need, g, False
+        self.quota = int(now >= self.land_at + self.watch.RED_SEC)
+        self.fixing = True
+        return [1 if i in blue else 0 for i in range(15)], [2] * 15, False
+
+    def _say_gold(self, mode, n, total):
+        """隊友是聖劍牌組時代替 _say：金劍的把數變了、停手、又要打，才印一次。"""
+        now_said = "stop" if mode == "stop" else n if mode == "gold" else self.said if mode == "wait" else None
+        if now_said == self.said:
+            return
+        goal = "全部變金" if self.trait else f"{GOLD_ENOUGH} 把"
+        if mode == "stop":
+            self.log(f"隊友全部 7 點、金劍 {n}／{total}：停手，不再召喚，把自己的盤面清空")
+            self.stop_at, self.cleared = self._now, False
+        elif mode == "gold":
+            self.log(f"隊友全部 7 點、金劍 {n}／{total}：打藍的聖劍重抽，{goal}就停")
+        else:
             self.log("隊友又有骰子沒滿 7 點：繼續打")
         self.said = now_said
 
@@ -1729,7 +1992,8 @@ class Brain:
     # ---- 停手以後：清空自己的盤面 ----
     def _clear(self, now, ev, board, usable, ready, can_decompose):
         """停手以後不再召喚，把自己的盤面清空：合一次少一顆，合得掉的都合；合不掉的等分解（60 秒一次）。回傳動作清單。
-        暗殺只合在隊友扭曲對到的格：7 點的扭曲被打中什麼都不變，巨石被打中會重抽紅藍。沒有特性瞄不準，暗殺全部用分解（分解不會出手）。
+        暗殺只合在隊友扭曲對到的格：7 點的扭曲被打中什麼都不變，巨石被打中會重抽紅藍（聖劍牌組還有月、雪球也可以，見 SAFE7）。
+        沒有特性瞄不準，暗殺全部用分解（分解不會出手）。
         順序：不用回音的合成（一輪最多 MULTI_MOVES 手）→ 小丑複製成一對 → 用回音合 → 分解。後三種等剛合出來的骰子落下、讀穩（CLEAR_WAIT）才做，一次一手。
         有召回次數時合時光會存檔，之後召回把盤面還原，中間做的都白做：所以那一輪只做這一手，等召回過去再繼續。"""
         if all(d[0] == "empty" for d in board.values()):
@@ -1742,7 +2006,7 @@ class Brain:
         if now < self.quiet:
             return []
         cfg = self.cfg
-        safe = {i for i, d in self.watch.board.items() if d[0] == "warp"} if self.trait else set()
+        safe = {i for i, d in self.watch.board.items() if d[0] in SAFE7} if self.trait else set()
         save_ok = ev.charges >= 1 or ev.sv_safe           # 次數 0 但快有了：分不清合時光會不會存檔，先不合
         todo = []                                         # (要用回音, 會存檔, 點數, 目的格不是扭曲, 來源, 目的, 標籤, 發數)，小的先做
         for a, b, s, t, k in merge_cands(board, usable, ready):
@@ -2030,11 +2294,18 @@ def main(argv=None):
     print(f"牌組：{B.DECK_NAME}（倒轉殺專用主程式）｜特性 {'有' if cfg.TRAIT else '無'}｜隊友牌組 {cfg.PARTNER_DECK}", flush=True)
 
     clf = Classifier(names=B.DICE)
-    p_names = partner_dice(cfg.PARTNER_DECK) or ["boulder", "warp", "transfer", "joker", "sword"]
+    p_deck = cfg.PARTNER_DECK
+    if "holysword" in (partner_dice(p_deck) or ()):
+        p_deck = "巨扭"                      # 聖劍牌組會自己認出來，先當成巨扭
+    p_names = partner_dice(p_deck) or ["boulder", "warp", "transfer", "joker", "sword"]
     if "boulder" in p_names and "melody" not in p_names:
         p_names = p_names + ["melody"]      # 隊友可能用旋律版巨扭（版面只差一格紅藍，判斷相同）
-    pr = PartnerReader(Classifier(names=p_names))
-    layout = partner_layout(cfg.PARTNER_DECK)
+    s_names, s_lays, s_zh = sword_decks()
+    pr = PartnerReader(Classifier(names=p_names), load_sword=(lambda: Classifier(names=s_names)) if s_names else None)
+    for k, v in s_zh.items():
+        B.ZH.setdefault(k, v)
+    B.COLOR_ZH.setdefault("gold", "金")
+    layout = partner_layout(p_deck)
     start = time.time()
     bb = None
     cur = {"img": None}
@@ -2150,6 +2421,8 @@ def main(argv=None):
             stable.clear()
             pr.seen.clear()
             pr.stable.clear()
+            if not brain.sword:             # 新的一場（大腦重來）：隊友可能換了牌組，重新認
+                pr.reset()
         if sync_layout(img):
             print(f"盤面座標切換 → {c.ROWS_Y}", flush=True)
             seen.clear()
@@ -2172,7 +2445,9 @@ def main(argv=None):
                 partner = {i: ((layout[i] if layout and layout[i] else "boulder"), 1, None) for i in range(15)}
                 p_fresh = set(range(15))
             else:
-                partner, p_fresh = pr.read(img, tnow)
+                partner, p_fresh = pr.read(img, tnow, quick=args.dry)
+                if pr.sword != brain.sword:
+                    brain.set_deck(pr.sword, s_lays, layout)
             p_new = p_fresh
         if args.dry:
             print(show_board(board, ready))
