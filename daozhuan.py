@@ -68,8 +68,8 @@ DEFAULTS = dict(
     SHOT_FLY=1.7,             # 暗殺飛行時間（飛行中的發數要從目標需求扣掉）
     ECHO_CD=34.0,             # 回音冷卻（每升一級 −3 秒）
     UPGRADE=["timewinder", "echo"],# 允許升級的骰子種類（不在裡面的會從 UPGRADE_PLAN 略過）
-    UPGRADE_PLAN=["timewinder", "echo", "echo", "timewinder", "echo", "echo", "timewinder", "timewinder"],# 升級順序（每項 = 升一次）：兩種都升到 MAX
-    UPGRADE_EARLY=6,          # 停手以前只升前幾項，後面的停手後才升：時光每升一級，召回要多等 0.5 秒，提早升滿沒有比較快（模擬數字見 倒轉殺流程.md）
+    UPGRADE_PLAN=["timewinder"] * 4 + ["echo"] * 4,# 升級順序（每項 = 升一次）：前期先把時光升到 MAX（使用者 2026-12-24：倒轉殺通常不缺錢），再升回音
+    UPGRADE_EARLY=8,          # 停手以前只升前幾項，後面的停手後才升；8 = 全部都在停手前升（模擬數字見 倒轉殺流程.md）
     UP_TIME_GIVEUP=40.0,      # 讀不到等級時：同一項升級這麼久都升不動、別種卻升得動 → 當作已滿、跳下一項
     DRAG_MS=48,               # 拖曳毫秒（2026-12-22 實測：48 ms＋放開後 0.04 秒，每手 0.113 秒、連續 6 手全成；放開只等 0.025 秒會漏手）
     MOVE_SEC=0.115,           # 估計每一手合併要幾秒（拖曳 48 ms ＋ 放開等待；存檔後整批連發、不重讀圖）
