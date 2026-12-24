@@ -264,6 +264,10 @@ class Fake:
                 pass
 
 
+def touched(fake):
+    return [t for t in fake.touches if t[1:] != ("release", 0, 0)]      # 不算暖機那一下
+
+
 def grab(stream, timeout=3000):
     data = stream.frame(timeout)
     if data is None:
@@ -696,6 +700,72 @@ def test_wifi(tmp):
         lockdown.create_using_mobdev2, usbmux.list_devices, ipad_link.WIFI_FILE = old
 
 
+def test_session():
+    """一輪連線：映像、叫遊戲、逾時。"""
+    sys.modules.pop("psutil", None)     # 函式庫要用；連線程式是另一個行程，本來就沒擋
+    try:
+        from pymobiledevice3.remote import userspace_tunnel
+    finally:
+        sys.modules["psutil"] = None
+    did, has = [], []
+
+    class Tunnel:
+        hang = False
+
+        def __init__(self, serial, provider_factory):
+            pass
+
+        async def aopen(self):
+            did.append("開")
+            if Tunnel.hang:
+                await asyncio.sleep(30)
+
+        async def aclose(self):
+            did.append("關")
+
+    def rec(name, result=None):
+        async def f(*a, **k):
+            did.append(name + ("換" if k.get("replace") else ""))
+            return result
+        return f
+    fakes = {"find_device": rec("找", ("U", False)), "check_device": rec("查"), "download_image": rec("下載"), "mount": rec("掛"),
+             "launch": rec("叫"), "watch_front": rec("看"), "serve": rec("播"), "OPEN_LIMIT": 0.3,
+             "has_display_service": lambda rsd: has.pop(0) if has else True}
+    old = {k: getattr(ipad_link, k) for k in fakes}
+    real, userspace_tunnel.UserspaceRsdTunnel = userspace_tunnel.UserspaceRsdTunnel, Tunnel
+    for k, v in fakes.items():
+        setattr(ipad_link, k, v)
+    out = ipad_link.Out(io.StringIO())
+
+    def run():
+        did.clear()
+        try:
+            asyncio.run(ipad_link.session(out, 1, "pw", "g", None), loop_factory=asyncio.SelectorEventLoop)
+        except (ipad_link.Fatal, asyncio.TimeoutError) as e:
+            return type(e).__name__
+    try:
+        run()
+        check("第一次連上：不用檢查映像、把遊戲叫出來",
+              [x for x in did if x != "看"] == ["找", "查", "下載", "開", "叫", "播", "關"], did)
+        run()
+        check("重連：不再叫遊戲", "叫" not in did and "播" in did, did)
+        has[:] = [False, True]
+        run()
+        check("剛重新開機：掛映像、重開通道", did[3:7] == ["開", "掛", "關", "開"] and "播" in did, did)
+        has[:] = [False, False, True]
+        run()
+        check("掛的是舊映像：換新的", did[3:9] == ["開", "掛", "關", "開", "掛換", "關"] and "播" in did, did)
+        has[:] = [False] * 3
+        check("怎麼掛都沒有：說清楚、不要一直試", run() == "Fatal" and "播" not in did, did)
+        Tunnel.hang = True
+        t = time.monotonic()
+        check("開通道卡住：時間到就放棄，外面會重來", run() == "TimeoutError" and time.monotonic() - t < 3, did)
+    finally:
+        userspace_tunnel.UserspaceRsdTunnel = real
+        for k, v in old.items():
+            setattr(ipad_link, k, v)
+
+
 def test_launch():
     """遊戲打不開時分得出是沒裝還是別的原因，而且都會自己重試。"""
     from pymobiledevice3.remote.core_device import app_service
@@ -746,6 +816,8 @@ folder, mode = sys.argv[1], sys.argv[2]
 runs = os.path.join(folder, mode + ".runs")
 with open(runs, "a") as f:
     f.write("x")
+with open(os.path.join(folder, mode + ".flags"), "a") as f:
+    f.write("N" if "--no-launch" in sys.argv else "L")
 def send(**m):
     print(json.dumps(m, ensure_ascii=False), flush=True)
 assert os.environ["RD_IPAD_PW"] and "--port" in sys.argv and "--game" in sys.argv
@@ -786,6 +858,7 @@ def test_link(tmp):
         check("link：死掉重開", until(lambda: [m["t"] for m in got].count("ready") == 2)
               and any(m["t"] == "down" for m in got), got)
         link.close()
+        check("link：重開時不把遊戲叫到最前面（使用者可能在用別的 App）", open(os.path.join(tmp, "die.flags")).read() == "LN")
         got = []
         link = ipad.Link(lambda m, port, pw: got.append(m), log, fake_link(tmp, "error"))
         check("link：error 之後不重開", until(lambda: not link.thread.is_alive())
@@ -833,7 +906,8 @@ def test_run(tmp):
         text = "\n".join(lines)
         check("phone.run --dry：正常結束", res in ("跑完了", "結束（代碼 0）"), f"{res}\n{text}")
         check("phone.run：有認到對戰畫面、沒有 Traceback、沒點擊",
-              "對戰畫面位置" in text and "Traceback" not in text and not fake.touches, text)
+              "對戰畫面位置" in text and "Traceback" not in text and touched(fake) == [], text)
+        check("一連上就先開好觸控服務：只送「放開」", [t[1:] for t in fake.touches] == [("release", 0, 0)], fake.touches)
         check("stdout 有還原", sys.stdout is out)
 
         lines.clear()
@@ -849,7 +923,7 @@ def test_run(tmp):
         text = "\n".join(lines)
         check("--check：存圖、印統計、找得到對戰畫面、不點",
               code == 0 and os.path.exists(os.path.join(tmp, "logs", "ipad_check", "000.png"))
-              and all(w in text for w in ("影像 832x1184", "張／秒", "colorspace", "Finder：左")) and not fake.touches, text)
+              and all(w in text for w in ("影像 832x1184", "張／秒", "colorspace", "Finder：左")) and touched(fake) == [], text)
     finally:
         bridge.close()
         fake.close()
@@ -880,6 +954,7 @@ def main():
         test_launch()
         test_download()
         test_wifi(tmp)
+        test_session()
         test_link(tmp)
         test_run(tmp)
     finally:

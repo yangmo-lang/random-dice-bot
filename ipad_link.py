@@ -7,6 +7,7 @@ pymobiledevice3 到用的時候才 import：in_front 這種純函式沒裝也能
 """
 import argparse
 import asyncio
+import contextlib
 import json
 import logging
 import os
@@ -17,6 +18,7 @@ GAME = "com.percent.royaldice"
 DISPLAY_SERVICE = "com.apple.coredevice.displayservice"
 MEDIA_IN_USE = 9022         # 相機／麥克風被別的 App 占用
 TRUST_SHOW_AFTER = 2.0      # 配對超過這麼久，八成在等使用者按「信任」
+OPEN_LIMIT = 15.0           # 開通道、叫出遊戲最多等幾秒（正常不到 2 秒），過了就重來
 FRONT_EVERY = 0.3           # 隔幾秒問一次誰在最前面
 ALWAYS_FRONT = {"com.apple.InputUI"}        # 鍵盤服務，一直都算前景
 log = logging.getLogger("ipad_link")
@@ -47,6 +49,7 @@ class Out:
         self.stream = stream
         self.last_step = None
         self.serving = False        # 畫面伺服器開著：停止時要讓它自己收尾
+        self.bring = True           # 要不要把遊戲叫到最前面：只有第一次連上要
 
     def send(self, **msg):
         try:
@@ -132,7 +135,7 @@ async def find_device(out):
             await lockdown.close()
             out.step("用 Wi-Fi 找到 iPad")
             return lockdown.udid, True
-        except (OSError, PyMobileDevice3Exception):
+        except (OSError, asyncio.TimeoutError, PyMobileDevice3Exception):
             log.debug("Wi-Fi 上找不到", exc_info=True)
         out.step(NO_DEVICE)
         await asyncio.sleep(1)
@@ -213,14 +216,13 @@ async def download_image(out):
 
 
 async def mount(rsd, replace=False):
-    """掛開發者映像；回傳有沒有真的掛了東西（有的話要重開通道才看得到新服務）。"""
+    """掛開發者映像；已經掛著就算了。"""
     from pymobiledevice3.exceptions import AlreadyMountedError
     from pymobiledevice3.services.mobile_image_mounter import auto_mount
     try:
         await auto_mount(rsd, replace=replace)
     except AlreadyMountedError:
-        return False
-    return True
+        pass
 
 
 def has_display_service(rsd):
@@ -325,28 +327,40 @@ async def serve(out, rsd, port, password, stop):
         out.serving = False
 
 
+@contextlib.asynccontextmanager
+async def tunnel(udid, wifi):
+    """開通道。開和關都有時間上限：Wi-Fi 上偶爾會卡在半路，不出錯也不回來。"""
+    from pymobiledevice3.remote.userspace_tunnel import UserspaceRsdTunnel
+    t = UserspaceRsdTunnel(serial=udid, provider_factory=wifi_tunnel if wifi else None)
+    rsd = await asyncio.wait_for(t.aopen(), OPEN_LIMIT)
+    try:
+        yield rsd
+    finally:
+        try:
+            await asyncio.wait_for(t.aclose(), 5)
+        except (Exception, asyncio.TimeoutError):
+            log.debug("通道關不掉", exc_info=True)
+
+
 async def session(out, port, password, game, stop):
     """從找裝置到斷線的一輪。"""
-    from pymobiledevice3.remote.userspace_tunnel import UserspaceRsdTunnel
     udid, wifi = await find_device(out)
-    await check_device(out, udid, wifi)
+    await asyncio.wait_for(check_device(out, udid, wifi), 90 if not wifi else OPEN_LIMIT)       # 接線時要等使用者按「信任」
     await download_image(out)
-    mounted = replaced = False
+    tries = 0
     while True:
-        async with UserspaceRsdTunnel(serial=udid, provider_factory=wifi_tunnel if wifi else None) as rsd:
-            if not mounted:
-                out.step("正在準備 iPad")
-                mounted = True
-                if await mount(rsd):
-                    continue        # 重開通道
-            if not has_display_service(rsd):        # 舊的映像
-                if replaced:
+        async with tunnel(udid, wifi) as rsd:
+            if not has_display_service(rsd):        # 還沒掛映像（剛重新開機），或掛的是舊的
+                if tries == 2:
                     raise Fatal("iPad 準備好了卻沒有看畫面的功能：把 iPad 重新開機，再重開這個視窗")
-                replaced = True
-                await mount(rsd, replace=True)
-                continue
-            out.step("正在打開遊戲")
-            await launch(rsd, game)
+                out.step("正在準備 iPad")
+                await asyncio.wait_for(mount(rsd, replace=tries == 1), 120)
+                tries += 1
+                continue                            # 重開通道才看得到新的功能
+            if out.bring:           # 斷線重連時不叫：使用者可能正在用別的 App，不能把人拉走
+                out.step("正在打開遊戲")
+                await asyncio.wait_for(launch(rsd, game), OPEN_LIMIT)
+                out.bring = False
             watcher = asyncio.ensure_future(watch_front(out, rsd, game))
             try:
                 await serve(out, rsd, port, password, stop)
@@ -419,6 +433,7 @@ def watch_stdin(loop, stop):
 
 async def main(args, password):
     out, stop = Out(), asyncio.Event()
+    out.bring = not args.no_launch
     threading.Thread(target=watch_stdin, args=(asyncio.get_running_loop(), stop), daemon=True).start()
     return await supervise(out, stop, lambda: run_forever(out, args.port, password, args.game, stop))
 
@@ -427,6 +442,7 @@ if __name__ == "__main__":
     p = argparse.ArgumentParser()
     p.add_argument("--port", type=int, required=True)
     p.add_argument("--game", default=GAME)
+    p.add_argument("--no-launch", action="store_true", help="不要把遊戲叫到最前面（重連時用）")
     logging.basicConfig(stream=sys.stderr, level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
     log.setLevel(logging.DEBUG)
     sys.exit(asyncio.run(main(p.parse_args(), os.environ.get("RD_IPAD_PW") or None),

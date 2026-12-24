@@ -131,8 +131,8 @@ def _auth(password):
 class Stream:
     """一條執行緒收 /stream.bin、每張都解碼；frame() 被叫時才把最新一張換成 W×H 的 RGBA。"""
 
-    def __init__(self, port, password):
-        self.port, self.password = port, password
+    def __init__(self, port, password, on_connect=None):
+        self.port, self.password, self.on_connect = port, password, on_connect
         self.cond = threading.Condition()
         self.closed = threading.Event()
         self.connected, self.online, self.error = False, True, ""
@@ -210,6 +210,8 @@ class Stream:
             self._dec, self._waiting = None, 0.0
             with self.cond:         # 斷線前的舊圖不要再用
                 self.connected, self.online, self.error, self.latest = True, True, "", None
+            if self.on_connect:
+                self.on_connect()
             while not self.closed.is_set():
                 head = res.read(4)
                 if len(head) < 4:
@@ -368,6 +370,12 @@ class Touch:
         with self.lock:
             self._drop()
 
+    def warm(self):
+        """先送一個「放開」（沒按著，沒有作用）讓伺服器開好觸控服務。它等到第一次觸控才開，
+        那一下的按下和放開會擠在一起送出去，iPad 不當一回事（2026-12-24 實測）。"""
+        with self.lock:
+            self._post("release", (0, 0))
+
     def _drop(self):
         if self.conn:
             self.conn.close()
@@ -438,6 +446,7 @@ class Link:
         self.stopping = threading.Event()
         self.lock = threading.Lock()
         self.proc = None
+        self.opened = False         # 連上過了：之後重開不要再把遊戲叫到最前面
         self.thread = threading.Thread(target=self._run, daemon=True)
         self.thread.start()
 
@@ -452,7 +461,7 @@ class Link:
                     if self.stopping.is_set():
                         return
                     proc = self.proc = subprocess.Popen(
-                        self.cmd + ["--port", str(port), "--game", self.game], cwd=HERE,
+                        self.cmd + ["--port", str(port), "--game", self.game] + ["--no-launch"] * self.opened, cwd=HERE,
                         env=dict(os.environ, RD_IPAD_PW=password), stdin=subprocess.PIPE,
                         stdout=subprocess.PIPE, stderr=err, creationflags=NOWIN | ABOVE)
                 mode = "ab"
@@ -460,6 +469,7 @@ class Link:
                     try:
                         msg = json.loads(line.decode("utf-8"))
                         fatal = fatal or msg["t"] == "error"
+                        self.opened = self.opened or msg["t"] == "ready"
                     except (ValueError, KeyError, TypeError):
                         continue
                     self.on_message(msg, port, password)
@@ -519,7 +529,8 @@ class Bridge:
                 if self.stream is None or self.stream.port != port:
                     self._drop()
                     if not self.link_closing():
-                        self.stream, self.touch = Stream(port, password), Touch(port, password)
+                        self.touch = Touch(port, password)
+                        self.stream = Stream(port, password, self.touch.warm)
             self.step = "iPad 畫面連線中"
         elif kind == "panel":
             self.panel = msg.get("rot", 0)
