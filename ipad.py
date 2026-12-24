@@ -1,7 +1,7 @@
 """iPad 版：遊戲在 iPad（iPadOS 27 以上）跑、腳本在電腦跑。看畫面和送觸控走 ipad_link.py 開的本機畫面伺服器。
 
     python -X utf8 ipad.py                  小視窗
-    python -X utf8 ipad.py --deck 巨扭 [--dry]
+    python -X utf8 ipad.py --deck 巨扭 [--dry] [--room 房號]     有房號就先進那個合作房間
     python -X utf8 ipad.py --check 秒數     只連線和存圖，不點
 
 用 phone.run(j, ...) 跑腳本，這裡只是把 iPad 包成它要的 j（Bridge）。要用裝了 pymobiledevice3 的那個 Python。
@@ -28,6 +28,7 @@ from av.video.reformatter import VideoReformatter
 from PIL import Image
 
 import phone
+import room
 
 sys.modules["psutil"] = None     # 主程式有它就會去調雷電的優先權；手機上本來就沒有
 
@@ -44,6 +45,7 @@ PLI_AFTER = 5.0             # 解碼壞掉這麼久還沒有關鍵影格，就�
 BLIND_AFTER = 1.0           # 解碼壞掉這麼久就先暫停：手上的圖已經舊了，不能照著點
 GRAY = 6                    # Y、U、V 跟 128 差不到這麼多算編碼器補的純灰
 TAP_HOLD = 0.05
+STOP_WAIT = 15.0            # 換房間：等上一支腳本停下來最多幾秒
 STEP = 0.016                # 拖曳每一步
 
 
@@ -551,6 +553,7 @@ class Bridge:
         self.front = False
         self.panel = 0          # 面板裝的角度
         self.battery = None     # 最近一次的 battery 訊息
+        self.joining = False    # 正在進房
         self.stream = self.touch = None
         self.lock = threading.Lock()
         self.was_front = False
@@ -698,6 +701,38 @@ def run_script(bridge, deck, dry, data_dir=HERE):
     return result
 
 
+def join_and_run(bridge, number, deck, dry, data_dir=HERE, before=None):
+    """先停掉還在跑的 before、走到房號 number 的房間，進去了才跑腳本。"""
+    bridge.joining = True
+    try:
+        if before:
+            bridge.why = "換房間"
+            before.join(STOP_WAIT)
+            if before.is_alive():
+                bridge.log("上一支腳本停不下來")
+                return
+            if bridge.why not in ("", "換房間"):        # 等的時候按了停止、關視窗
+                return
+        bridge.start()
+        error = room.join(bridge, number, bridge.log)
+    finally:
+        bridge.joining = False
+    if error:
+        bridge.log("沒有進房：" + error)
+        if not (before and error == room.IN_BATTLE):
+            return
+        bridge.log("接著打原本這場")        # 為了換房間才停掉的，不能就這樣丟著不管
+    return run_script(bridge, deck, dry, data_dir)
+
+
+def valid_room(text):
+    return 0 < len(text) <= 8 and text.isascii() and text.isdigit()
+
+
+def can_join(connected, number, joining, has_deck):
+    return bool(connected and has_deck and not joining and valid_room(number))
+
+
 # ---------------------------------------------------------------- 命令列
 def _print(text):
     out = sys.__stdout__        # phone.run 會換掉 sys.stdout；沒有主控台時是 None
@@ -765,7 +800,10 @@ def run_cli(args):
         if not wait_connected(bridge):
             return 1
         bridge.start()
-        worker = threading.Thread(target=run_script, args=(bridge, args.deck, args.dry), daemon=True)
+        if args.room:
+            worker = threading.Thread(target=join_and_run, args=(bridge, args.room, args.deck, args.dry), daemon=True)
+        else:
+            worker = threading.Thread(target=run_script, args=(bridge, args.deck, args.dry), daemon=True)
         worker.start()
         try:
             while worker.is_alive():
@@ -789,7 +827,7 @@ class App:
         import launcher as L
         self.tk, self.L, self.root, self.data_dir = tk, L, root, data_dir
         self.lines = queue.Queue()
-        self.worker = None
+        self.worker = self.before = None      # before = 換房間時還沒停下來的舊執行緒
         self.closing = False
         self.state_file = os.path.join(data_dir, "logs", "ipad_state.json")
         root.title("RD iPad 版")
@@ -827,6 +865,17 @@ class App:
         self.dry = tk.BooleanVar(value=False)
         tk.Checkbutton(root, text="只辨識一次，不點", variable=self.dry, bg=L.BG, fg=L.TEXT, selectcolor=L.CARD2,
                        activebackground=L.BG, activeforeground=L.TEXT, font=f["n"]).pack(anchor="w", padx=12)
+        row = tk.Frame(root, bg=L.BG)
+        row.pack(fill="x", padx=16, pady=(4, 0))
+        tk.Label(row, text="房號", bg=L.BG, fg=L.TEXT, font=f["n"]).pack(side="left", padx=(0, 8))
+        digits = root.register(lambda s: s == "" or valid_room(s))
+        self.number = tk.Entry(row, width=10, font=f["big"], bg=L.CARD2, fg=L.TEXT, insertbackground=L.TEXT, bd=0,
+                               highlightthickness=2, highlightbackground=L.CARD2, highlightcolor=L.ACCENT,
+                               validate="key", validatecommand=(digits, "%P"))
+        self.number.pack(side="left", ipady=3)
+        self.enter = L.FlatButton(row, "進房並開始", self.join_room, font=f["b"])
+        self.enter.pack(side="left", fill="x", expand=True, padx=(8, 0))
+        self.number.bind("<Return>", lambda e: self.join_room())
         self.button = L.FlatButton(root, "▶ 開始", self.toggle, font=f["big"], pady=9)
         self.button.pack(fill="x", padx=16, pady=6)
 
@@ -869,7 +918,7 @@ class App:
 
     @property
     def running(self):
-        return bool(self.worker and self.worker.is_alive())
+        return any(t and t.is_alive() for t in (self.worker, self.before))
 
     def toggle(self):
         if self.running:
@@ -879,6 +928,21 @@ class App:
             self.worker = threading.Thread(target=run_script, daemon=True,
                                            args=(self.bridge, self.decks[self.sel][0], self.dry.get(), self.data_dir))
             self.worker.start()
+        self.refresh()
+
+    def _can_join(self):
+        return can_join(self.bridge.connected, self.number.get(), self.bridge.joining, bool(self.decks))
+
+    def join_room(self):
+        if not self._can_join():
+            return
+        number = self.number.get()
+        self.number.delete(0, "end")
+        self.before = next((t for t in (self.worker, self.before) if t and t.is_alive()), None)
+        self.bridge.joining = True      # 馬上鎖住按鈕，不要等執行緒起來
+        self.worker = threading.Thread(target=join_and_run, daemon=True, args=(
+            self.bridge, number, self.decks[self.sel][0], self.dry.get(), self.data_dir, self.before))
+        self.worker.start()
         self.refresh()
 
     def refresh(self):
@@ -903,6 +967,10 @@ class App:
             self.button.config(text=label)
             self.button.hover_bg = "#4a2530" if self.running else "#26875a"
             self.button.set_enabled(on, bg=bg, fg=fg)
+        on = self._can_join()
+        if on != self.enter.enabled or not self.enter.base == L.LINE:
+            self.enter.hover_bg = L.CARD2
+            self.enter.set_enabled(on, bg=L.LINE)
 
     def drain(self):
         new = []
@@ -932,8 +1000,9 @@ class App:
             self.root.after_cancel(self.after)
         self.root.withdraw()
         self.bridge.why = "關視窗"
-        if self.worker:
-            self.worker.join(10)
+        for t in (self.worker, self.before):
+            if t:
+                t.join(10)
         self.bridge.close()
         self.root.destroy()
 
@@ -942,8 +1011,11 @@ def main(argv=None):
     p = argparse.ArgumentParser(description="RD iPad 版")
     p.add_argument("--deck", help="decks/ 裡的牌組名稱；有給就不開視窗")
     p.add_argument("--dry", action="store_true", help="只辨識一次，不點")
+    p.add_argument("--room", metavar="房號", help="先進這個合作房間再跑（跟 --deck 一起用）")
     p.add_argument("--check", type=float, metavar="秒數", help="只連線和存圖，不點")
     args = p.parse_args(argv)
+    if args.room is not None and not (args.deck and valid_room(args.room)):
+        p.error("--room 要跟 --deck 一起用，房號是最多 8 個數字")
     if ABOVE:           # 原本由主程式靠 psutil 調
         import ctypes
         k = ctypes.windll.kernel32

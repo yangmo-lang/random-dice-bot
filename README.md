@@ -21,7 +21,7 @@
 | `launcher.py`、`啟動器.bat` | 圖形啟動器：選模擬器、牌組、模式；兩台模擬器各選各的，可以同時跑兩支腳本 |
 | `optimize_ld.py` | 雷電模擬器 9 省資源最佳化（停用背景冗餘套件、調整記憶體上限／鎖視窗，支援 `--restore` 一鍵還原） |
 | `phone.py`、`android/` | 手機版：App 錄螢幕＋無障礙點擊，內嵌同一套 Python 腳本；`android/build_apk.py` 打包（見「手機版」） |
-| `ipad.py`、`ipad_link.py`、`iPad啟動.bat` | iPad 版：遊戲在 iPad 上跑，電腦接 USB 線看畫面、送觸控（見「iPad 版」） |
+| `ipad.py`、`ipad_link.py`、`room.py`、`iPad啟動.bat` | iPad 版：遊戲在 iPad 上跑，電腦接 USB 線看畫面、送觸控（見「iPad 版」） |
 | `restart_practice.py`、`collect*.py`、`setup_layout.py`、`boulder_test.py` | 練習模式工具、模板收集、巨石實驗 |
 | `decks/*.json` | 牌組設定：骰子、目標版面、參數 |
 | `templates/`、`templates_boss/` | 辨識用模板 |
@@ -127,11 +127,13 @@ D:\devtools\ipad\venv\Scripts\pip install pymobiledevice3==11.83.0 numpy pillow
 
 **每次使用**：開 `iPad啟動.bat`，等到「iPad 已連線」，選牌組、按「開始」，進練習模式或合作房間，腳本看到對戰畫面就會接手。先勾「只辨識一次，不點」試一次，看盤面讀得對不對。離開遊戲會自動暫停；按「停止」或關掉視窗就停。視窗右上顯示 iPad 電量（每 30 秒更新），沒接電變黃、20% 以下又沒接電變紅；接電腦 USB 常常只夠打平，會寫「有接電」而不是「充電中」。iPad 跳出系統視窗（例如「Apple 帳號驗證」）時遊戲會停住，腳本也會停手，按掉視窗才會繼續，所以掛機前先把這類提示處理掉。
 
-**不接線（Wi-Fi）**：電腦的 USB 孔只夠讓 iPad 的電量大約打平，要整天掛就讓 iPad 接自己的充電器，用 Wi-Fi 連。iPad 要跟電腦在同一個網路；電腦開「行動熱點」給 iPad 連最直接。先接著 USB 線打開一次（iPad 會記住）：
+**輸入房號自動進房**：在「房號」打好友的房間編號，按「進房並開始」（或 Enter），iPad 會自己走 合作模式 → 與好友一起 → 加入 → 打房號 → 確認，進房後接著跑選好的牌組，等房主按開始。停在大廳、選單、結算畫面、別間房裡都可以按；對戰中不會換房。房號錯或房主關掉會寫在紀錄裡。房號是點 iPad 螢幕上的數字鍵打的，浮動鍵盤、分割鍵盤、外接鍵盤要先關掉。命令列是 `ipad.py --deck 巨扭 --room 1234`。
+
+**不接線（Wi-Fi）**：電腦的 USB 孔只夠讓 iPad 的電量大約打平，要整天掛就讓 iPad 接自己的充電器，用 Wi-Fi 連。iPad 要跟電腦在同一個網路：連同一台分享器就好，沒有分享器才用電腦的「行動熱點」。先接著 USB 線打開一次（iPad 會記住）：
 ```powershell
 D:\devtools\ipad\venv\Scripts\pymobiledevice3 lockdown wifi-connections on
 ```
-之後拔掉線，照樣開 `iPad啟動.bat` 就會自己走 Wi-Fi；接著線的時候優先用線。第一次用 Wi-Fi 可能要找半分鐘，之後記住 IP，約 4 秒連上。打開以後，同一個網路上按過「信任」的電腦不用接線就連得到這台 iPad；不用了就把上面的 `on` 改成 `off`。
+之後拔掉線，照樣開 `iPad啟動.bat` 就會自己走 Wi-Fi；接著線的時候優先用線。第一次用 Wi-Fi 可能要找半分鐘，之後記住 IP，約 4 秒連上。連電腦熱點時 iPad 每次拿到的 IP 不同，所以上次的 IP 連不上會再查電腦的 arp 表。打開以後，同一個網路上按過「信任」的電腦不用接線就連得到這台 iPad；不用了就把上面的 `on` 改成 `off`。
 
 **怎麼做的**：`ipad_link.py` 用 [pymobiledevice3](https://github.com/doronz88/pymobiledevice3) 連 iPad，在本機開畫面伺服器（只聽 127.0.0.1、每次換密碼）；`ipad.py` 解碼畫面、送觸控，包成 `phone.py` 要的樣子，後面就跟手機版一樣。`ipad.py --check 10` 只連線和存圖、不點，用來查問題；紀錄在 `logs/ipad_*.log`、`logs/ipad_link.log`。
 
@@ -145,9 +147,10 @@ D:\devtools\ipad\venv\Scripts\pymobiledevice3 lockdown wifi-connections on
 - 用練習模式的骰子盤把五種骰子的 1～4 點拖到格子上，60 手漏 1 手（1.7%，電腦版 2.2%）。
 - 畫面跟模擬器比：不會動的地方顏色平均差不到 1 階（0～255）、位置沒有偏，辨識範本直接共用。單看一張會有格子讀錯，都是攻擊特效蓋住，正式跑會連看好幾張才動作。
 - CPU 約一顆核心的 10%。
+- 輸入房號進房（好友房，房主是模擬器）：從大廳 10 秒進房；已經在房裡會先退出再進，7 秒；房號錯會講清楚，接著打對的 6 秒進房。熱點上用 arp 表找 iPad 只有離線測試。
 - 按 Home 離開遊戲，1 秒內停手；回到遊戲自動繼續。接好線之後，開視窗到連上約 3 秒。
 - 踩過的坑：iPad mini 的面板是橫的，影像要轉 90 度才正，觸控座標卻永遠照直拿的方向；App 狀態通知在離開遊戲後好幾秒還說「執行中」，所以改成每 0.6 秒問一次行程清單的 `foregroundRunning`。
-- 測試 `tests/test_ipad.py` 用假的畫面伺服器，104 項，不用接 iPad。
+- 測試 `tests/test_ipad.py` 用假的畫面伺服器，141 項，不用接 iPad。
 
 ## 重點實測（2026-12）
 - 雷電每次 Android `screencap` 漏約 2.3 MB 記憶體 → 改擷取視窗。

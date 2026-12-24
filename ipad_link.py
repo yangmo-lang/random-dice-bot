@@ -11,6 +11,8 @@ import contextlib
 import json
 import logging
 import os
+import re
+import subprocess
 import sys
 import threading
 
@@ -19,6 +21,7 @@ DISPLAY_SERVICE = "com.apple.coredevice.displayservice"
 MEDIA_IN_USE = 9022         # 相機／麥克風被別的 App 占用
 TRUST_SHOW_AFTER = 2.0      # 配對超過這麼久，八成在等使用者按「信任」
 OPEN_LIMIT = 15.0           # 開通道、叫出遊戲最多等幾秒（正常不到 2 秒），過了就重來
+HOTSPOT_PORT = 62078        # iPad 的 lockdownd
 FRONT_EVERY = 0.3           # 隔幾秒問一次誰在最前面
 BATTERY_EVERY = 30.0        # 隔幾秒讀一次電量
 ALWAYS_FRONT = {"com.apple.InputUI"}        # 鍵盤服務，一直都算前景
@@ -87,22 +90,61 @@ def in_front(procs, game):
     return game in front and not others, others
 
 
-async def over_wifi():
-    """走區網連一台配對過、開了 Wi-Fi 連線的 iPad；找不到就丟例外。
-    先試上次的 IP（0.4 秒）：在 Windows 上用 mDNS 找，常常好幾次才有一次回應（2026-12-24 實測）。"""
-    from pymobiledevice3.exceptions import PyMobileDevice3Exception
-    from pymobiledevice3.lockdown import create_using_mobdev2
+def hotspot_hosts():
+    """arp 表裡接在電腦「行動熱點」上的位址。Windows 的熱點固定是 192.168.137.x；
+    只看這段：那是自己開的熱點，不要去戳別人網路上的裝置。"""
     try:
-        with open(WIFI_FILE, encoding="utf-8") as f:
-            return await asyncio.wait_for(create_using_mobdev2(f.read().strip()), 5)
-    except (OSError, asyncio.TimeoutError, PyMobileDevice3Exception):
-        log.debug("上次的 IP 連不上", exc_info=True)
-    lockdown = await create_using_mobdev2()
+        text = subprocess.run(["arp", "-a"], capture_output=True, text=True, errors="replace", timeout=5,
+                              creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0)).stdout
+    except (OSError, subprocess.SubprocessError):
+        log.debug("arp 跑不起來", exc_info=True)
+        return []
+    found = re.findall(r"^\s*(192\.168\.137\.(\d+))\s+((?:[0-9a-fA-F]{2}-){5}[0-9a-fA-F]{2})\s", text, re.M)
+    return [ip for ip, last, mac in found if last not in ("1", "255") and mac != "00-00-00-00-00-00"]
+
+
+async def port_open(ip):
+    try:
+        _, writer = await asyncio.wait_for(asyncio.open_connection(ip, HOTSPOT_PORT), 1.5)
+    except (OSError, asyncio.TimeoutError):
+        return False
+    writer.close()
+    return True
+
+
+def remember_ip(ip):
     try:
         with open(WIFI_FILE, "w", encoding="utf-8") as f:
-            f.write(lockdown.hostname)
+            f.write(ip)
     except OSError:
         pass
+
+
+async def over_wifi():
+    """走區網連一台配對過、開了 Wi-Fi 連線的 iPad；找不到就丟例外。
+    先試上次的 IP（0.4 秒）：在 Windows 上用 mDNS 找，常常好幾次才有一次回應（2026-12-24 實測）。
+    iPad 連電腦的熱點時每次 IP 都不同，所以接著問 arp 表。"""
+    from pymobiledevice3.exceptions import PyMobileDevice3Exception
+    from pymobiledevice3.lockdown import create_using_mobdev2
+    last = None
+    try:
+        with open(WIFI_FILE, encoding="utf-8") as f:
+            last = f.read().strip()
+        return await asyncio.wait_for(create_using_mobdev2(last), 5)
+    except (OSError, asyncio.TimeoutError, PyMobileDevice3Exception):
+        log.debug("上次的 IP 連不上", exc_info=True)
+    hosts = [ip for ip in await in_thread(hotspot_hosts) if ip != last]
+    for ip, up in zip(hosts, await asyncio.gather(*map(port_open, hosts))):
+        if up:
+            try:
+                lockdown = await asyncio.wait_for(create_using_mobdev2(ip), 5)
+            except (OSError, asyncio.TimeoutError, PyMobileDevice3Exception):
+                log.debug("熱點上的 %s 連不上", ip, exc_info=True)
+                continue
+            remember_ip(ip)
+            return lockdown
+    lockdown = await create_using_mobdev2()
+    remember_ip(lockdown.hostname)
     return lockdown
 
 

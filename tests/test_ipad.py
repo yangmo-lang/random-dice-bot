@@ -32,6 +32,7 @@ sys.path.insert(0, HERE)
 import ipad
 import ipad_link
 import phone
+import room
 
 NO_PSUTIL = sys.modules.get("psutil", 1) is None
 
@@ -726,7 +727,13 @@ def test_wifi(tmp):
             return asyncio.run(go(), loop_factory=asyncio.SelectorEventLoop), buf.getvalue()
         except asyncio.TimeoutError:
             return None, buf.getvalue()
+    hosts, listening = [], set()
+
+    async def port_open(ip):
+        return ip in listening
     old = lockdown.create_using_mobdev2, usbmux.list_devices, ipad_link.WIFI_FILE
+    old_hot = ipad_link.hotspot_hosts, ipad_link.port_open
+    ipad_link.hotspot_hosts, ipad_link.port_open = lambda: list(hosts), port_open
     lockdown.create_using_mobdev2, usbmux.list_devices = connect, devices
     ipad_link.WIFI_FILE = os.path.join(tmp, "wifi.txt")
     try:
@@ -742,11 +749,20 @@ def test_wifi(tmp):
         alive.discard("10.0.0.9")
         got, _ = find()
         check("IP 換了：再用找的", got == ("WIFI", True) and calls == ["10.0.0.9", None, "關"], (got, calls))
+        hosts[:] = ["10.0.0.9", "192.168.137.5", "192.168.137.6", "192.168.137.7"]
+        listening.update(["192.168.137.6", "192.168.137.7"])        # .6 埠開著但不是配對過的 iPad
+        alive.add("192.168.137.7")
+        got, _ = find()
+        check("熱點：上次的 IP 不通就試 arp 表裡埠開著的、記住連上的",
+              got == ("WIFI", True) and calls == ["10.0.0.9", "192.168.137.6", "192.168.137.7", "關"]
+              and open(ipad_link.WIFI_FILE).read() == "192.168.137.7", (got, calls))
+        hosts.clear()
         usb.append(type("Dev", (), {"serial": "USB", "is_usb": True}))
         got, _ = find()
         check("有接線就用線", got == ("USB", False) and not calls, (got, calls))
     finally:
         lockdown.create_using_mobdev2, usbmux.list_devices, ipad_link.WIFI_FILE = old
+        ipad_link.hotspot_hosts, ipad_link.port_open = old_hot
 
 
 def test_session():
@@ -989,6 +1005,352 @@ def test_run(tmp):
     check("專案的 logs/ 沒有新檔", listing(os.path.join(HERE, "logs")) == before)
 
 
+# ---------------------------------------------------------------- 6. 自動進房（畫面都是照座標和顏色畫的假圖）
+def disc(img, x, y, r, color):
+    yy, xx = np.ogrid[:img.shape[0], :img.shape[1]]
+    img[(xx - x) ** 2 + (yy - y) ** 2 <= r * r] = color
+
+
+def patch_at(img, x, y, color, r=8):
+    img[y - r:y + r + 1, x - r:x + r + 1] = color
+
+
+ORANGE = (247, 178, 12)
+DRAWN = {   # 狀態 → (X 圈中心, [(點, 顏色)])
+    "modes": ((527, 103), [((375, 358), (255, 172, 0))]),
+    "pvp": ((475, 63), []),
+    "coop": ((475, 147), []),
+    "host": ((475, 174), []),
+    "wait": ((475, 261), [((195, 593), (231, 234, 240)), ((115, 448), (231, 235, 240))]),
+    "join": ((475, 272), [((195, 593), ORANGE), ((115, 448), (198, 207, 221))]),
+    "friend": ((475, 293), [((85, 575), ORANGE), ((300, 575), ORANGE)]),
+    "result": (None, [((205, 866), (247, 175, 18))]),
+}
+
+
+def draw(state):
+    """540x960 的假畫面。"""
+    img = np.full((960, 540, 3), (30, 25, 60), np.uint8)
+    if state in DRAWN:
+        x, patches = DRAWN[state]
+        if x:
+            disc(img, *x, 8, room.X_RING)
+        for p, color in patches:
+            patch_at(img, *p, color)
+    elif state == "lobby":
+        img[740:790, 40:250] = (235, 145, 51)
+        img[740:790, 300:500] = (91, 147, 198)
+    elif state == "battle":
+        img[795:812, 75:100] = (133, 201, 204)
+    elif state == "black":
+        img[:] = 0
+    elif state == "gray":
+        img[:] = 128
+    return img
+
+
+KEY_X = [25 + 51.3 * i for i in range(12)]
+KEY_Y, OK_AT = 745, (570, 655)
+
+
+def draw_keyboard(img, keys=12, ok=True):
+    """照 iPad mini 6 量到的數字畫在 630x960 上：兩排各 12 鍵（第二排是符號）、字和 ⌫ 圖示會切開白鍵。"""
+    img = img.copy()
+    img[700:] = (200, 203, 212)
+    for top in (726, 770):
+        for x in KEY_X[:keys]:
+            img[top:top + 37, round(x) - 20:round(x) + 21] = 255
+    for x in KEY_X[:min(keys, 11)]:
+        img[739:753, round(x) - 3:round(x) + 4] = 40
+    if keys == 12:
+        img[738:754, round(KEY_X[11]) - 4:round(KEY_X[11]) + 21] = 120
+    if ok:
+        disc(img, *OK_AT, 10, (0, 100, 220))
+    return img
+
+
+def full_screen(state):
+    img = np.full((960, 630, 3), (30, 25, 60), np.uint8)
+    img[:, 45:585] = draw(state)
+    return img
+
+
+def test_screen():
+    want = list(DRAWN) + ["lobby", "battle"]
+    got = [room.screen(draw(s)) for s in want]
+    check("screen：每種畫面都認對、不會互相認錯", got == want, list(zip(want, got)))
+    got = [room.screen(draw(s)) for s in ("black", "gray", "nothing")]
+    check("screen：全黑、全灰、什麼都沒有是 ?", got == ["?"] * 3, got)
+
+
+def test_keyboard():
+    base = full_screen("join")
+    for width in (630, 668):
+        k = width / 630
+        wide = lambda a: np.asarray(__import__("PIL.Image").Image.fromarray(a).resize((width, 960), 0))
+        got = room.keyboard(wide(draw_keyboard(base)))
+        good = got is not None
+        if good:
+            keys, back, ok = got
+            good = (all(abs(keys[d][0] - KEY_X[i] * k) < 2 and abs(keys[d][1] - KEY_Y) <= 3
+                        for i, d in enumerate("1234567890"))
+                    and abs(back[0] - KEY_X[11] * k) < 3 and abs(ok[0] - OK_AT[0] * k) < 3 and abs(ok[1] - OK_AT[1]) < 3)
+        check(f"keyboard {width}x960：鍵、⌫、打勾的位置", good, got)
+        check(f"keyboard {width}x960：少一個鍵、沒有打勾、沒有鍵盤 → None",
+              room.keyboard(wide(draw_keyboard(base, keys=11))) is None
+              and room.keyboard(wide(draw_keyboard(base, ok=False))) is None and room.keyboard(wide(base)) is None)
+
+
+class Clock:
+    def __init__(self):
+        self.now = 1000.0
+
+    def monotonic(self):
+        return self.now
+
+    def sleep(self, s):
+        self.now += s
+
+
+class Pad:
+    """假的 iPad：點對位置才換畫面，畫面沒變就不給新影像。"""
+    game = phone.GAME
+
+    def __init__(self, state, room_number="0900", old="1234"):
+        self.state, self.number, self.text = state, room_number, old
+        self.kb, self.front, self.why, self.sent = False, True, "", None
+        self.taps, self.stuck, self.no_kb, self.after_confirm = [], False, False, "wait"
+        self.on_tap = None
+
+    def stopped(self):
+        return self.why
+
+    def foreground(self):
+        return self.game if self.front else ""
+
+    def size(self):
+        return (630, 960, 630, 960)
+
+    def frame(self, timeout_ms):
+        img = full_screen(self.state)
+        if self.kb:
+            img = draw_keyboard(img)
+        data = np.dstack([img, np.full((960, 630), 255, np.uint8)]).tobytes()
+        if data == self.sent:
+            return None
+        self.sent = data
+        return data
+
+    def tap(self, x, y):
+        self.taps.append((round(x), round(y)))
+        if self.on_tap:
+            self.on_tap()
+        if self.stuck:
+            return True
+
+        def at(px, py, full=False):
+            return abs(x - px - (0 if full else 45)) < 20 and abs(y - py) < 20
+        if self.kb:
+            if at(*OK_AT, full=True):
+                self.kb = False
+            elif at(KEY_X[11], KEY_Y, full=True):
+                self.text = self.text[:-1]
+            else:
+                for i, d in enumerate("1234567890"):
+                    if at(KEY_X[i], KEY_Y, full=True):
+                        self.text += d
+            return True
+        nexts = {"lobby": ((395, 765), "modes"), "modes": ((425, 358), "coop"), "coop": ((160, 805), "friend"),
+                 "friend": ((380, 560), "join"), "pvp": ((475, 63), "lobby"), "result": ((270, 866), "lobby"), "wait": ((475, 261), "join")}
+        if self.state in nexts and at(*nexts[self.state][0]):
+            self.state = nexts[self.state][1]
+        elif self.state == "join" and at(270, 448):
+            self.kb = not self.no_kb
+        elif self.state == "join" and at(270, 593) and self.text == self.number:
+            self.state = self.after_confirm
+        return True
+
+
+def test_join():
+    clock, said = Clock(), []
+    real, room.time = room.time, clock
+
+    def run(pad, number="0900"):
+        said.clear()
+        t = clock.now
+        return room.join(pad, number, said.append), clock.now - t
+    full = lambda x, y: (x + 45, y)
+    key = lambda i: (round(KEY_X[i]), KEY_Y - 2)
+    close = lambda a, b: len(a) == len(b) and all(abs(p[0] - q[0]) <= 2 and abs(p[1] - q[1]) <= 3 for p, q in zip(a, b))
+    try:
+        pad = Pad("lobby")
+        res, _ = run(pad)
+        want = ([full(395, 765), full(425, 358), full(160, 805), full(380, 560), full(270, 448)]
+                + [key(11)] * 8 + [key(9), key(8), key(9), key(9), OK_AT, full(270, 593)])
+        check("join：從大廳一路進房", res == "" and pad.state == "wait", (res, pad.state))
+        check("join：點的順序和座標", close(pad.taps, want), pad.taps)
+        check("join：舊房號刪掉、打出來的字正確", pad.text == "0900", pad.text)
+        check("join：只講開始和成功兩句", said == ["正在進房 0900", "進房了，等房主開始"], said)
+
+        pad = Pad("join", room_number="5555")
+        res, took = run(pad)
+        check("join：房號錯有講清楚", res.startswith("進不去 0900") and pad.state == "join" and took < 30, (res, took))
+        pad = Pad("join")
+        pad.after_confirm = "battle"
+        check("join：確認後房主馬上開打也算進房", run(pad)[0] == "" and pad.state == "battle")
+        pad = Pad("join")
+        pad.no_kb = True
+        res, _ = run(pad)
+        check("join：鍵盤沒跳出來", "鍵盤沒有跳出來" in res and len(pad.taps) == 1, (res, pad.taps))
+
+        for state, word in (("battle", "正在對戰"), ("host", "自己開著房間")):
+            pad = Pad(state)
+            res, _ = run(pad)
+            check(f"join：{state} 不點、直接講", word in res and not pad.taps, (res, pad.taps))
+        pad = Pad("wait")
+        res, _ = run(pad)
+        check("join：在別間房裡先退出、再進新的", res == "" and pad.state == "wait" and pad.text == "0900"
+              and pad.taps[:2] == [full(475, 261), full(270, 448)], (res, pad.taps[:3]))
+
+        pad = Pad("lobby")
+        pad.front = False
+        res, took = run(pad)
+        check("join：不在最前面不點、15 秒後放棄", res == "遊戲不在最前面" and not pad.taps and 15 <= took < 17, (res, took))
+
+        pad = Pad("lobby")
+        pad.on_tap = lambda: setattr(pad, "why", "按了停止")
+        res, _ = run(pad)
+        check("join：按停止會停", res == "按了停止" and len(pad.taps) == 1, (res, pad.taps))
+        pad = Pad("join")
+        pad.on_tap = lambda: len(pad.taps) == 4 and setattr(pad, "why", "按了停止")
+        res, _ = run(pad)
+        check("join：打字打到一半按停止", res == "按了停止" and len(pad.taps) == 4, (res, pad.taps))
+
+        pad = Pad("lobby")
+        pad.stuck = True
+        res, took = run(pad)
+        check("join：點不動會回報、隔 2.5 秒才重點、最多 4 次", res == "卡在大廳，點不動" and len(pad.taps) == 4 and took >= 10,
+              (res, took, len(pad.taps)))
+        for state in ("result", "pvp"):
+            pad = Pad(state)
+            res, _ = run(pad)
+            first = full(270, 866) if state == "result" else full(475, 63)
+            check(f"join：{state} 先回大廳再進房", res == "" and pad.taps[0] == first and pad.taps[1] == full(395, 765),
+                  (res, pad.taps[:3]))
+        pad = Pad("nothing")
+        res, took = run(pad)
+        check("join：認不出的畫面不點、20 秒後放棄", "認不出" in res and not pad.taps and 20 <= took < 23, (res, took))
+    finally:
+        room.time = real
+
+
+def test_join_and_run():
+    did, logs = [], []
+
+    class B:
+        why, joining, fatal = "", False, ""
+
+        def start(self):
+            did.append("start")
+            self.why = ""
+
+        def log(self, text):
+            logs.append(text)
+
+    answer = [""]
+
+    def fake_join(bridge, number, say, limit=90):
+        did.append(("join", number, bridge.joining))
+        return answer[0]
+    old = room.join, ipad.run_script, ipad.STOP_WAIT
+    room.join, ipad.run_script = fake_join, lambda b, deck, dry, d: did.append(("run", deck, b.joining))
+    try:
+        b = B()
+        ipad.join_and_run(b, "0900", "甲", False)
+        check("join_and_run：進房成功才跑腳本", did == ["start", ("join", "0900", True), ("run", "甲", False)], did)
+        did.clear()
+        answer[0] = "房號不對"
+        ipad.join_and_run(b, "0900", "甲", False)
+        check("join_and_run：失敗不跑、有寫原因", did == ["start", ("join", "0900", True)] and logs == ["沒有進房：房號不對"]
+              and not b.joining, (did, logs))
+        answer[0] = ""
+
+        def old_script():
+            until(lambda: b.why)
+            did.append("舊的停了：" + b.why)
+        did.clear()
+        t = threading.Thread(target=old_script)
+        t.start()
+        ipad.join_and_run(b, "1", "甲", False, before=t)
+        check("join_and_run：舊的先停才進房", did[:3] == ["舊的停了：換房間", "start", ("join", "1", True)], did)
+
+        did.clear()
+        b.why, answer[0] = "", room.IN_BATTLE
+        t = threading.Thread(target=old_script)
+        t.start()
+        ipad.join_and_run(b, "1", "甲", False, before=t)
+        check("join_and_run：對戰中誤按，接著打原本那場", did[-1] == ("run", "甲", False), did)
+        did.clear()
+        ipad.join_and_run(b, "1", "甲", False)
+        check("join_and_run：本來沒在跑，對戰中就不進也不跑", did == ["start", ("join", "1", True)], did)
+        answer[0] = ""
+
+        did.clear()
+        b.why = ""
+
+        def pressed_stop():
+            until(lambda: b.why)
+            b.why = "按了停止"
+        t = threading.Thread(target=pressed_stop)
+        t.start()
+        ipad.join_and_run(b, "1", "甲", False, before=t)
+        check("join_and_run：等舊的停時按停止就不進房", did == [] and not b.joining, did)
+
+        ipad.STOP_WAIT = 0.1
+        hold = threading.Event()
+        t = threading.Thread(target=hold.wait)
+        t.start()
+        logs.clear()
+        ipad.join_and_run(b, "1", "甲", False, before=t)
+        hold.set()
+        t.join()
+        check("join_and_run：舊的停不下來就不做", did == [] and logs == ["上一支腳本停不下來"] and not b.joining, (did, logs))
+    finally:
+        room.join, ipad.run_script, ipad.STOP_WAIT = old
+
+    c = ipad.can_join
+    check("按鈕：連好、有房號、沒在進房才能按", c(True, "1", False, True) and not any(
+        (c(False, "1", False, True), c(True, "", False, True), c(True, "1", True, True), c(True, "1", False, False))))
+    check("房號：只收 1～8 個數字", [ipad.valid_room(s) for s in ("0900", "12345678", "123456789", "9a", "９", "")]
+          == [True, True, False, False, False, False])
+
+
+def test_hotspot():
+    english = ("\nInterface: 192.168.137.1 --- 0x12\n  Internet Address      Physical Address      Type\n"
+               "  192.168.137.23        aa-bb-cc-dd-ee-01     dynamic\n  192.168.137.1         aa-bb-cc-dd-ee-02     static\n"
+               "  192.168.137.40        00-00-00-00-00-00     invalid\n  192.168.137.255       ff-ff-ff-ff-ff-ff     static\n"
+               "\nInterface: 10.0.0.5 --- 0x3\n  10.0.0.1              aa-bb-cc-dd-ee-03     dynamic\n")
+    chinese = ("\n介面: 192.168.137.1 --- 0x12\n  網際網路網址          實體位址               類型\n"
+               "  192.168.137.7         AA-BB-CC-DD-EE-04     動態\n  192.168.137.200       aa-bb-cc-dd-ee-05     動態\n"
+               "  224.0.0.22            01-00-5e-00-00-16     靜態\n")
+    seen = []
+    real = subprocess.run
+    try:
+        for name, text, want in (("英文", english, ["192.168.137.23"]), ("中文", chinese, ["192.168.137.7", "192.168.137.200"])):
+            subprocess.run = lambda args, **k: seen.append((args, k)) or subprocess.CompletedProcess(args, 0, text, "")
+            got = ipad_link.hotspot_hosts()
+            check(f"hotspot_hosts：{name} arp -a", got == want, got)
+        check("hotspot_hosts：arp 有時間上限、解不開的字不丟例外",
+              seen[0][0] == ["arp", "-a"] and seen[0][1]["timeout"] == 5 and seen[0][1]["errors"] == "replace", seen[0])
+
+        def broken(*a, **k):
+            raise subprocess.TimeoutExpired("arp", 5)
+        subprocess.run, ipad_link.log.disabled = broken, True
+        check("hotspot_hosts：arp 跑不起來回空的", ipad_link.hotspot_hosts() == [])
+    finally:
+        subprocess.run, ipad_link.log.disabled = real, False
+
+
 def main():
     if os.name == "nt":         # 電腦上另有實驗在跑
         import ctypes
@@ -1012,6 +1374,11 @@ def main():
         test_download()
         test_battery()
         test_wifi(tmp)
+        test_hotspot()
+        test_screen()
+        test_keyboard()
+        test_join()
+        test_join_and_run()
         test_session()
         test_link(tmp)
         test_run(tmp)
