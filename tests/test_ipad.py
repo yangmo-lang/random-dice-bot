@@ -503,6 +503,7 @@ def test_bridge(tmp):
     s = Scene(416, 592, (410, 590), 90)
     bridge = ipad.Bridge.__new__(ipad.Bridge)
     bridge.game, bridge.front, bridge.was_front, bridge.panel = phone.GAME, True, False, 0
+    bridge.taps, bridge.stuck_ok = ipad.collections.deque(), 0.0
     bridge.stream, bridge.touch = s.stream, ipad.Touch(s.fake.port, "pw")
     try:
         up = quadrants(590, 410)
@@ -737,8 +738,9 @@ def test_session():
         setattr(ipad_link, k, v)
     out = ipad_link.Out(io.StringIO())
 
-    def run():
+    def run(checked=False):
         did.clear()
+        out.checked = checked
         try:
             asyncio.run(ipad_link.session(out, 1, "pw", "g", None), loop_factory=asyncio.SelectorEventLoop)
         except (ipad_link.Fatal, asyncio.TimeoutError) as e:
@@ -750,6 +752,8 @@ def test_session():
         run()
         check("重連、使用者在用別的 App：不叫遊戲，先清掉上次殘留的連線",
               [x for x in did if x != "看"] == ["找", "查", "下載", "開", "清", "問", "播", "關"], did)
+        run(checked=True)
+        check("上一輪有連上：不用再查一次 iPad", [x for x in did if x != "看"] == ["找", "開", "清", "問", "播", "關"] and out.checked, did)
         ipad_link.is_front = rec("問", True)
         run()
         check("重連、遊戲還在最前面：跟第一次一樣叫一次", [x for x in did if x != "看"][4:7] == ["清", "問", "叫"], did)
@@ -763,7 +767,8 @@ def test_session():
         check("怎麼掛都沒有：說清楚、不要一直試", run() == "Fatal" and "播" not in did, did)
         Tunnel.hang = True
         t = time.monotonic()
-        check("開通道卡住：時間到就放棄，外面會重來", run() == "TimeoutError" and time.monotonic() - t < 3, did)
+        check("開通道卡住：時間到就放棄，外面會重來；下一輪要重查",
+              run(checked=True) == "TimeoutError" and time.monotonic() - t < 3 and not out.checked, did)
     finally:
         userspace_tunnel.UserspaceRsdTunnel = real
         for k, v in old.items():

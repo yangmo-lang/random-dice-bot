@@ -50,6 +50,7 @@ class Out:
         self.last_step = None
         self.serving = False        # 畫面伺服器開著：停止時要讓它自己收尾
         self.bring = True           # 要不要把遊戲叫到最前面：只有第一次連上要
+        self.checked = False        # 上一輪有連上：斷線重連不用再查配對、版本、開發者模式
 
     def send(self, **msg):
         try:
@@ -361,8 +362,10 @@ async def tunnel(udid, wifi):
 async def session(out, port, password, game, stop):
     """從找裝置到斷線的一輪。"""
     udid, wifi = await find_device(out)
-    await asyncio.wait_for(check_device(out, udid, wifi), 90 if not wifi else OPEN_LIMIT)       # 接線時要等使用者按「信任」
-    await download_image(out)
+    if not out.checked:
+        await asyncio.wait_for(check_device(out, udid, wifi), 90 if not wifi else OPEN_LIMIT)       # 接線時要等使用者按「信任」
+        await download_image(out)
+    out.checked = False         # 這輪沒連上的話，下一輪就重查
     tries = 0
     while True:
         async with tunnel(udid, wifi) as rsd:
@@ -380,7 +383,7 @@ async def session(out, port, password, game, stop):
                 out.step("正在打開遊戲")
             if out.bring or await asyncio.wait_for(is_front(rsd, game), OPEN_LIMIT):
                 await asyncio.wait_for(launch(rsd, game), OPEN_LIMIT)
-            out.bring = False
+            out.bring, out.checked = False, True
             watcher = asyncio.ensure_future(watch_front(out, rsd, game))
             try:
                 await serve(out, rsd, port, password, stop)
@@ -453,7 +456,7 @@ def watch_stdin(loop, stop):
 
 async def main(args, password):
     out, stop = Out(), asyncio.Event()
-    out.bring = not args.no_launch
+    out.bring, out.checked = not args.no_launch, args.no_launch
     threading.Thread(target=watch_stdin, args=(asyncio.get_running_loop(), stop), daemon=True).start()
     return await supervise(out, stop, lambda: run_forever(out, args.port, password, args.game, stop))
 

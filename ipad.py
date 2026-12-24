@@ -34,7 +34,11 @@ sys.modules["psutil"] = None     # 主程式有它就會去調雷電的優先權
 HERE = os.path.dirname(os.path.abspath(__file__))
 NOWIN = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 ABOVE = getattr(subprocess, "ABOVE_NORMAL_PRIORITY_CLASS", 0)       # 收畫面太慢會掉封包
-RESTART_WAIT = 3.0          # 連線程式死掉後幾秒重開
+RESTART_WAIT = 3.0          # 連線程式還沒連上就死掉，幾秒後重開
+RESTART_FAST = 0.3          # 連上過才死的（斷線）：馬上重開
+OFFLINE_WAIT = 3.0          # 伺服器說 iPad 沒聲音了（它自己已經等了 5 秒），再等這麼久還沒回來就重開連線
+STUCK_TAPS, STUCK_SECS = 40, 15.0       # 同一點這麼多秒內點這麼多下 = 按鈕沒反應。72 份紀錄裡正常最多 30 下，壞掉那次 52 下
+STUCK_AGAIN = 120.0         # 為了按鈕沒反應重開連線，最少隔幾秒
 CLOSE_WAIT = 12.0           # 停連線程式最多等幾秒：它要讓 iPad 結束「被錄影中」
 PLI_AFTER = 5.0             # 解碼壞掉這麼久還沒有關鍵影格，就跟伺服器要一張
 BLIND_AFTER = 1.0           # 解碼壞掉這麼久就先暫停：手上的圖已經舊了，不能照著點
@@ -131,8 +135,8 @@ def _auth(password):
 class Stream:
     """一條執行緒收 /stream.bin、每張都解碼；frame() 被叫時才把最新一張換成 W×H 的 RGBA。"""
 
-    def __init__(self, port, password, on_connect=None):
-        self.port, self.password, self.on_connect = port, password, on_connect
+    def __init__(self, port, password, on_connect=None, on_dead=None):
+        self.port, self.password, self.on_connect, self.on_dead = port, password, on_connect, on_dead
         self.cond = threading.Condition()
         self.closed = threading.Event()
         self.connected, self.online, self.error = False, True, ""
@@ -255,6 +259,10 @@ class Stream:
             with self.cond:
                 self.online = bool(json.loads(data)["online"])
                 self.cond.notify_all()
+            if not self.online and self.on_dead:
+                timer = threading.Timer(OFFLINE_WAIT, self._dead)
+                timer.daemon = True
+                timer.start()
         elif kind in (0, 1, 2):
             if kind == 2:
                 self._dec = None
@@ -278,6 +286,10 @@ class Stream:
                     self.latest = frames[-1]
                     self.seq += 1
                     self.cond.notify_all()
+
+    def _dead(self):
+        if not self.online and not self.closed.is_set():
+            self.on_dead()
 
     def _wait_key(self):
         if not self._waiting:
@@ -455,7 +467,7 @@ class Link:
         mode = "wb"
         while not self.stopping.is_set():
             port, password = free_port(), secrets.token_urlsafe(16)
-            fatal = False
+            fatal = ready = False
             try:
                 with open(self.log_path, mode) as err, self.lock:
                     if self.stopping.is_set():
@@ -469,7 +481,8 @@ class Link:
                     try:
                         msg = json.loads(line.decode("utf-8"))
                         fatal = fatal or msg["t"] == "error"
-                        self.opened = self.opened or msg["t"] == "ready"
+                        ready = ready or msg["t"] == "ready"
+                        self.opened = self.opened or ready
                     except (ValueError, KeyError, TypeError):
                         continue
                     self.on_message(msg, port, password)
@@ -480,8 +493,25 @@ class Link:
             self.on_message({"t": "down"}, port, password)
             if fatal or self.stopping.is_set():
                 return
-            self.on_message({"t": "step", "text": "連線程式停了，3 秒後重開"}, port, password)
-            self.stopping.wait(RESTART_WAIT)
+            self.on_message({"t": "step", "text": "連線斷了，重新連線中" if ready else "連線程式停了，3 秒後重開"}, port, password)
+            self.stopping.wait(RESTART_FAST if ready else RESTART_WAIT)
+
+    def restart(self, hard=False):
+        """收掉現在這支，_run 會馬上重開。hard：iPad 已經沒聲音，讓它自己收尾會卡十幾秒，直接砍。"""
+        with self.lock:
+            proc = self.proc
+        if proc is None or proc.poll() is not None or self.stopping.is_set():
+            return
+        try:
+            proc.stdin.close()
+        except OSError:
+            pass
+        if hard:
+            proc.kill()
+            return
+        timer = threading.Timer(CLOSE_WAIT, proc.kill)      # 已經結束的話 kill 沒有作用
+        timer.daemon = True
+        timer.start()
 
     def close(self):
         """關 stdin 讓它自己收尾；等太久才砍（只砍自己開的這支）。"""
@@ -513,6 +543,7 @@ class Bridge:
         self.stream = self.touch = None
         self.lock = threading.Lock()
         self.was_front = False
+        self.taps, self.stuck_ok = collections.deque(), 0.0
         self.echo = echo
         logs = os.path.join(data_dir, "logs")
         os.makedirs(logs, exist_ok=True)
@@ -530,7 +561,7 @@ class Bridge:
                     self._drop()
                     if not self.link_closing():
                         self.touch = Touch(port, password)
-                        self.stream = Stream(port, password, self.touch.warm)
+                        self.stream = Stream(port, password, self.touch.warm, self._dead)
             self.step = "iPad 畫面連線中"
         elif kind == "panel":
             self.panel = msg.get("rot", 0)
@@ -543,6 +574,24 @@ class Bridge:
             self.front = False
             with self.lock:
                 self._drop()
+
+    def _dead(self):
+        self.log("iPad 沒有回應，重新連線")
+        self.link.restart(hard=True)
+
+    def _stuck(self, x, y):
+        """按鈕沒反應：同一點一直點。有一次斷線接回來後拖曳有效、按鈕全部沒反應，SP 堆了 50 秒，
+        重開連線就好（2026-12-24），所以這裡自己重開。"""
+        now = time.monotonic()
+        self.taps.append((now, x, y))
+        while self.taps[0][0] < now - STUCK_SECS:
+            self.taps.popleft()
+        if now < self.stuck_ok or sum(abs(a - x) < 4 and abs(b - y) < 4 for _, a, b in self.taps) < STUCK_TAPS:
+            return
+        self.taps.clear()
+        self.stuck_ok = now + STUCK_AGAIN
+        self.log("按鈕好像沒反應，重新連線")
+        self.link.restart()
 
     def link_closing(self):
         link = getattr(self, "link", None)
@@ -619,7 +668,9 @@ class Bridge:
         stream, touch = self.stream, self.touch         # 連線執行緒隨時可能換掉
         if stream is None or touch is None or self.foreground() != self.game:
             return False
-        return touch.tap(self._device_point(stream, x, y))
+        ok = touch.tap(self._device_point(stream, x, y))
+        self._stuck(x, y)
+        return ok
 
     def swipe(self, x1, y1, x2, y2, ms):
         stream, touch = self.stream, self.touch
