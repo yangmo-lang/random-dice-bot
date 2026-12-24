@@ -268,7 +268,7 @@ ERRORS = [0]             # 出錯重來的次數（__main__ 會加）
 
 BOT_PRIORITY = True      # bot 自己：高於標準優先權＋Windows 效率模式。一輪只算十幾毫秒，整場約占一顆核心的 5%，搶不到別人的 CPU；
                          # 以前是低於標準，電腦滿載時最久停過 10.7 秒沒動作，怪就漏了（2026-12-23 第 66 回合）
-STALL_LOG = 2.0          # 對戰中兩輪之間隔超過幾秒就記一行
+STALL_LOG = IDLE_MAX + 0.5  # 對戰中兩輪之間隔超過幾秒就記一行；閒著時本來就隔 IDLE_MAX 秒，不能算停頓
 LD_LOW_PRIORITY = False  # 不降級雷電核心優先權：避免雙開或高負載時 Android 網路心跳逾時斷線
 LD_AFFINITY = None       # 絕不強制綁核（Intel 混合架構對 VirtualBox Ring-0 VT-x 硬鎖 E-core 易造成整機死當與 VM 當機）
 

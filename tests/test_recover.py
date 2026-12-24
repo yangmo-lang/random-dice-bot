@@ -1012,9 +1012,9 @@ def t_loop_gap():
     import bot as B
     g, out = B.LoopGap(), io.StringIO()
     with contextlib.redirect_stdout(out):
-        for t, battle in ((0, False), (60, True), (60.5, True), (62.4, True), (73.1, True), (73.2, False), (200, False), (260, True), (260.4, True)):
+        for t, battle in ((0, False), (60, True), (60.5, True), (62.55, True), (73.25, True), (73.35, False), (200, False), (260, True), (260.4, True)):
             g.tick(t, battle)
-    check("對戰中停 10.7 秒記一次；大廳的空檔、1.9 秒內不算", g.n == 1 and abs(g.worst - 10.7) < 1e-6 and out.getvalue().count("停頓") == 1)
+    check("對戰中停 10.7 秒記一次；大廳的空檔、閒著時隔的 2 秒不算", g.n == 1 and abs(g.worst - 10.7) < 1e-6 and out.getvalue().count("停頓") == 1)
 
 
 if __name__ == "__main__":
