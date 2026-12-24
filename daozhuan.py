@@ -274,8 +274,11 @@ def _level_feat(img, x, dy=0, dx=0):
     return (a / (np.sqrt((a * a).sum()) + 1e-6)).ravel()
 
 
-def read_levels(img, dice):
-    """讀底部升級鈕的等級：{骰子種類: 1–5}（5 = MAX），認不出的不放。
+_LEVEL_LAST = {}                    # 第幾顆鈕 → (那塊畫面, 等級或 None)：鈕沒變就不用重比
+
+
+def read_levels(img, dice, only=None):
+    """讀底部升級鈕的等級：{骰子種類: 1–5}（5 = MAX），認不出的不放。only = 只讀這幾種。
     比「LV.N」最後一個字，先減平均再比 → SP 不夠、鈕變暗也讀得到。倒數秒數要靠時光等級算，自己數點了幾次會因為沒點成而數錯。"""
     if not _LEVEL_T:
         p = os.path.join(B.BOSS_DIR, "level_labels.npy")
@@ -284,11 +287,21 @@ def read_levels(img, dice):
     if t is None:
         return out
     for k, name in enumerate(dice):
+        if only is not None and name not in only:
+            continue
         x = c.UPGRADE_X[k]
+        px = np.asarray(img)[874:897, x + 2:x + 21, :3]
+        last = _LEVEL_LAST.get(k)
+        if last is not None and np.array_equal(px, last[0]):
+            if last[1]:
+                out[name] = last[1]
+            continue
+        lv = None
         s = np.max([t @ _level_feat(img, x, dy, dx) for dy in (-1, 0, 1) for dx in (-1, 0, 1)], axis=0)
         o = np.argsort(-s)
         if s[o[0]] >= LEVEL_MIN and s[o[0]] - s[o[1]] >= LEVEL_LEAD:
-            out[name] = int(o[0]) + 1
+            lv = out[name] = int(o[0]) + 1
+        _LEVEL_LAST[k] = (px.copy(), lv)
     return out
 
 
@@ -1245,8 +1258,10 @@ class RecallClock:
 class ShotLedger:
     """記錄每發暗殺 (目的格, 時間)。pending() 算飛行中（SHOT_FLY 秒內、還沒看到升點）每格的發數。
     observe() 看目的格有沒有升點：有升 → 命中；過了 JUDGE 秒還是同一顆、點數沒變 → 落空；
-    那格中途換了一顆、或一直讀不清楚 → 不算。樣本夠多且命中率過低 = 看起來沒有特性。"""
-    FLY_MIN, JUDGE = 0.7, 3.5    # 出手後最快幾秒升點；最慢幾秒內一定讀得到（飛行 ≤1.7 秒＋盤面讀穩 ≤1 秒＋餘裕）
+    那格中途換了一顆、或到 GIVE_UP 秒都讀不清楚 → 不算。樣本夠多且命中率過低 = 看起來沒有特性。
+    準星和升點特效會蓋住那格約 2 秒：落空一定要在 SEEN_MIN 秒之後真的又讀到舊點數才算。"""
+    FLY_MIN, JUDGE, SEEN_MIN, GIVE_UP = 0.7, 3.5, 2.5, 5.5    # 出手後最快幾秒升點；幾秒後才判斷；幾秒後讀到的才能證明沒升；幾秒後放棄
+    BACK_RATE = 0.5              # 改用無特性打法以後，命中率到這個 = 其實有特性（隨機落點只有約 1/15）
 
     def __init__(self, cfg):
         self.cfg = cfg
@@ -1254,6 +1269,7 @@ class ShotLedger:
         self.known = {}          # 格 → (種類, 點數, 最後讀穩的時間)；這次沒讀穩就沿用上次的，升點那幾張剛好讀不清楚才不會漏算
         self.hits = 0
         self.misses = 0
+        self.base = (0, 0)       # 上次改打法時的 (命中, 落空)：判斷有沒有特性只看之後的
 
     def add(self, dst, n, now):
         for _ in range(n):
@@ -1295,15 +1311,30 @@ class ShotLedger:
         for s in self.shots:
             if s["done"] or s["void"] or now - s["t"] < self.JUDGE:
                 continue
-            s["done"] = True
             _, p, seen = self.known[s["dst"]]
-            if p < PIP_MAX and seen - s["t"] >= self.cfg.SHOT_FLY:      # 已經 7 點的打了也不會升，不算落空
-                self.misses += 1
+            if seen - s["t"] >= self.SEEN_MIN:
+                s["done"] = True
+                self.misses += p < PIP_MAX                              # 已經 7 點的打了也不會升，不算落空
+            elif now - s["t"] >= self.GIVE_UP:
+                s["done"] = True
         self.shots = [s for s in self.shots if now - s["t"] < 6.0]
 
+    def _since(self):
+        """上次改打法以後的 (命中, 有效樣本)。"""
+        h, m = self.hits - self.base[0], self.misses - self.base[1]
+        return h, h + m
+
     def trait_ok(self):
-        n = self.hits + self.misses
-        return not (n >= self.cfg.TRAIT_MIN_SAMPLES and self.hits / n < self.cfg.TRAIT_MIN_RATE)
+        h, n = self._since()
+        return not (n >= self.cfg.TRAIT_MIN_SAMPLES and h / n < self.cfg.TRAIT_MIN_RATE)
+
+    def trait_back(self):
+        """改用無特性打法以後，還是幾乎都打中目的格 → 其實有特性。"""
+        h, n = self._since()
+        return n >= self.cfg.TRAIT_MIN_SAMPLES and h / n >= self.BACK_RATE
+
+    def rebase(self):
+        self.base = (self.hits, self.misses)
 
 
 # ============================================================ 隊友盤面讀穩、該不該停手 ============================================================
@@ -1847,16 +1878,23 @@ class Brain:
             self.pend.clear()       # 召回會把合掉的骰子還原：不能當成「拖了沒反應」去封鎖配對、扣回發數
         self._check_pending(now, board, fresh)
         if partner is not None:
-            ps = {i: d[:2] for i, d in partner.items() if d[0] not in ("empty", "unknown", "blocked")
+            pf = {i for i, d in partner.items() if d[0] != "unknown"} if partner_fresh is None else partner_fresh
+            # 只給這張真的讀到的格：沿用的舊讀數會讓「被特效蓋住、其實打中」的算成落空（2026-12-24 四場因此誤判沒有特性）
+            ps = {i: d[:2] for i, d in partner.items() if i in pf and d[0] not in ("empty", "unknown", "blocked")
                   and (partner_stable is None or i in partner_stable)}
             self.ledger.observe(now, ps)
-            pf = {i for i, d in partner.items() if d[0] != "unknown"} if partner_fresh is None else partner_fresh
             if pf or not self.watch.board:
                 self.watch.feed(now, partner, pf, self.layout if self.layout_on else None)
             if self.trait and not self.ledger.trait_ok():
                 self.trait = False
-                self.log(f"警告：看起來沒有特性（{self.ledger.hits + self.ledger.misses} 發有效樣本、命中 "
-                         f"{self.ledger.hits}），改用無特性打法")
+                h_, n_ = self.ledger._since()
+                self.ledger.rebase()
+                self.log(f"警告：看起來沒有特性（{n_} 發有效樣本、命中 {h_}），改用無特性打法")
+            elif cfg.TRAIT and not self.trait and self.ledger.trait_back():
+                self.trait = True
+                h_, n_ = self.ledger._since()
+                self.ledger.rebase()
+                self.log(f"其實有特性（{n_} 發有效樣本、命中 {h_}），改回有特性打法")
         if state in ("recall", "silence"):
             return acts
         # ---- 隊友需求與每格價值 ----
@@ -2643,7 +2681,7 @@ def main(argv=None):
         sp, cost = (spread.read_sp(img), spread.read_cost(img)) if brain.sword else (None, None)      # 只有殺金劍的存錢用得到
         acts = brain.step(now, board, fresh, stable, ready, partner, can_summon, anim, up_ok=up_ok, sp=sp, cost=cost,
                           partner_stable=p_stable, can_decompose=can_decomp,
-                          charge=read_charges(img, B.DICE.index("timewinder")), levels=read_levels(img, B.DICE), partner_fresh=p_new)
+                          charge=read_charges(img, B.DICE.index("timewinder")), levels=read_levels(img, B.DICE, cfg.UPGRADE), partner_fresh=p_new)
         if brain.clock.state in ("recall", "silence"):
             seen.clear()            # 召回後盤面整個換掉：舊讀數作廢
             stable.clear()

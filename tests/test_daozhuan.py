@@ -487,6 +487,27 @@ check("那格換了一顆骰子：不算", shot([b4] * 4 + [("warp", 5)] * 10) =
 check("一直讀不清楚：不算", shot([b4] + [None] * 14) == (0, 0))
 check("本來就 7 點：不算落空", shot([("boulder", 7)] * 14, first=("boulder", 7)) == (0, 0))
 led = D.ShotLedger(CFG)
+led.hits, led.misses = 0, 8
+bad_ = not led.trait_ok()
+led.rebase()
+led.hits += 3
+led.misses += 1
+few_ = led.trait_back()
+led.hits += 4
+check("誤判沒有特性以後：之後 8 發打中 7 發 → 其實有特性（樣本不到 8 發不改）", bad_ and led.trait_ok() and not few_ and led.trait_back())
+b_ = D.Brain(CFG, 0.0, layout=LAY)
+P4 = {i: (LAY[i], 4, None) for i in range(15)}
+P6 = {i: (LAY[i], 6 if i in (1, 3) else 4, None) for i in range(15)}
+for k_ in range(20):                             # 0.6–2.9 秒被準星蓋住：第 1、3 格沿用舊讀數（不在 partner_fresh），之後讀到升 2 點
+    t_ = 100.0 + 0.3 * k_
+    if k_ == 2:
+        b_.ledger.add(1, 2, t_)
+        b_.ledger.add(3, 2, t_)
+    hid = 3 <= k_ <= 13
+    b_.step(t_, bd(". . . . . | . . . . . | . . . . ."), set(range(15)), {}, set(), P6 if k_ > 13 else P4, False, False,
+            partner_stable=set(range(15)), partner_fresh=set(range(15)) - ({1, 3} if hid else set()))
+check("被準星蓋住 3 秒多才讀到升點：4 發都算命中，沿用的舊讀數不算落空（2026-12-24 誤判的原因）", (b_.ledger.hits, b_.ledger.misses) == (4, 0))
+led = D.ShotLedger(CFG)
 led.hits, led.misses = 1, 6
 check("樣本不到 8 發不下判斷", led.trait_ok())
 

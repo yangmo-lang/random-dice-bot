@@ -380,7 +380,10 @@ class _WinCap:
             img = np.asarray(im.resize((540, 960), SCALE_METHOD))
             STATS["scaled"] += 1
             return img
-        return raw[:, :, 2::-1].copy()   # BGRA → RGB
+        img = np.empty((h, w, 3), np.uint8)   # BGRA → RGB：一次搬一個顏色，比 raw[:, :, 2::-1].copy() 快一倍
+        for k in range(3):
+            img[:, :, k] = raw[:, :, 2 - k]
+        return img
 
 
 _WIN = None
