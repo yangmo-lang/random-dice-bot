@@ -618,6 +618,44 @@ class CoopSim:
         return out
 
 
+STUCK_T = 540.0
+
+
+class StuckSim(CoopSim):
+    """中途卡住（2026-12-23 實戰第 9 分鐘）：隊友 15 格都就位、多數 7 點只差 6–12 點；自己召喚過 89 顆（下一顆 900）、
+    收入約每秒 50，盤面 10–12 顆點數參差的骰子。時間從 STUCK_T 起算。"""
+
+    def __init__(self, seed=1, income_scale=0.65, **kw):
+        super().__init__(seed=seed, income_scale=income_scale, **kw)
+        r = random.Random(seed * 131 + 7)
+        self.heap = []
+        self.t = STUCK_T
+        self.placed, self.p_wrong, self.p_pip = [True] * 15, [None] * 15, [7] * 15
+        left = r.randint(6, 12)
+        while left > 0:
+            i = r.randrange(15)
+            if self.p_pip[i] > 2:
+                n = min(left, r.randint(1, 3), self.p_pip[i] - 2)
+                self.p_pip[i] -= n
+                left -= n
+        self.n_summon = 89
+        self.sp = r.uniform(0, 900)
+        self.levels["timewinder"], self.levels["echo"] = 3, 5
+        self.charges, self.cd_left = float(r.randint(0, 1)), r.uniform(10, 100)
+        for i in r.sample(range(15), r.randint(10, 12)):
+            k = r.choice(KINDS)
+            self.own[i] = [k, r.choices((1, 2, 3, 4, 5, 6), (30, 26, 18, 13, 8, 5))[0], STUCK_T, STUCK_T]
+
+
+def run_stuck(brain_factory, sim, limit=900.0, noise=True, log=None, give_info=True):
+    """從卡住的盤面跑到隊友全 7。回傳 (幾秒, brain)；limit 秒還沒全 7 回 limit。"""
+    brain = brain_factory(sim)
+    for _ in coop_steps(brain, sim, STUCK_T + limit, noise, log, give_info):
+        if sim.need() == 0:
+            return sim.t - STUCK_T, brain
+    return limit, brain
+
+
 class SwordSim(CoopSim):
     """隊友是聖劍牌組（月劍魂、月劍扭）。聖劍每次出現、被打中都重抽，GOLD_P 變金劍；7 點的打中點數不變、一樣重抽。
     打中後 BLIND 秒那格看不清楚；聖劍攻擊時會蓋住自己，每張有 HIDE 的機率看不清楚（5 分鐘實錄 28%）。"""
@@ -672,6 +710,126 @@ class SwordSim(CoopSim):
                 hide = self.t - self.hit_t[i] < self.BLIND or self.vrng.random() < self.HIDE
                 out[i] = ("unknown", 0, None) if hide else (d[0], d[1], "gold" if self.p_gold[i] and self.placed[i] else "blue")
         return out
+
+
+# ---- 有 boss 傷害的聖劍模擬 ----
+WAVE_SEC = 19.5
+BOSS_CYCLE = ("snake", "silence", "knight", "magician", "leon", "1x10", "slime", "gravitor", "basilisk")   # boss圖鑑.md 實測的固定輪替
+BOSS_LATE_T = 880.0         # 晚開局：第 46 回合
+
+
+def boss_of_wave(wave):
+    """這一回合的第一隻 boss；不是 boss 回合回 None。第 5–45 回合每 5 回合，之後每 2 回合（47、49…）。"""
+    if wave <= 45:
+        n = wave // 5 if wave % 5 == 0 else 0
+    else:
+        n = 9 + (wave - 45) // 2 if (wave - 45) % 2 == 0 else 0
+    return BOSS_CYCLE[(n - 1) % 9] if n else None
+
+
+class BossSwordSim(SwordSim):
+    """SwordSim 加上 boss 打掉骰子。casts=每隻 boss 放幾次招（0 = 沒有 boss 傷害）；partner=隊友盤面也受影響；
+    late=晚開局（第 46 回合、隊友 15 格全 7、聖劍顏色隨機、我方召喚過 120–150 顆）。
+    以下都是假設（沒有實測）：放招時間（出場後 3 秒起、每 6 秒一次，且 boss 一定活到放完）、重力合成的結果、
+    隊友骰子被隕石打掉後 10–30 秒以 1 點放回、雷歐讓聖劍降點時金／藍不變、只算第一隻 boss（45 回合後的第二隻「+?」不算）、
+    boss 掉的 SP 不另外算、蛇／沉默／1x10／史萊姆／巴西利斯克當成不影響骰子。"""
+    CAST_FIRST, CAST_GAP = 3.0, 6.0
+
+    def __init__(self, seed=1, layout=(), casts=1, partner=False, late=False, income_scale=None, **kw):
+        if income_scale is None:
+            income_scale = 0.65 if late else 1.0                       # 晚開局跟 StuckSim 一樣：每秒約 50
+        super().__init__(seed=seed, layout=layout, start7=late, income_scale=income_scale, **kw)
+        self.casts, self.hit_partner = casts, partner
+        self.brng = random.Random(seed + 9000)
+        self.queue = []                      # (時間, 序號, 種類, 參數)：boss 放招、隊友骰子放回
+        self._bseq = 0
+        if late:
+            r = random.Random(seed * 131 + 11)
+            self.t = BOSS_LATE_T
+            self.n_summon = r.randint(120, 150)
+            self.sp = r.uniform(0, 600)
+            self.levels["timewinder"], self.levels["echo"] = 3, 4
+            self.charges, self.cd_left = float(r.randint(0, 1)), r.uniform(10, 100)
+            for i in r.sample(range(15), r.randint(10, 14)):
+                k = r.choice(KINDS)
+                self.own[i] = [k, r.choices((1, 2, 3, 4, 5), (34, 28, 20, 12, 6))[0], self.t, self.t]
+        self.t_start = self.t
+        self.next_wave = int(self.t // WAVE_SEC) + 2          # 下一個還沒開始的回合
+        self.dice_int = self.dice_span = 0.0
+        self.open_hits = []                                   # (被打的時間, 被打前幾顆)
+        self.recover = []                                     # 補回原本顆數花了幾秒
+        self.n_hits = self.lost_dice = 0
+
+    def n_own(self):
+        return sum(d is not None for d in self.own.values())
+
+    def _q(self, t, kind, arg=None):
+        self._bseq += 1
+        heapq.heappush(self.queue, (t, self._bseq, kind, arg))
+
+    def _tick(self, dt):
+        super()._tick(dt)
+        while (self.next_wave - 1) * WAVE_SEC <= self.t:
+            kind = boss_of_wave(self.next_wave)
+            if kind:
+                for k in range(self.casts):
+                    self._q((self.next_wave - 1) * WAVE_SEC + self.CAST_FIRST + k * self.CAST_GAP, kind)
+            self.next_wave += 1
+        while self.queue and self.queue[0][0] <= self.t:
+            _, _, kind, arg = heapq.heappop(self.queue)
+            if kind == "back":
+                self.placed[arg], self.p_pip[arg] = True, 1
+                self.p_gold[arg] = self.brng.random() < self.GOLD_P
+            else:
+                self._cast(kind)
+        n = self.n_own()
+        self.dice_int += n * dt
+        self.dice_span += dt
+        for t0, pre in [h for h in self.open_hits if n >= h[1]]:
+            self.recover.append(self.t - t0)
+            self.open_hits.remove((t0, pre))
+
+    def _cast(self, kind):
+        r = self.brng
+        pre = self.n_own()
+        dice = [i for i, d in self.own.items() if d is not None]
+        if kind == "magician" and dice:
+            self.own[r.choice(dice)] = None
+        elif kind == "leon":
+            for i in r.sample(dice, len(dice) // 2):
+                d = self.own[i]
+                if d[1] <= 1:
+                    self.own[i] = None
+                else:
+                    self.own[i] = [d[0], d[1] - 1, self.t + BORN, d[3]]
+        elif kind == "gravitor" and len(dice) >= 2:
+            a = r.choice(dice)
+            same = [i for i in dice if i != a and self.own[i][1] == self.own[a][1] < 7]
+            if same:
+                b = r.choice(same)
+                self.own[b] = self._new_die(self.own[a][1] + 1)
+            self.own[a] = None
+        elif kind == "knight":
+            for i in dice:
+                self.own[i] = self._new_die(self.own[i][1])
+        if self.n_own() < pre:
+            self.n_hits += 1
+            self.lost_dice += pre - self.n_own()
+            self.open_hits.append((self.t, pre))
+        if not self.hit_partner:
+            return
+        have = [i for i in range(15) if self.placed[i]]
+        if kind == "magician" and have:
+            i = r.choice(have)
+            self.placed[i], self.p_pip[i], self.p_wrong[i] = False, 0, None
+            self._q(self.t + r.uniform(10, 30), "back", i)
+        elif kind == "leon":
+            for i in r.sample(have, len(have) // 2):
+                if self.p_pip[i] > 1:
+                    self.p_pip[i] -= 1
+                else:
+                    self.p_gold[i] = r.random() < self.GOLD_P          # 1 點的換成另一顆 1 點
+                self.hit_t[i] = self.t
 
 
 def run_coop(brain_factory, sim, seconds=720.0, noise=True, log=None, give_info=True):

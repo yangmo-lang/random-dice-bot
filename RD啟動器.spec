@@ -34,6 +34,7 @@ a = Analysis(
         "core",
         "vision",
         "pips",
+        "spread",
         "recover",
         "ld_disk",
     ],

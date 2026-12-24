@@ -14,9 +14,10 @@
 | `recover.py` | 斷線／當機恢復 `Watchdog`：畫面凍結、adb 無回應、安卓當機、雷電當掉或被強制結束、遊戲不在前景 → 重開遊戲或雷電；你自己關掉模擬器 → 停掉那支腳本，不重開（三個主程式每輪呼叫） |
 | `ld_disk.py` | 修掉雷電安卓當機、開機卡死：虛擬磁碟改用同步讀寫。bot 啟動時與開雷電前自動檢查，所有模擬器共用（見下方「模擬器當機」） |
 | `sim.py` | 離線模擬器：拿錄影資料夾（如 `mon4/`）的畫面當截圖、虛擬時鐘，跑 juniu 或 bot 主迴圈，不碰雷電、不連 adb |
-| `tests/` | 離線測試（`test_recover.py`、`test_juniu.py`、`test_trigger.py`、`test_rules.py`、`test_wave_infer.py`、`test_layout.py`、`test_melody.py`、`test_daozhuan.py`、`test_goldsword.py`、`test_launcher.py`、`test_phone.py`）與規則模擬（`sim_layout.py` 巨扭排版收尾、`sim_melody.py` 巨扭（旋律）從空盤排完、`sim_rewind.py` 倒轉殺、`sim_pair.py` 兩邊一起），不碰模擬器 |
+| `tests/` | 離線測試（`test_recover.py`、`test_juniu.py`、`test_trigger.py`、`test_rules.py`、`test_wave_infer.py`、`test_layout.py`、`test_melody.py`、`test_daozhuan.py`、`test_goldsword.py`、`test_spread.py`、`test_launcher.py`、`test_phone.py`）與規則模擬（`sim_layout.py` 巨扭排版收尾、`sim_melody.py` 巨扭（旋律）從空盤排完、`sim_rewind.py` 倒轉殺、`sim_pair.py` 兩邊一起），不碰模擬器 |
 | `core.py` | ADB、點擊（常駐 `monkey`，2 ms）、截圖（直接擷取雷電視窗，13 ms、不漏記憶體） |
 | `vision.py`、`pips.py` | 模板比對辨識骰子種類與點數（含磁碟快取加速啟動） |
+| `spread.py` | 讀畫面上的 SP 和召喚費用（倒轉殺殺金劍時存錢用） |
 | `launcher.py`、`啟動器.bat` | 圖形啟動器：選模擬器、牌組、模式；兩台模擬器各選各的，可以同時跑兩支腳本 |
 | `optimize_ld.py` | 雷電模擬器 9 省資源最佳化（停用背景冗餘套件、調整記憶體上限／鎖視窗，支援 `--restore` 一鍵還原） |
 | `phone.py`、`android/` | 手機版：App 錄螢幕＋無障礙點擊，內嵌同一套 Python 腳本；`android/build_apk.py` 打包（見「手機版」） |

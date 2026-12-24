@@ -37,6 +37,7 @@ import numpy as np
 import bot as B
 import blackbox
 import core as c
+import spread
 from vision import Classifier, UNKNOWN_SIM, feature
 
 HERE = c.app_dir()
@@ -128,7 +129,23 @@ DEFAULTS = dict(
     WAIT_FILL=0.46,           # 等待期間補骰的價值係數
     STUCK_SEC=11.0,           # 盤滿沒事做多久就解死結
     STUCK_LONG=13.0,          # 次數 0、等召回時，多久才解死結
+    # ---- 存錢一波打（使用者 2026-12-24：一直沒 SP 叫骰子就清空版面，存一波錢再叫骰子殺）----
+    WAVE=True,                # 總開關；False = 完全照以前的打法
+    WAVE_REFILL=10.0,         # 「沒 SP」= 有空格、召喚鈕不亮，而且補一顆要超過這麼多秒
+    POOR_SEC=20.0,            # 「沒 SP」累計這麼久才開始清盤存錢（補骰變快就歸零）
+    WAVE_AFTER=0.0,           # 開局這麼久以後才會觸發
+    WAVE_DICE=12,             # 存到買得起這麼多顆（空格比這少就以空格數為準）就開打
+    SAVE_MAX=25.0,            # 最多存這麼多秒，到了不管多少都開打（模擬：存越久越慢，90 秒比 25 秒慢）
+    WAVE_QUIET=3.0,           # 空格還不到 WAVE_DICE 時，清盤沒事可做這麼久，錢夠就開打
+    WAVE_REST=45.0,           # 一波打完至少隔這麼久才會再觸發（新召喚的回音要冷卻 34 秒）
+    WAVE_CLEAR="keep",        # 存錢時盤面怎麼清："keep" 只停召喚，盤面照價值判斷合（用盤滿的門檻）；"all" 能合的全合、合不掉的分解（模擬卡住情境慢 1 成到 1 倍）
+    SP_KEEP=15.0,             # SP 一時讀不到時，沿用上次讀到的值（扣掉召喚花費）最多幾秒
+    WAVE_SWORD_ONLY=True,     # 存錢一波打只用在聖劍牌組的隊友（使用者 2026-12-24：存錢主要是為了殺金劍）
+    # ---- 聖劍隊友的備用 SP（使用者 2026-12-24：後期容易被 boss 影響缺骰子，手上要留錢補）----
+    SWORD_RESERVE=0,          # 留幾顆骰子的 SP 不花；0 = 不留（模擬沒有比較快，見下一行）。只在隊友是聖劍牌組、而且讀得到 SP 時有效
+    SWORD_MIN_DICE=12,        # 盤面少於這麼多顆就動用備用 SP 補到這麼多。2026-12-24 模擬：留 3、4 顆＋下限 12 跟不留比沒有穩定變快（晚開局無特性還慢 50–90 秒），要試改 SWORD_RESERVE=3
 )
+UP_PRICES = (100, 200, 400, 700)      # 局內升級費用（升第 1–4 次），只用來判斷升級會不會吃掉備用 SP
 
 # 舊版 Cfg 的鍵：牌組檔還可能有，讀到就忽略（舊版 exe 讀到不認得的鍵會停掉，所以牌組檔不能加新鍵）
 LEGACY_KEYS = frozenset("""SEC_PER_PIP SEC_PER_PIP_INIT SAVE_MIN_SHOTS SAVE_PATIENCE KEEP_ASSASSIN KEEP_TIME KEEP_ECHO ENABLE_SAVE
@@ -1464,6 +1481,13 @@ class Brain:
         self.refill_sec = self.cfg.REFILL_DEFAULT
         self.empty_prev = None        # (時間, 上一輪的空格)
         self.bank = 0.0               # 盤滿期間 SP 估計累積了幾顆
+        self.wave = ""                # 存錢一波打的階段："" 平常、"save" 清盤存錢、"open" 開打
+        self.poor = 0.0               # 「沒 SP」累計秒數
+        self.wave_t = 0.0             # 這個階段過了幾秒（召回、沉默、爆發期間不算）
+        self.wave_calm = 0.0          # 清盤沒事可做多久了；開打時 = 召喚鈕暗了多久
+        self.holding = False          # 這一輪有沒有為了備用 SP 而不召喚
+        self.rest_until = -1e9        # 一波打完，到這之前不再觸發
+        self.sp_seen = self.cost_seen = None      # 上次讀到的 SP [值, 時間]、下一次召喚費用
         self.ups = {k: 0 for k in KINDS}      # 各種骰子升了幾級
         self.up_skip = set()
         self.up_blocked = None        # (計畫第幾項, 從什麼時候開始升不動)
@@ -1492,6 +1516,8 @@ class Brain:
         self.watch = PartnerWatch(SWORD_CORE if sword else CORE)
         self.ledger = ShotLedger(self.cfg)            # 之前用錯的辨識器記的點數、命中都不算
         self.hold_at, self.look_at, self.said, self.fixing, self.no_hit = {}, None, None, False, frozenset()
+        self.wave, self.poor, self.wave_t, self.wave_calm = "", 0.0, 0.0, 0.0
+        self.holding = False
         self.log("隊友有聖劍：殺到全部 7 點、" + ("聖劍全部變金劍" if self.trait else f"{GOLD_ENOUGH} 把以上金劍") + "就停手" if sword else
                  "隊友沒有聖劍，改回巨扭的打法")
 
@@ -1574,11 +1600,12 @@ class Brain:
         if tag.startswith("小丑複製") and self.cfg.JOKER_COPY_WAIT > 0:
             self.cool[a] = now + self.cfg.JOKER_COPY_WAIT
 
-    def _update_refill(self, now, board, fresh):
-        """量補一顆骰子要幾秒：空格變成骰子 = 補進一顆（合併結果出現在目的格，本來就不是空格，不會誤算）。回傳這輪補進幾顆。"""
+    def _update_refill(self, now, board, fresh, measure=True):
+        """量補一顆骰子要幾秒：空格變成骰子 = 補進一顆（合併結果出現在目的格，本來就不是空格，不會誤算）。回傳這輪補進幾顆。
+        measure=False：這段時間是故意不召喚（留備用 SP），只數補進幾顆，不算進「補一顆要幾秒」。"""
         t0, e0 = self.empty_prev if self.empty_prev is not None else (now, set())
         born = {i for i in e0 if i in fresh and is_die(board.get(i))}
-        if e0 and now - t0 < 2.0:
+        if measure and e0 and now - t0 < 2.0:
             self.refill.append((now, now - t0, len(born)))
         # 骰子落下的動畫那幾張會認不出來 → 空格要一直記到真的看到骰子為止，不然會少算補進的顆數、誤判成 SP 不足
         empty = (e0 - born) | {i for i, d in board.items() if d[0] == "empty"}
@@ -1602,6 +1629,123 @@ class Brain:
         self.bank = max(0.0, self.bank - born)
         if full:
             self.bank = min(15.0, self.bank + dt / max(0.5, self.refill_sec))
+
+    def _sp_fill(self, now, born, sp, cost):
+        """SP、費用有一張讀不到：費用沿用上次的（只隨召喚上漲）；SP 在 SP_KEEP 秒內沿用上次的、扣掉召喚花費，再久就回傳 None 用估計。"""
+        if born and self.cost_seen is not None:
+            if self.sp_seen is not None:
+                self.sp_seen[0] = max(0, self.sp_seen[0] - sum(self.cost_seen + 10 * k for k in range(born)))
+            self.cost_seen += 10 * born
+        if cost is not None:
+            self.cost_seen = cost
+        if sp is not None:
+            self.sp_seen = [sp, now]
+        elif self.sp_seen is not None and now - self.sp_seen[1] <= self.cfg.SP_KEEP:
+            sp = self.sp_seen[0]
+        return (None, None) if sp is None or self.cost_seen is None else (sp, self.cost_seen)
+
+    # ---- 存錢一波打 ----
+    def _wave_tick(self, now, dt, mode, standby, can_summon, n_empty, known_sp):
+        """階段切換。平常 →（一直沒 SP）→ 清盤存錢 →（存夠或超時）→ 開打 →（補滿或 SP 用完）→ 平常。
+        停手、修紅藍：直接回平常；隊友盤面還在看（wait）：原地暫停。"""
+        cfg = self.cfg
+        if standby or mode in ("stop", "color"):
+            if self.wave:
+                self.log("不用再補點數了：取消存錢一波打")
+            self.wave, self.poor = "", 0.0
+            return
+        if mode not in ("raise", "gold"):
+            return
+        if self.wave == "":
+            if now < self.rest_until or now - self.t0 < cfg.WAVE_AFTER:
+                return
+            if self.refill_sec <= cfg.WAVE_REFILL:
+                self.poor = 0.0
+            elif n_empty and not can_summon:
+                self.poor += dt
+            if self.poor >= cfg.POOR_SEC:
+                self.wave, self.wave_t, self.wave_calm = "save", 0.0, 0.0
+                if not known_sp:
+                    self.bank = 0.0               # 召喚鈕不亮 = 一顆都買不起：之前盤滿時估的作廢
+                self.log(f"一直沒 SP 叫骰子（補一顆 {self.refill_sec:.0f} 秒）：" + ("先清空盤面、存錢" if cfg.WAVE_CLEAR == "all" else "先不召喚、存錢"))
+            return
+        self.wave_t += dt
+        if self.wave == "save":
+            goal = min(cfg.WAVE_DICE, max(1, n_empty))
+            enough = self.bank >= goal and (n_empty >= cfg.WAVE_DICE or self.wave_calm >= cfg.WAVE_QUIET)
+            if enough or self.wave_t >= cfg.SAVE_MAX:
+                self.log((f"存夠 {goal} 顆的 SP" if enough else f"存了 {self.wave_t:.0f} 秒（SP 約 {int(self.bank)} 顆）") + "，開打")
+                self.wave, self.wave_t, self.wave_calm = "open", 0.0, 0.0
+            return
+        self.wave_calm = 0.0 if can_summon else self.wave_calm + dt
+        if not n_empty or self.wave_calm >= 2.0 or self.wave_t >= 30.0:
+            self.wave, self.poor, self.rest_until = "", 0.0, now + cfg.WAVE_REST
+            self.log("這一波叫完了（" + ("盤面滿了" if not n_empty else "SP 用完") + "），照平常打")
+
+    def _wave_clear(self, now, ev, board, usable, ready, need, can_decompose):
+        """存錢時清盤（不召喚、不升級）。打得到缺點格的暗殺、轉移合成照做；其他能合的合掉 → 小丑複製成對 →
+        用回音合 → 目的格不缺點的暗殺（沒別的辦法才打）→ 分解（60 秒一次）。存檔另外走 _plan_save。回傳動作清單。
+        停手清版（_clear）把暗殺當垃圾、避開巨石，這裡相反：暗殺要打在缺點的格。"""
+        cfg, acts = self.cfg, []
+        if cfg.WAVE_CLEAR == "keep":
+            for src, dst, tag, shots in self._plan_moves(now, ev, board, usable, ready, need, True):
+                self._drag(acts, now, board, src, dst, tag, shots)
+            if not acts and cfg.ENABLE_DECOMPOSE and can_decompose and now >= self.decomp_wait and usable:
+                gn, i = max((ev.decompose_gain(board, i), i) for i in sorted(usable))
+                if gn > cfg.THETA_DEC:
+                    acts += self._do_decompose(now, board, i)
+            return acts
+        part = self.watch.board
+        # 不缺點的格裡，打了不會壞事的：扭曲（7 點打中沒變化）、或還沒 7 點的骰子
+        safe = {i for i, d in part.items() if d[0] in SAFE7 or 0 < d[1] < PIP_MAX} if self.trait else set()
+        b2, u2, need2 = dict(board), set(usable), list(need)
+        later = None                                  # 用回音的合成、沒效果的暗殺：(順位, gain, src, dst, 標籤, 發數)
+        for _ in range(cfg.MULTI_MOVES):
+            best = None
+            for a, b, s, t, k in merge_cands(b2, u2, ready):
+                if self._banned(now, a, b) or (k == "sv" and not ev.sv_safe) or (s and self.quota == 0):
+                    continue
+                for src, dst in ((a, b), (b, a)):
+                    if (s and dst in self.no_hit) or (b2[src][0] == "joker" and b2[dst][0] != "joker"):
+                        continue
+                    hit = bool(s) and (need2[dst] > 0 if self.trait else sum(need2) > 0)
+                    if hit or t:
+                        cls = 0
+                    elif s:
+                        cls = 3 if dst in safe else 4
+                    else:
+                        cls = 2 if "echo" in (b2[a][0], b2[b][0]) else 1
+                    m = (cls, -ev.merge_gain(b2, src, dst, s, t), src, dst, "暗殺" if s else "轉移合成（換 SP）" if t else "合併", s)
+                    if best is None or m < best:
+                        best = m
+            if best is None or best[0] > 1:
+                later = best
+                break
+            _, _, src, dst, tag, s = best
+            self._drag(acts, now, board, src, dst, tag, s)
+            need2[dst] = max(0, need2[dst] - s)
+            if s and self.quota is not None:
+                self.quota -= 1
+            b2[src] = b2[dst] = ("empty", 0, None)
+            u2 -= {src, dst}
+            ev.rebase(b2, need2)
+        ev.rebase(board, need)
+        if not acts and now - self.clear_at >= CLEAR_WAIT:
+            copies = [(board[j][1], j, x) for j in usable for x in usable
+                      if board[j][0] == "joker" and board[x][0] in ("assassin", "timewinder", "metastasis")
+                      and board[j][1] == board[x][1] < PIP_MAX and not self._banned(now, j, x)
+                      and (board[x][0] != "timewinder" or ev.sv_safe)]
+            if copies:
+                _, j, x = min(copies)
+                self._drag(acts, now, board, j, x, "小丑複製" + ZHK[board[x][0]], 0)
+            elif later is not None:
+                _, _, src, dst, tag, s = later
+                self._drag(acts, now, board, src, dst, tag, s)
+            elif cfg.ENABLE_DECOMPOSE and can_decompose and now >= self.decomp_wait and usable:
+                acts += self._do_decompose(now, board, max((ev.decompose_gain(board, i), i) for i in sorted(usable))[1])
+        if acts:
+            self.clear_at = now
+        return acts
 
     def _echo_track(self, now, board, fresh):
         cd = self.cfg.ECHO_CD - 3.0 * self.ups["echo"]
@@ -1766,11 +1910,28 @@ class Brain:
         full = not has_empty
         # 停手，或全 7 還在數紅藍（可能馬上停手，多召喚一顆就要多清一顆）：不召喚。這時的空格不是 SP 不夠，不量補骰速度，SP 照盤滿算
         hold_sp = mode in ("stop", "wait")
-        if hold_sp:
+        saving = self.wave == "save"                 # 清盤存錢中也不召喚，一樣不量
+        wave_on = cfg.WAVE and (self.sword or not cfg.WAVE_SWORD_ONLY)
+        reserve = cfg.SWORD_RESERVE if self.sword and mode != "stop" else 0
+        if hold_sp or saving:
             born, self.empty_prev = 0, None
         else:
-            born = self._update_refill(now, board, fresh)
-        self._update_bank(dt, born, full or hold_sp, sp, cost)
+            born = self._update_refill(now, board, fresh, measure=not self.holding)
+        if wave_on or reserve:
+            sp, cost = self._sp_fill(now, born, sp, cost)
+        self._update_bank(dt, born, full or hold_sp or saving, sp, cost)
+        # 備用 SP：盤面夠厚時，bank 只算備用以外的部分（合併、解死結的估值也要知道這些錢不會拿來補）。
+        # 沒有 SP 讀數就照舊打，絕不因此卡住不召喚。
+        self.holding, spare_sp = False, None
+        if reserve and sp is not None and cost is not None:
+            spare_sp = sp - sum(cost + 10 * k for k in range(reserve))       # 扣掉備用以後還能花的 SP（升級用）
+            n_dice = sum(1 for d in board.values() if d[0] != "empty")
+            if not hold_sp and n_dice >= cfg.SWORD_MIN_DICE:
+                taps = min(B.SUMMON_TAPS, max(1, 15 - n_dice))               # 召喚一次會連點幾下：點完還要留得住
+                self.holding = self.bank < reserve + taps
+                self.bank = max(0.0, self.bank - reserve)
+        if saving and sp is None and not full:       # 沒有 SP 讀數、有空格：召喚鈕亮不亮是唯一的線索
+            self.bank = max(1.0, self.bank) if can_summon else min(self.bank, 0.9)
         self._echo_track(now, board, fresh)
         self.n_steps += 1
         if now - self.stat_at >= 60.0 and partner is not None:
@@ -1780,7 +1941,8 @@ class Brain:
             self.log((f"狀態：隊友還差 {sum(need)} 點（就位 {n_pl} 格）" if mode == "raise" else
                       "狀態：隊友全 7" + ("" if reds is None else f"、紅 {reds} 顆") + (f"、金劍 {len(gold)}／{len(gold) + len(blue)}" if self.sword else "") + (f"（停手，自己還剩 {sum(1 for d in board.values() if is_die(d))} 顆）" if standby else "")) +
                      f"｜召回 {self.clock.whole_charges()} 次、下次 "
-                     f"{self.clock.t_next(tw_sum):.0f} 秒｜囤貨潛力 {self.last_u:.1f}｜補一顆 {self.refill_sec:.1f} 秒｜累計 {self.fired} 發")
+                     f"{self.clock.t_next(tw_sum):.0f} 秒｜囤貨潛力 {self.last_u:.1f}｜補一顆 {self.refill_sec:.1f} 秒｜累計 {self.fired} 發"
+                     + {"save": f"｜清盤存錢中（{self.wave_t:.0f} 秒，SP 約 {int(self.bank)} 顆）", "open": "｜一波開打中"}.get(self.wave, ""))
         if state == "burst":
             if not standby:
                 self._burst_round(acts, now, board, fresh, ready, need, prio, h)
@@ -1790,6 +1952,8 @@ class Brain:
         ev = Eval(cfg, board, g, need, h, c, self.clock.prog(), self.clock.t_next(tw_sum), self.bank, self.refill_sec, self.trait, tw_sum,
                   fut=sum(need) + 5.0 * sum(1 for i in range(15) if g[i] == 2 and (need[i] == 0 or i in hit7)), pc=self.pc)
         self.last_u = ev.u_now
+        if wave_on:
+            self._wave_tick(now, dt, "wait" if partner is None else mode, standby, can_summon, ev.n_empty, sp is not None and cost is not None)
         if standby:
             acts += self._clear(now, ev, board, usable, ready, can_decompose)
         else:
@@ -1799,15 +1963,22 @@ class Brain:
                     acts += sv
                     self.last_act = now
                     return acts
-            moves = self._plan_moves(now, ev, board, usable, ready, need, full)
-            for src, dst, tag, shots in moves:
-                self._drag(acts, now, board, src, dst, tag, shots)
-            if not moves and full:
-                acts += self._stuck(now, ev, board, usable, ready, need, prio, h, tw_sum, can_decompose)
-        if has_empty and can_summon and not hold_sp:     # 一定排在拖曳後面：召喚後 0.1 秒內就拖，遊戲可能不理那一手（數字見 倒轉殺流程.md）
+            if self.wave == "save":
+                cleared = self._wave_clear(now, ev, board, usable, ready, need, can_decompose)
+                self.wave_calm = 0.0 if cleared or self.pend else self.wave_calm + dt
+                acts += cleared
+            else:
+                moves = self._plan_moves(now, ev, board, usable, ready, need, full)
+                for src, dst, tag, shots in moves:
+                    self._drag(acts, now, board, src, dst, tag, shots)
+                if not moves and full:
+                    acts += self._stuck(now, ev, board, usable, ready, need, prio, h, tw_sum, can_decompose)
+        if has_empty and can_summon and not hold_sp and not self.holding and self.wave != "save":     # 一定排在拖曳後面：召喚後 0.1 秒內就拖，遊戲可能不理那一手（數字見 倒轉殺流程.md）
             acts.append(("summon",))
-        if (full or standby) and not any(a[0] in ("drag", "decompose") for a in acts):
+        if (full or standby) and self.wave == "" and not any(a[0] in ("drag", "decompose") for a in acts):
             k = self._upgrade_pick(now, up_ok, mode == "stop")     # 只在這一輪不可能召喚（盤滿或停手）而且沒有別的動作時升
+            if k and spare_sp is not None and spare_sp < UP_PRICES[min(self.ups[k], len(UP_PRICES) - 1)]:
+                k = None                                           # 升了會吃掉備用 SP：先不升
             if k:
                 acts.append(("upgrade", k))
                 self.ups[k] += 1
@@ -2453,7 +2624,7 @@ def main(argv=None):
             print(show_board(board, ready))
             print("— 隊友盤面 —")
             print(B.show(partner) if partner else "（沒讀到）")
-            print(f"金色召回動畫分數 {recall_anim_score(img):.3f}｜召回次數、冷卻進度 {read_charges(img, B.DICE.index('timewinder'))}")
+            print(f"金色召回動畫分數 {recall_anim_score(img):.3f}｜召回次數、冷卻進度 {read_charges(img, B.DICE.index('timewinder'))}｜SP {spread.read_sp(img)}、召喚費用 {spread.read_cost(img)}")
             return
         p_stable = {i for i, st in pr.stable.items() if st[1] >= 2} if not args.fake_partner else p_fresh
         now = time.time()
@@ -2469,7 +2640,8 @@ def main(argv=None):
         anim = recall_anim(img)
         up_ok = {name: B.upgrade_ok(img, B.DICE.index(name)) for name in cfg.UPGRADE if name in B.DICE}
         can_decomp = B.decompose_ready(img)
-        acts = brain.step(now, board, fresh, stable, ready, partner, can_summon, anim, up_ok=up_ok,
+        sp, cost = (spread.read_sp(img), spread.read_cost(img)) if brain.sword else (None, None)      # 只有殺金劍的存錢用得到
+        acts = brain.step(now, board, fresh, stable, ready, partner, can_summon, anim, up_ok=up_ok, sp=sp, cost=cost,
                           partner_stable=p_stable, can_decompose=can_decomp,
                           charge=read_charges(img, B.DICE.index("timewinder")), levels=read_levels(img, B.DICE), partner_fresh=p_new)
         if brain.clock.state in ("recall", "silence"):

@@ -262,6 +262,87 @@ check(f"只差兩格的自己排法：{D.SETTLE:.0f} 秒沒換過骰子就連那
 b.set_deck(False, layout=blay)
 check("換回巨扭隊友：版面、規則都換回來", not b.sword and b.layout == blay and b.watch.core == D.CORE)
 
+print("── 備用 SP（被 boss 打掉骰子時手上要有錢補）──")
+
+
+def thin(n):
+    """前 n 格有骰子（點數岔開，幾乎沒得合），其他空。"""
+    kinds = ("assassin", "joker", "metastasis", "timewinder", "echo")
+    return {i: (kinds[i % 5], 1 + i % 7, None) if i < n else ("empty", 0, None) for i in range(15)}
+
+
+def money(n, cost=1000):
+    """剛好買得起 n 顆的 SP。"""
+    return sum(cost + 10 * k for k in range(n))
+
+
+def res_run(b, board, partner, sp, cost=1000, sec=4.0, up_ok=None):
+    """帶 SP、費用讀數跑 sec 秒（召喚鈕亮），回傳全部動作。"""
+    seen, stable, out, t = {}, {}, [], 0.0
+    while t < sec:
+        t += 0.3
+        bd, fr = B.merge_board_reads(board, seen, stable, t)
+        out += b.step(t, bd, fr, stable, set(), partner, True, False, up_ok=up_ok, charge=(0, 0.1), sp=sp, cost=cost)
+        b.pend.clear()
+    return out
+
+
+def summoned(acts):
+    return any(a[0] == "summon" for a in acts)
+
+
+def res_brain(sword=True, **kw):
+    kw = {"SWORD_RESERVE": 3, "SWORD_MIN_DICE": 10, "WAVE": False, **kw}
+    if sword:
+        return brain(True, **kw)[0]
+    return D.Brain(D.Cfg(**kw), 0.0, layout=blay)
+
+
+P2 = colored(2)
+check("盤面夠厚（12 顆 ≥ 10）、只買得起 3 顆：留著不召喚", not summoned(res_run(res_brain(), thin(12), P2, money(3))))
+check("召喚一次連點兩下：買得起 4 顆時點完只剩 2 顆的錢，也不召喚", not summoned(res_run(res_brain(), thin(12), P2, money(4))))
+check("買得起 5 顆（備用 3 ＋ 兩下）：召喚", summoned(res_run(res_brain(), thin(12), P2, money(5))))
+check("只剩 1 個空格、買得起 4 顆：召喚（只會多 1 顆）", summoned(res_run(res_brain(), thin(14), P2, money(4))))
+check("被打到剩 9 顆（< 10）：動用備用 SP，只買得起 1 顆也召喚", summoned(res_run(res_brain(), thin(9), P2, money(1))))
+bad = []
+for n_ in (2, 3, 4, 6):
+    for m_ in (8, 10, 12):
+        for k in range(m_):
+            if not summoned(res_run(res_brain(SWORD_RESERVE=n_, SWORD_MIN_DICE=m_), thin(k), P2, money(1), sec=2.0)):
+                bad.append((n_, m_, k))
+        if not summoned(res_run(res_brain(SWORD_RESERVE=n_, SWORD_MIN_DICE=m_), thin(m_), P2, money(n_ + 2), sec=2.0)):
+            bad.append((n_, m_, "厚"))
+check(f"不會卡死：各種備用／下限組合，盤面薄又買得起就一定召喚，錢超過備用也召喚（失敗 {bad[:3]}）", not bad)
+b = res_brain()
+res_run(b, thin(12), P2, money(3), sec=30.0)
+check("為了備用不召喚的時間不算「沒 SP」：補骰秒數沒被拉長", b.refill_sec == b.cfg.REFILL_DEFAULT and b.wave == "" and b.poor == 0.0)
+check("巨扭隊友：備用 SP 不作用，買得起 1 顆就召喚", summoned(res_run(res_brain(False), thin(12), {i: (blay[i], 3, None) for i in range(15)}, money(1))))
+b = res_brain()
+seen, stable, out, t = {}, {}, [], 0.0
+while t < 4.0:
+    t += 0.3
+    bd, fr = B.merge_board_reads(thin(12), seen, stable, t)
+    out += b.step(t, bd, fr, stable, set(), P2, True, False, charge=(0, 0.1))
+    b.pend.clear()
+check("沒有 SP 讀數：照舊打，召喚鈕亮就召喚", summoned(out))
+a0 = res_run(res_brain(SWORD_RESERVE=0), thin(12), colored(6), money(20))
+a1 = res_run(res_brain(), thin(12), colored(6), money(20))
+check("停手（6 把全金）：備用 SP 不影響，0 召喚、清版動作一樣", a0 == a1 and not summoned(a1))
+ups = {"timewinder": True, "echo": True}
+full15 = thin(15)
+check("盤滿：升級會吃掉備用 SP 就不升；錢夠多才升",
+      not any(a[0] == "upgrade" for a in res_run(res_brain(), full15, P2, money(3) + 50, up_ok=ups))
+      and any(a[0] == "upgrade" for a in res_run(res_brain(), full15, P2, money(3) + 500, up_ok=ups)))
+check("存錢一波打只在聖劍隊友時啟動（巨扭隊友一直沒 SP 也不存）", D.Cfg().WAVE_SWORD_ONLY)
+b = D.Brain(D.Cfg(WAVE=True), 0.0, layout=blay)
+seen, stable, t = {}, {}, 0.0
+while t < 60.0:
+    t += 0.3
+    bd, fr = B.merge_board_reads(thin(6), seen, stable, t)
+    b.step(t, bd, fr, stable, set(), {i: (blay[i], 3, None) for i in range(15)}, False, False, charge=(0, 0.1))
+    b.pend.clear()
+check("巨扭隊友 60 秒沒 SP：不進存錢模式", b.wave == "")
+
 print("── 整局模擬（隊友的聖劍每次被打中 15% 變金）──")
 for trait, seed in ((True, 11), (True, 12), (True, 13), (False, 11), (False, 12), (False, 13)):
     nm, lay = LAYS[seed % 3]

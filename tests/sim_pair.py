@@ -163,10 +163,10 @@ def play(seed, o, log=None):
     """跑一局，回傳 (巨扭方結果 dict, sim, 最後的巨扭盤面)。"""
     D.SOURCE_HOLD = HOLD0 if o["hold"] else 0.0
     deck = D.load_deck("倒轉殺（有特性）")
-    cfg = D.Cfg(**dict(deck.get("rewind") or {}))
+    cfg = D.Cfg(**dict(deck.get("rewind") or {}, **R._parse_sets(o.get("sets_d"))))
     brain = D.Brain(cfg, 0.0, layout=D.partner_layout("巨扭（旋律）"))
     o = dict(o, shots_log=[])                          # 每局自己一份，不同局不能共用
-    sim = PairSim(seed=seed)
+    sim = PairSim(seed=seed, income_scale=o.get("income", 1.0), meta_scale=o.get("income", 1.0))
     sim.verbose = bool(log)
     sim.brain = brain
     sim.recolor, sim.anim_on, sim.shots = bool(o["recolor"]), bool(o["anim"]), o["shots_log"]
@@ -222,6 +222,8 @@ def main():
     ap.add_argument("--hold", type=int, choices=(0, 1), default=1, help="0 = 倒轉殺不留 1 點來源（daozhuan.SOURCE_HOLD=0）；1 = 預設")
     ap.add_argument("--set", action="append", default=[], help="暫時改 bot 的大寫參數，例如 --set MAX_REDS=5（同 sim_melody）")
     ap.add_argument("--knight", type=float, default=0, help="同 sim_melody：第幾秒騎士換盤，之後的 t15／goal 從換盤起算（t7、power 仍從開局算）")
+    ap.add_argument("--income", type=float, default=1.0, help="倒轉殺方 SP 收入倍率（基本收入和轉移給的 SP 一起乘）")
+    ap.add_argument("--set-d", action="append", default=[], metavar="KEY=VALUE", help="覆蓋倒轉殺的 Cfg 參數（可重複），例如 --set-d WAVE=false")
     ap.add_argument("--no-info", action="store_true", help="不傳 sp／cost／levels 給 Brain（實機就是這樣）")
     ap.add_argument("--recolor", type=int, choices=(0, 1), default=1, help="1 = 暗殺打中巨石（含已 7 點的）紅藍重抽、重新充能（連線實測）；0 = 不重抽")
     ap.add_argument("--anim", type=int, choices=(0, 1), default=1, help="1 = 觸發後 0.6 秒那兩格讀不準（81%% 認不出、9%% 空格、10%% 讀成 1 點藍巨石）；0 = 讀得準")
@@ -231,7 +233,7 @@ def main():
     ap.add_argument("--json", default=None, help="每局原始數字存這個檔")
     a = ap.parse_args()
     o = dict(start="empty", wrong=0, help_gap=0, see=a.see, keep_source=1, late_summons=0, full=True, hold=a.hold, info=not a.no_info, knight=a.knight,
-             recolor=a.recolor, anim=a.anim, trig_gap=a.trig, stop66=a.after)
+             recolor=a.recolor, anim=a.anim, trig_gap=a.trig, stop66=a.after, income=a.income, sets_d=a.set_d)
     M.init_worker(a.set)
     if a.log is not None:
         show_one(a.log, o)

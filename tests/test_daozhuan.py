@@ -1371,4 +1371,105 @@ else:
     pb3, pf3 = D.read_partner(img_bad, pclf, memo, 30.0, rows=c.ROWS_Y_COOP)
     check("超過 6 秒仍認不出 → 不再沿用（讀成 unknown）", sum(pb3[i][0] == "unknown" for i in range(15)) >= 10)
 
+# ============================================================ 存錢一波打 ============================================================
+print("── 存錢一波打 ──")
+WB = bd("A1 A2 E3 J4 M5 | T6 . . . . | . . . . .")           # 點數全部對不起來、有 9 個空格
+WP = pb("W6 R6 R7 R7 R7 | R7 R7 R7 R7 R7 | W7 R7 R7 W7 R7")
+
+
+def wave_rig(cfg=None, board=WB):
+    lg = []
+    b_ = D.Brain(cfg or D.Cfg(SAVE_MAX=90.0, WAVE_SWORD_ONLY=False), 0.0, layout=LAY, log=lg.append)
+    return b_, Rig(b_, board, WP), lg
+
+
+def summons(rg, since=0):
+    return sum(a[0] in ("summon", "upgrade") for _, _, a in rg.log[since:])
+
+
+br, rig, lg = wave_rig()
+rig.run(15.0, can_summon=False, apply=False)
+check("短暫沒 SP（15 秒）不觸發", br.wave == "" and not any("一直沒 SP 叫骰子" in m for m in lg))
+br, rig, lg = wave_rig()
+for _ in range(12):                                            # 召喚鈕偶爾讀成不亮、其他時間亮著
+    rig.run(0.3, can_summon=False, apply=False)
+    rig.run(3.0, apply=False)
+check("召喚鈕偶爾讀成不亮（雜訊）不觸發", br.wave == "")
+br, rig, lg = wave_rig()
+rig.run(45.0, can_summon=False, apply=False)
+check("一直沒 SP（有空格、鈕不亮、補一顆 > 10 秒累計 20 秒）→ 清盤存錢，log 一行",
+      br.wave == "save" and sum("一直沒 SP 叫骰子" in m for m in lg) == 1)
+n0 = len(rig.log)
+rig.run(20.0, can_summon=True, apply=False, up_ok={"timewinder": True, "echo": True})
+check("清盤存錢中：召喚鈕亮了也 0 召喚、0 升級", br.wave == "save" and summons(rig, n0) == 0)
+br, rig, lg = wave_rig(D.Cfg(WAVE=False, WAVE_SWORD_ONLY=False))
+rig.run(90.0, can_summon=False, apply=False)
+n0 = len(rig.log)
+rig.run(2.0, apply=False)
+check("WAVE=False：永遠不進存錢模式，鈕一亮照樣召喚", br.wave == "" and summons(rig, n0) > 0 and not any("存錢" in m for m in lg))
+
+
+def saving_brain(board=WB, **kw):
+    b_, rg, lg_ = wave_rig(D.Cfg(**{"SAVE_MAX": 90.0, "WAVE_SWORD_ONLY": False, **kw}), board)
+    while b_.wave != "save" and rg.t < 60.0:            # 一進存錢模式就停下
+        rg.run(0.3, can_summon=False, apply=False)
+    assert b_.wave == "save"
+    return b_, rg, lg_
+
+
+def rich(b_, rg, secs, sp, cost=100):
+    """帶 SP、費用讀數跑幾秒，回傳這段的動作。"""
+    out, end = [], rg.t + secs
+    while rg.t < end:
+        rg.t += 0.15
+        bd2, fr = B.merge_board_reads(rg.board, rg.seen, rg.stable, rg.t)
+        out += b_.step(rg.t, bd2, fr, rg.stable, set(), rg.partner, True, False, charge=(None, None), sp=sp, cost=cost)
+    return out
+
+
+br, rig, lg = saving_brain(WAVE_QUIET=0.0)
+rich(br, rig, 1.0, sp=300)
+check("錢只買得起 2 顆（空格 9）：繼續存", br.wave == "save")
+acts = rich(br, rig, 1.0, sp=5000)
+check("錢夠買滿空格 → 開打、召喚、log 一行", br.wave == "open" and ("summon",) in acts and any("開打" in m for m in lg))
+rich(br, rig, 3.0, sp=0)
+rig.run(3.0, can_summon=False, apply=False)
+check("SP 用完 → 回平常，隔一陣子才會再觸發", br.wave == "" and br.rest_until > rig.t)
+rig.run(30.0, can_summon=False, apply=False)
+check("剛打完一波又沒 SP：不會馬上再存錢", br.wave == "")
+br, rig, lg = saving_brain(SAVE_MAX=10.0)
+rig.run(12.0, can_summon=False, apply=False)
+check("存太久（超過 SAVE_MAX）也開打", br.wave in ("open", "") and any(m.startswith("存了") for m in lg))
+br, rig, lg = saving_brain()
+t0_ = br.wave_t
+rig.run(3.0, anim_fn=lambda t: True)
+check("召回中：零動作、階段保留、計時暫停", br.wave == "save" and br.wave_t == t0_ and br.clock.state == "recall")
+br, rig, lg = saving_brain()
+rig.partner = pb("W7 R7 R7 R7 R7 | R7 R7 R7 R7 R7 | W7 R7 R7 W7 R7")
+rig.run(5.0, apply=False)
+check("隊友全 7 停手 → 退出存錢，改走停手清版、0 召喚", br.wave == "" and br.said == "stop" and any("取消" in m for m in lg))
+br, rig, lg = saving_brain()
+rig2 = Rig(br, GOOD, PART)                                   # 換成有貨的盤面、缺很多點的隊友
+rig2.t = rig.t
+br.watch = D.PartnerWatch()
+rig2.run(2.0, ready=(12,), charge=(2, 1.0))
+check("存錢中有次數、有貨照常存檔；倒數中 0 召喚",
+      any(a[0] == "drag" and a[3] == "存檔" for _, _, a in rig2.log) and summons(rig2) == 0)
+
+
+def clear_step(board, partner=WP, **kw):
+    b_ = D.Brain(D.Cfg(WAVE_SWORD_ONLY=False, **kw), 0.0, layout=LAY)
+    b_.wave = "save"
+    return one_step(b_, board, partner, 50.0, can_summon=True)
+
+
+check("清盤 all：暗殺打在缺點的格（第 1 行第 1 列），不打在不缺的格",
+      clear_step(bd("A2 . . . . | . . . . A2 | . . . . ."), WAVE_CLEAR="all")[0] == ("drag", 9, 0, "暗殺", 1))
+check("清盤 all：兩顆暗殺都打不到缺點的格，先合別的（小丑）",
+      clear_step(bd(". . . . . | . . A3 A3 J2 | J2 . . . ."), WAVE_CLEAR="all")[0][1:3] in ((9, 10), (10, 9)))
+b_ = D.Brain(D.Cfg(WAVE_SWORD_ONLY=False), 0.0, layout=LAY)
+check("SP 一時讀不到：沿用上次的、扣掉召喚花費；太久退回估計",
+      b_._sp_fill(1.0, 0, 1000, 100) == (1000, 100) and b_._sp_fill(2.0, 2, None, None) == (790, 120)
+      and b_._sp_fill(3.0, 0, None, 120) == (790, 120) and b_._sp_fill(100.0, 0, None, None) == (None, None))
+
 print("全部通過")

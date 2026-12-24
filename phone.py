@@ -21,7 +21,7 @@ from PIL import Image
 
 GAME = "com.percent.royaldice"
 # 每次開始都要重新載入的自家模組
-MODULES = ("bot", "juniu", "daozhuan", "vision", "pips", "recover", "ld_disk", "blackbox", "restart_practice", "core")
+MODULES = ("bot", "juniu", "daozhuan", "vision", "pips", "recover", "ld_disk", "blackbox", "restart_practice", "spread", "core")
 FIRST_FRAME_WAIT = 5.0      # 一開始最多等幾秒要收到畫面
 AWAY_LOG_EVERY = 30.0       # 遊戲不在最前面時，最多每幾秒講一次
 ANCHOR_OK = 0.65            # 範本相似度達到這個才算找到對戰畫面
