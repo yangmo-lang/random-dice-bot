@@ -14,13 +14,14 @@
 | `recover.py` | 斷線／當機恢復 `Watchdog`：畫面凍結、adb 無回應、安卓當機、雷電當掉或被強制結束、遊戲不在前景 → 重開遊戲或雷電；你自己關掉模擬器 → 停掉那支腳本，不重開（三個主程式每輪呼叫） |
 | `ld_disk.py` | 修掉雷電安卓當機、開機卡死：虛擬磁碟改用同步讀寫。bot 啟動時與開雷電前自動檢查，所有模擬器共用（見下方「模擬器當機」） |
 | `sim.py` | 離線模擬器：拿錄影資料夾（如 `mon4/`）的畫面當截圖、虛擬時鐘，跑 juniu 或 bot 主迴圈，不碰雷電、不連 adb |
-| `tests/` | 離線測試（`test_recover.py`、`test_juniu.py`、`test_trigger.py`、`test_rules.py`、`test_wave_infer.py`、`test_layout.py`、`test_melody.py`、`test_daozhuan.py`、`test_goldsword.py`、`test_spread.py`、`test_launcher.py`、`test_phone.py`）與規則模擬（`sim_layout.py` 巨扭排版收尾、`sim_melody.py` 巨扭（旋律）從空盤排完、`sim_rewind.py` 倒轉殺、`sim_pair.py` 兩邊一起），不碰模擬器 |
+| `tests/` | 離線測試（`test_recover.py`、`test_juniu.py`、`test_trigger.py`、`test_rules.py`、`test_wave_infer.py`、`test_layout.py`、`test_melody.py`、`test_daozhuan.py`、`test_goldsword.py`、`test_spread.py`、`test_launcher.py`、`test_phone.py`、`test_ipad.py`（要用 iPad 版的 Python 跑））與規則模擬（`sim_layout.py` 巨扭排版收尾、`sim_melody.py` 巨扭（旋律）從空盤排完、`sim_rewind.py` 倒轉殺、`sim_pair.py` 兩邊一起），不碰模擬器 |
 | `core.py` | ADB、點擊（常駐 `monkey`，2 ms）、截圖（直接擷取雷電視窗，13 ms、不漏記憶體） |
 | `vision.py`、`pips.py` | 模板比對辨識骰子種類與點數（含磁碟快取加速啟動） |
 | `spread.py` | 讀畫面上的 SP 和召喚費用（倒轉殺殺金劍時存錢用） |
 | `launcher.py`、`啟動器.bat` | 圖形啟動器：選模擬器、牌組、模式；兩台模擬器各選各的，可以同時跑兩支腳本 |
 | `optimize_ld.py` | 雷電模擬器 9 省資源最佳化（停用背景冗餘套件、調整記憶體上限／鎖視窗，支援 `--restore` 一鍵還原） |
 | `phone.py`、`android/` | 手機版：App 錄螢幕＋無障礙點擊，內嵌同一套 Python 腳本；`android/build_apk.py` 打包（見「手機版」） |
+| `ipad.py`、`ipad_link.py`、`iPad啟動.bat` | iPad 版：遊戲在 iPad 上跑，電腦接 USB 線看畫面、送觸控（見「iPad 版」） |
 | `restart_practice.py`、`collect*.py`、`setup_layout.py`、`boulder_test.py` | 練習模式工具、模板收集、巨石實驗 |
 | `decks/*.json` | 牌組設定：骰子、目標版面、參數 |
 | `templates/`、`templates_boss/` | 辨識用模板 |
@@ -62,7 +63,7 @@ $env:RDBOT_LD_INDEX = "1"; $env:RDBOT_DECK = "倒轉殺（第二台）"; python 
 同一套腳本直接在手機上跑，不用電腦、不用模擬器：App 錄自己的螢幕當畫面，用「無障礙」權限點擊；牌組、辨識、打法跟電腦版是同一份程式（`phone.py` 只換掉抓圖和點擊）。合作房間一樣要自己開。
 
 **支援哪些手機**
-- Android 8 以上、64 位元（arm64）的手機、平板、摺疊機，不用 root。很舊的 32 位元手機裝不起來；iPhone 不能用（系統不准 App 點別的 App）。
+- Android 8 以上、64 位元（arm64）的手機、平板、摺疊機，不用 root。很舊的 32 位元手機裝不起來；iPhone、iPad 不能裝（系統不准 App 點別的 App），iPad 要用下面「iPad 版」的做法。
 - 螢幕大小、比例不限：App 會在畫面裡找出對戰畫面的位置和大小（`phone.py` 的 `Finder`，拿畫面下方不會變的背景當範本 `templates_phone/anchor.npz`）。旋轉、打開或合起摺疊機、分割畫面，會自己重新對位。遊戲改版換了對戰背景時，會照「等比例放到最大、置中」的預設位置跑，紀錄裡會寫。
 - 雲手機：條件一樣（Android 8 以上、arm64、能裝 APK、能開無障礙、能錄螢幕），**還沒有在任何一家雲手機上測過**。先用「只辨識一次，不點」試：紀錄出現「錄到的畫面全黑」或「不支援錄螢幕」，就是那一家不能用。雲手機沒有音量鍵，用通知或 App 裡的「停止」。
 - Android 16 以上開了「進階保護模式」的話，可能不能安裝，也可能不能開無障礙，要先關掉。
@@ -104,6 +105,34 @@ python -X utf8 android/build_apk.py            # 產生 dist/RD手機版.apk（6
 - 用錄影貼成 19 種螢幕（720×1280 到 2560×1600，含瀏海黑邊、導覽列、分割畫面）各 36 張：36 張裡 35 張馬上對到，剩下那張特效太多、照預設位置跑；沒有對錯位置。讀盤和原圖一致 96～99%，分割畫面只有 93%，不建議用分割畫面掛。
 - 對戰中把螢幕從別的比例換成剛好 9:16，遊戲自己會排歪，打完那場、重新進場就好。
 - App 畫面看過：寬 320dp 的小螢幕、字體放大到 2 倍、平板。
+
+## iPad 版（電腦遙控，實驗中）
+遊戲在 iPad 上跑，腳本在電腦上跑：電腦用 USB 線看 iPad 的畫面、送觸控。iPad 不用裝 App、不用 Apple ID 簽章、不用越獄，但是電腦要一直開著、線要接著。牌組、辨識、打法跟電腦版是同一份程式。**還沒有在真的 iPad 上跑過。**
+
+**需要**
+- iPadOS 27 以上（更舊的系統不會把畫面傳出來），iPad 上裝好 Random Dice。
+- 電腦上 Apple 的 iPad 驅動程式：裝 [iTunes](https://www.apple.com/itunes/download/win64)，或只裝安裝檔裡的 `AppleMobileDeviceSupport64.msi`。
+- 另外一個 Python 環境（約 350 MB，跟電腦版分開）：
+```powershell
+python -m venv D:\devtools\ipad\venv
+D:\devtools\ipad\venv\Scripts\pip install pymobiledevice3==11.83.0 numpy pillow
+```
+  放在別的地方的話，把環境變數 `RD_IPAD_PY` 設成那裡的 `Scripts\pythonw.exe`。
+
+**第一次**
+1. 雙擊 `iPad啟動.bat`，視窗上方會一步一步寫現在要做什麼。
+2. 用 USB 線接上 iPad、解鎖，按「信任」，輸入 iPad 密碼。
+3. iPad 的 設定 → 隱私權與安全性 → 開發者模式 打開，照畫面重新開機（接過電腦這個選項才會出現）。開了以後，按過「信任」的電腦就能看到並操作這台 iPad；不用時可以在同一個地方關掉。
+4. 第一次會下載 Apple 的開發者映像掛到 iPad 上（要連網路）；iPad 重新開機後會再掛一次。
+
+**每次使用**：開 `iPad啟動.bat`，等到「iPad 已連線」，選牌組、按「開始」，進練習模式或合作房間，腳本看到對戰畫面就會接手。先勾「只辨識一次，不點」試一次，看盤面讀得對不對。離開遊戲會自動暫停；按「停止」或關掉視窗就停。
+
+**怎麼做的**：`ipad_link.py` 用 [pymobiledevice3](https://github.com/doronz88/pymobiledevice3) 連 iPad，在本機開畫面伺服器（只聽 127.0.0.1、每次換密碼）；`ipad.py` 解碼畫面、送觸控，包成 `phone.py` 要的樣子，後面就跟手機版一樣。`ipad.py --check 10` 只連線和存圖、不點，用來查問題；紀錄在 `logs/ipad_*.log`、`logs/ipad_link.log`。
+
+**測到哪裡**（2026-12-24，都是電腦上模擬，沒有接 iPad）
+- 用假的畫面伺服器測過整條路（`tests/test_ipad.py`，87 項）：解碼、四個方向的旋轉和觸控座標、動作激烈時畫面縮到角落、斷線重連、離開遊戲暫停、停止。
+- 錄影貼成 1640×2360 的 iPad 畫面再換算回來讀盤：73 張、907 格裡 7 格跟原圖讀的不同（0.8%）。同樣做法加上 6 Mbps 影片壓縮，只多錯 0.1% 左右。
+- 一張畫面解碼約 5 毫秒、換算約 16 毫秒。
 
 ## 重點實測（2026-12）
 - 雷電每次 Android `screencap` 漏約 2.3 MB 記憶體 → 改擷取視窗。

@@ -1,0 +1,795 @@
+"""ipad.py／ipad_link.py 的測試：假的畫面伺服器、假的連線程式，不接 iPad、不連外網。
+執行（要用裝了 pymobiledevice3 的 Python）：D:\\devtools\\ipad\\venv\\Scripts\\python.exe -X utf8 tests\\test_ipad.py"""
+import os
+import sys
+
+os.environ["OPENBLAS_NUM_THREADS"] = "1"
+try:
+    import av
+except ImportError:
+    print("跳過：這個 Python 沒有 av（要用 iPad 版的 venv）")
+    sys.exit(0)
+
+import asyncio
+import base64
+import glob
+import io
+import json
+import queue
+import shutil
+import socket
+import subprocess
+import tempfile
+import threading
+import time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+import numpy as np
+from av.video.reformatter import VideoReformatter
+
+HERE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, HERE)
+import ipad
+import ipad_link
+import phone
+
+NO_PSUTIL = sys.modules.get("psutil", 1) is None
+
+_Popen, _connect = subprocess.Popen, socket.create_connection
+
+
+def _popen(args, *a, **k):
+    if not (isinstance(args, list) and args[0] == sys.executable):
+        raise AssertionError(f"測試中不可以開外部程式：{args}")
+    return _Popen(args, *a, **k)
+
+
+def _local_only(address, *a, **k):
+    if address[0] != "127.0.0.1":
+        raise AssertionError(f"測試中不可以對外連線：{address}")
+    return _connect(address, *a, **k)
+
+
+subprocess.Popen = _popen           # 保險：換掉 core 有漏的話，不會真的碰到雷電／adb
+socket.create_connection = _local_only
+sys.modules["psutil"] = None        # 也免得主程式調高測試行程的優先權
+
+N_OK = 0
+FAILS = []
+
+
+def check(name, cond, extra=""):
+    global N_OK
+    if cond:
+        N_OK += 1
+        print("通過", name)
+    else:
+        FAILS.append(name)
+        print("失敗", name, extra)
+
+
+def until(cond, timeout=5.0):
+    end = time.monotonic() + timeout
+    while not cond():
+        if time.monotonic() > end:
+            return False
+        time.sleep(0.01)
+    return True
+
+
+# ---------------------------------------------------------------- 合成畫面和 HEVC
+def nals(data):
+    """Annex B → NAL 清單。"""
+    return [p.rstrip(b"\x00") for p in bytes(data).split(b"\x00\x00\x01") if p.rstrip(b"\x00")]
+
+
+class Encoder:
+    def __init__(self, w, h):
+        self.w, self.h = w, h
+        c = self.c = av.CodecContext.create("libx265", "w")
+        c.width, c.height, c.pix_fmt = w, h, "yuv420p"
+        c.time_base = __import__("fractions").Fraction(1, 60)
+        c.flags |= av.codec.context.Flags.global_header
+        c.options = {"preset": "ultrafast", "tune": "zerolatency",
+                     "x265-params": "bframes=0:repeat-headers=0:log-level=none:pools=1:frame-threads=1:qp=10"}
+        c.open()
+        from pymobiledevice3.remote.core_device.screen_stream import hevc_decoder_configuration_record
+        sets = {(n[0] >> 1) & 0x3F: n for n in nals(c.extradata)}
+        self.hvcc = hevc_decoder_configuration_record(sets[32], sets[33], sets[34])
+        self.pts = 0
+
+    def packet(self, planes):
+        """(種類, 4-byte 長度前綴的 NAL)。"""
+        frame = av.VideoFrame(self.w, self.h, "yuv420p")
+        for p, a in zip(frame.planes, planes):
+            buf = np.zeros((p.height, p.line_size), np.uint8)
+            buf[:, :p.width] = a
+            p.update(buf)
+        frame.pts = self.pts
+        self.pts += 1
+        out = self.c.encode(frame)
+        assert len(out) == 1, f"編碼器延遲了：{len(out)}"
+        units = nals(bytes(out[0]))
+        return 0 if out[0].is_keyframe else 1, b"".join(len(n).to_bytes(4, "big") + n for n in units)
+
+
+def to_planes(rgb):
+    """RGB → BT.709 有限範圍的 Y、U、V。"""
+    f = av.VideoFrame.from_ndarray(np.ascontiguousarray(rgb), "rgb24")
+    y = VideoReformatter().reformat(f, format="yuv420p", src_colorspace=1, dst_colorspace=1,
+                                    src_color_range=2, dst_color_range=1)
+    return [np.frombuffer(p, np.uint8).reshape(-1, p.line_size)[:p.height, :p.width].copy() for p in y.planes]
+
+
+def padded(rgb, w, h, fill=(16, 128, 128)):
+    """畫面貼在 w×h 影像的左上角，其他填 fill（黑 = 編碼器補 16 倍數；128 = 縮小時的純灰）。"""
+    planes = [np.full((h >> s, w >> s), v, np.uint8) for s, v in zip((0, 1, 1), fill)]
+    for dst, src in zip(planes, to_planes(rgb)):
+        dst[:src.shape[0], :src.shape[1]] = src
+    return planes
+
+
+COLORS = [(220, 30, 30), (30, 200, 40), (40, 60, 220), (230, 220, 40)]   # 左上、右上、左下、右下
+
+
+def quadrants(w, h):
+    a = np.zeros((h, w, 3), np.uint8)
+    for i, c in enumerate(COLORS):
+        a[(i // 2) * h // 2:(i // 2 + 1) * h // 2, (i % 2) * w // 2:(i % 2 + 1) * w // 2] = c
+    return a
+
+
+def quad_errors(img):
+    """四個角附近跟該有的顏色最多差多少。"""
+    h, w = img.shape[:2]
+    worst = 0
+    for i, c in enumerate(COLORS):
+        for x, y in ((4, 4), (w // 6, h // 6)):      # 最邊緣 2～3 像素的色度會混到補的那一邊，不比
+            X = w - 1 - x if i % 2 else x
+            Y = h - 1 - y if i // 2 else y
+            worst = max(worst, int(np.abs(img[Y, X, :3].astype(int) - c).max()))
+    return worst
+
+
+# ---------------------------------------------------------------- 假的畫面伺服器（照 screen_stream.py 的格式）
+class Handler(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+
+    def log_message(self, *a):
+        pass
+
+    def _ok(self):
+        want = "Basic " + base64.b64encode(f"rd:{self.server.fake.password}".encode()).decode()
+        if self.headers.get("Authorization") == want:
+            return True
+        self.server.fake.refused += 1
+        self._reply(401, b"", close=True)
+        return False
+
+    def _reply(self, status, body, close=False):
+        self.send_response(status)
+        self.send_header("Content-Length", str(len(body)))
+        if close:
+            self.send_header("Connection", "close")
+        self.end_headers()
+        self.wfile.write(body)
+
+    def setup(self):
+        super().setup()
+        self.server.fake.conns.append(self.connection)
+
+    def do_GET(self):
+        fake = self.server.fake
+        if not self._ok():
+            return
+        if self.path == "/codec":
+            self._reply(200, json.dumps(fake.config).encode(), close=True)
+            return
+        self.send_response(200)
+        self.send_header("Transfer-Encoding", "chunked")
+        self.send_header("Connection", "close")
+        self.end_headers()
+        q = queue.Queue()
+        for m in fake.initial:
+            q.put(m)
+        fake.subscribers.append(q)
+        try:
+            while True:
+                m = q.get()
+                if m is None:
+                    self.wfile.write(b"0\r\n\r\n")
+                    break
+                self.wfile.write(f"{len(m):x}\r\n".encode() + m + b"\r\n")
+        except OSError:
+            pass
+        finally:
+            fake.subscribers.remove(q)
+            self.close_connection = True
+
+    def do_POST(self):
+        fake = self.server.fake
+        body = self.rfile.read(int(self.headers.get("Content-Length") or 0))
+        if not self._ok():
+            return
+        if self.path == "/pli":
+            fake.plis += 1
+            self._reply(202, b"ok", close=True)
+            return
+        d = json.loads(body)
+        fake.touches.append((time.perf_counter(), d["type"], d["x"], d["y"]))
+        if len(fake.touches) == fake.fail_at:       # 中途壞一下
+            self._reply(500, b"", close=True)
+            return
+        self._reply(200, b"ok")
+
+
+def message(kind, data):
+    data = json.dumps(data).encode() if isinstance(data, dict) else data
+    return (len(data) + 1).to_bytes(4, "big") + bytes([kind]) + data
+
+
+class Fake:
+    def __init__(self, enc, display=None, rotation=0, password="pw"):
+        self.password = password
+        self.config = self.make_config(enc, display, rotation)
+        self.initial, self.subscribers, self.touches, self.conns = [], [], [], []
+        self.plis = self.refused = 0
+        self.fail_at = 0
+        self.server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.server.daemon_threads = True
+        self.server.fake = self
+        self.port = self.server.server_address[1]
+        threading.Thread(target=self.server.serve_forever, args=(0.05,), daemon=True).start()
+
+    @staticmethod
+    def make_config(enc, display, rotation):
+        c = {"codec": "hev1", "description": base64.b64encode(enc.hvcc).decode()}
+        if display:
+            c["display"] = {"width": display[0], "height": display[1], "rotation": rotation}
+        return c
+
+    def push(self, kind, data):
+        for q in list(self.subscribers):
+            q.put(message(kind, data))
+
+    def close(self):
+        for q in list(self.subscribers):
+            q.put(None)
+        self.server.shutdown()
+        self.server.server_close()
+        for c in self.conns:        # 開著的長連線也斷掉
+            try:
+                c.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+
+
+def grab(stream, timeout=3000):
+    data = stream.frame(timeout)
+    if data is None:
+        return None
+    W, H = stream.geometry()[3:]
+    assert len(data) == W * H * 4, (len(data), W, H)
+    return np.frombuffer(data, np.uint8).reshape(H, W, 4)
+
+
+class Scene:
+    """一個假伺服器配一條 Stream。show() 送一張、回傳換算出來的圖。"""
+
+    def __init__(self, w, h, display=None, rotation=0):
+        self.enc = Encoder(w, h)
+        self.fake = Fake(self.enc, display, rotation)
+        self.stream = ipad.Stream(self.fake.port, "pw")
+        until(lambda: self.fake.subscribers and self.stream.connected)
+
+    def show(self, planes):
+        self.fake.push(*self.enc.packet(planes))
+        return grab(self.stream)
+
+    def close(self):
+        self.stream.close()
+        self.fake.close()
+
+
+# ---------------------------------------------------------------- 1. 幾何
+def test_geometry():
+    check("layout 1640x2360 → 668x960", ipad.layout(1640, 2360) == (668, 960), ipad.layout(1640, 2360))
+    check("layout 2360x1640 → 1382x960", ipad.layout(2360, 1640) == (1382, 960), ipad.layout(2360, 1640))
+    check("layout 9:16 → 540x960", ipad.layout(1080, 1920) == (540, 960))
+    W, H = ipad.layout(1640, 2360)
+    check("虛擬螢幕上的對戰畫面 1:1", phone.View(W, H, W, H).place == (64, 0, 1))
+
+    for rot in (0, 90, 180, 270, -90):
+        native = np.zeros((60, 40), np.uint8)
+        native[11, 29] = 255            # 面板原生方向上的一個點
+        upright = np.rot90(native, -(rot % 360) // 90)        # 順時針轉 rot 度
+        y, x = np.argwhere(upright)[0]
+        u, v = (x + 0.5) / upright.shape[1], (y + 0.5) / upright.shape[0]
+        nu, nv = ipad.native_point(u, v, rot)
+        check(f"native_point {rot}：換回原生座標", abs(nu * 40 - 29.5) < 1e-6 and abs(nv * 60 - 11.5) < 1e-6,
+              (nu * 40, nv * 60))
+
+    check("content_size：補 16 的倍數", ipad.content_size(1648, 2368, 1640, 2360) == (1640, 2360))
+    check("content_size：太寬會縮小", ipad.content_size(1408, 2048, 2816, 4000) == (1408, 2000))
+
+
+# ---------------------------------------------------------------- 2. 畫面
+def test_decode():
+    s = Scene(416, 592, (410, 590))
+    try:
+        got = []
+        for i in range(8):
+            level = 30 + 25 * i
+            t = time.perf_counter()
+            img = s.show(padded(np.full((590, 410, 3), level, np.uint8), 416, 592))
+            got.append(img is not None and abs(float(img[:, :, :3].mean()) - level) < 3
+                       and time.perf_counter() - t < 1.5)
+        check("送第 n 張就拿得到第 n 張", all(got), got)
+        check("沒有新影像 frame 回 None", s.stream.frame(100) is None)
+        check("大小是虛擬螢幕 668x960", s.stream.geometry()[3:] == (668, 960), s.stream.geometry())
+        img = s.show(padded(quadrants(410, 590), 416, 592))
+        check(f"補 16 倍數的黑邊有切掉、顏色正確（最大差 {quad_errors(img)}）", quad_errors(img) <= 8)
+        check("沒縮小的畫面不當成縮小", s.stream.crop is None and not s.stream.stats["crops"])
+
+        # 縮到左上角、其他補純灰
+        for cw, ch in ((270, 388), (206, 296)):
+            small = quadrants(cw, ch)
+            img = s.show(padded(small, 416, 592, (128, 128, 128)))
+            crop = s.stream.crop
+            check(f"縮到 {cw}x{ch}：邊界準到 2 像素", crop and abs(crop[0] - cw) <= 2 and abs(crop[1] - ch) <= 2, crop)
+            check(f"縮到 {cw}x{ch}：拉回滿版（最大差 {quad_errors(img)}）", quad_errors(img) <= 12)
+        img = s.show(padded(quadrants(410, 590), 416, 592))
+        check("下一張正常的畫面不再裁", s.stream.crop is None and quad_errors(img) <= 8)
+        check("整片灰不當成縮小", s.show(padded(np.full((590, 410, 3), 128, np.uint8), 416, 592)) is not None
+              and s.stream.crop is None)
+    finally:
+        s.close()
+
+
+def test_rotation():
+    s = Scene(416, 592, (410, 590), 0)
+    try:
+        for rot in (90, 180, 270):
+            uw, uh = (590, 410) if rot != 180 else (410, 590)
+            up = quadrants(uw, uh)
+            native = np.ascontiguousarray(np.rot90(up, rot // 90))     # 轉正的反方向
+            s.fake.push(4, {"rotation": rot})
+            planes = padded(native, 416, 592)
+            s.show(planes)
+            img = s.show(planes)
+            W, H = ipad.layout(uw, uh)
+            check(f"旋轉 {rot}：轉正、大小 {W}x{H}（最大差 {quad_errors(img)}）",
+                  img.shape == (H, W, 4) and s.stream.geometry()[2:] == (rot, W, H) and quad_errors(img) <= 8,
+                  s.stream.geometry())
+    finally:
+        s.close()
+
+    # 影像已經是橫的（跟面板原生方向不同）：不用再轉
+    s = Scene(592, 416, (410, 590), 90)
+    try:
+        img = s.show(padded(quadrants(590, 410), 592, 416))
+        check("iPad 已照橫向畫：不轉", s.stream.geometry()[2:] == (0, 1382, 960) and quad_errors(img) <= 8,
+              s.stream.geometry())
+    finally:
+        s.close()
+
+
+def test_messages():
+    old, ipad.PLI_AFTER = ipad.PLI_AFTER, 0.4
+    s = Scene(416, 592, (410, 590))
+    try:
+        full = padded(quadrants(410, 590), 416, 592)
+        s.show(full)
+        s.fake.push(4, {"rotation": 180})       # 只轉方向、沒有新影像
+        img = grab(s.stream)
+        check("種類 4：同一張照新方向再給一次",
+              img is not None and np.abs(img[5, 5, :3].astype(int) - COLORS[3]).max() <= 8)
+        s.fake.push(4, {"rotation": 0})
+        grab(s.stream)
+
+        s.fake.push(5, {"online": False})
+        check("種類 5：離線", until(lambda: not s.stream.online))
+        s.fake.push(5, {"online": True})
+        check("種類 5：回來", until(lambda: s.stream.online))
+
+        enc2 = Encoder(416, 592)           # 伺服器丟過資料：重建解碼器的關鍵影格
+        kind, data = enc2.packet(padded(quadrants(410, 590)[::-1].copy(), 416, 592))
+        s.fake.push(2, data)
+        img = grab(s.stream)
+        check("種類 2：重建解碼器後解得出來", img is not None and np.abs(img[5, 5, :3].astype(int) - COLORS[2]).max() <= 8)
+
+        enc3 = Encoder(592, 416)           # 換解碼設定：另一種大小
+        s.fake.push(3, Fake.make_config(enc3, (590, 410), 0))
+        s.enc = enc3
+        img = s.show(padded(quadrants(590, 410), 592, 416))
+        check("種類 3：換設定後大小跟著變", img is not None and img.shape == (960, 1382, 4) and quad_errors(img) <= 8)
+
+        good = padded(quadrants(590, 410), 592, 416)
+        s.fake.push(1, b"\x00\xff\xff\xff" + b"\x55" * 64)
+        check("壞資料：記一次解碼錯誤", until(lambda: s.stream.stats["errors"] == 1), dict(s.stream.stats))
+        s.fake.push(*s.enc.packet(good))        # 差分：等關鍵影格，丟掉
+        check("壞掉後的差分不給", s.stream.frame(200) is None)
+        check("等不到關鍵影格就 POST /pli", until(lambda: s.fake.plis >= 1, 3), s.fake.plis)
+        check("解碼壞掉超過 1 秒：手上的圖太舊，不算有畫面", until(lambda: not s.stream.live, 2))
+        enc4 = Encoder(592, 416)
+        s.fake.push(0, enc4.packet(good)[1])
+        img = grab(s.stream)
+        check("收到關鍵影格就恢復", img is not None and quad_errors(img) <= 8 and s.stream.live)
+        n = s.fake.plis
+        time.sleep(0.9)
+        check("恢復後不再送 /pli", s.fake.plis == n)
+
+        s.fake.config = Fake.make_config(enc3, (590, 410), 0)       # /codec 給的是現在的設定
+        for q in list(s.fake.subscribers):      # 串流斷掉重連：斷線前的舊圖不能再用
+            q.put(None)
+        check("重連後還沒有新影像：不算有畫面",
+              until(lambda: s.stream.connected and s.stream.latest is None) and not s.stream.live)
+        s.fake.push(0, Encoder(592, 416).packet(good)[1])
+        img = grab(s.stream)
+        check("重連後的新影像拿得到", img is not None and quad_errors(img) <= 8 and s.stream.live)
+    finally:
+        s.close()
+        ipad.PLI_AFTER = old
+    check("close 之後讀取執行緒結束", not s.stream.thread.is_alive())
+    s = Scene(416, 592, (410, 590))         # 畫面不動、卡在讀取中也要馬上關得掉
+    t = time.monotonic()
+    s.stream.close()
+    check(f"卡在讀取時 close 立刻回來（{time.monotonic() - t:.2f} 秒）",
+          time.monotonic() - t < 1 and not s.stream.thread.is_alive())
+    s.fake.close()
+
+
+def test_password():
+    enc = Encoder(416, 592)
+    fake = Fake(enc, (410, 590))
+    s = ipad.Stream(fake.port, "wrong")
+    try:
+        t = time.monotonic()
+        check("密碼錯：拿不到畫面、不卡住", s.frame(600) is None and time.monotonic() - t < 2)
+        check("密碼錯：有講原因", until(lambda: "密碼" in s.error) and fake.refused >= 1, s.error)
+        touch = ipad.Touch(fake.port, "wrong")
+        check("密碼錯：觸控回 False", touch.tap((1, 2)) is False and not fake.touches)
+    finally:
+        s.close()
+        fake.close()
+
+
+# ---------------------------------------------------------------- 3. 觸控
+def test_touch():
+    fake = Fake(Encoder(64, 64))
+    touch = ipad.Touch(fake.port, "pw")
+    try:
+        ok = touch.tap((100, 200))
+        t = fake.touches
+        check("tap：contact 再 release、同一點", ok and [x[1:] for x in t] == [("contact", 100, 200), ("release", 100, 200)])
+        check(f"tap 按住約 50 毫秒（{(t[1][0] - t[0][0]) * 1000:.0f}）", 0.04 <= t[1][0] - t[0][0] < 0.15)
+
+        t.clear()
+        ok = touch.swipe((0, 0), (1000, 500), 160)
+        want = [("contact", 0, 0)] + [("contact", 100 * i, 50 * i) for i in range(1, 11)] + [("release", 1000, 500)]
+        check("swipe：順序和座標", ok and [x[1:] for x in t] == want, [x[1:] for x in t])
+        took = t[-1][0] - t[0][0]
+        gaps = np.diff([x[0] for x in t])
+        check(f"swipe 160 毫秒：全程 {took * 1000:.0f}、每步中位數 {np.median(gaps) * 1000:.1f}",
+              0.165 <= took < 0.3 and 0.012 <= np.median(gaps) <= 0.025)
+        t.clear()
+        check("swipe 太短也至少兩步", touch.swipe((0, 0), (10, 10), 1) and len(t) == 4)
+
+        t.clear()
+        fake.fail_at = 4
+        ok = touch.swipe((0, 0), (1000, 500), 160)
+        fake.fail_at = 0
+        check("拖曳中途失敗：回 False、有補 release",
+              ok is False and [x[1] for x in t] == ["contact"] * 4 + ["release"], [x[1] for x in t])
+
+        t.clear()
+        touch.tap((1, 1))
+        touch.conn.sock.shutdown(socket.SHUT_RDWR)      # 長連線斷了
+        check("連線斷了重連一次", touch.tap((5, 5)) is True and t[-1][1:] == ("release", 5, 5))
+    finally:
+        fake.close()
+    touch.close()
+    t0 = time.monotonic()
+    check("伺服器關掉：tap、swipe 回 False、不卡住",
+          touch.tap((1, 1)) is False and touch.swipe((1, 1), (2, 2), 100) is False and time.monotonic() - t0 < 10)
+
+
+def test_bridge(tmp):
+    """座標換算、不在最前面不送。"""
+    s = Scene(416, 592, (410, 590), 90)
+    bridge = ipad.Bridge.__new__(ipad.Bridge)
+    bridge.game, bridge.front, bridge.was_front = phone.GAME, True, False
+    bridge.stream, bridge.touch = s.stream, ipad.Touch(s.fake.port, "pw")
+    try:
+        up = quadrants(590, 410)
+        native = np.ascontiguousarray(np.rot90(up, 1))
+        s.show(padded(native, 416, 592))
+        W, H = bridge.size()[:2]
+        check("size／window", (W, H) == (1382, 960) and bridge.window() == (0, 0, 1382, 960), bridge.size())
+        bridge.tap(W * 0.25, H * 0.2)       # 轉正畫面左上角那塊（紅）
+        _, _, x, y = s.fake.touches[0]
+        px = native[int(y / 65535 * 590), int(x / 65535 * 410)]
+        check("旋轉 90 的點擊：落在原生畫面的同一塊", tuple(px) == COLORS[0]
+              and abs(x - 0.2 * 65535) <= 1 and abs(y - 0.75 * 65535) <= 1, (x, y, px))
+
+        s.fake.touches.clear()
+        bridge.front = False
+        check("不在最前面：不送", bridge.foreground() == "" and not bridge.tap(1, 1)
+              and not bridge.swipe(1, 1, 2, 2, 50) and not s.fake.touches)
+        bridge.front = True
+        check("回到遊戲：畫面沒動也再給一張", bridge.foreground() == phone.GAME and bridge.frame(500) is not None)
+        s.fake.push(5, {"online": False})
+        until(lambda: not s.stream.online)
+        check("畫面離線：當作不在最前面", bridge.foreground() == "" and not bridge.tap(1, 1) and not s.fake.touches)
+    finally:
+        s.close()
+
+
+# ---------------------------------------------------------------- 4. ipad_link
+def test_front_after():
+    g = phone.GAME
+    f = ipad_link.front_after
+    check("front_after：前景", f({"bundleIdentifier": g, "state_description": "Foreground Running"}, g, False))
+    check("front_after：(selector, args)",
+          f(("applicationStateNotification:", [{"displayID": g, "elevated_state": "ForegroundRunning"}]), g, False))
+    for state in ("Background Running", "Suspended", "Terminated", "Unknown"):
+        check(f"front_after：{state}", f({"appName": g, "state_description": state}, g, True) is False)
+    check("front_after：別的 App 不影響", f({"appName": "com.other", "state_description": "Foreground"}, g, False) is False
+          and f({"appName": "com.other", "state_description": "Suspended"}, g, True) is True)
+    check("front_after：同一批裡只看遊戲那筆",
+          f(("x", [{"appName": "com.other", "state_description": "Foreground"},
+                   {"appName": g, "state_description": "Background"}]), g, True) is False)
+    check("front_after：路徑裡的字不算狀態",
+          f({"id": g, "execName": "/x/Background", "state_description": "Foreground"}, g, False) is True)
+    check("front_after：參數攤平", f(("sel", [g, "Foreground"]), g, False) is True)
+    check("front_after：認不得的照舊", f({"appName": g}, g, True) is True and f(None, g, False) is False
+          and f(b"x", g, True) is True and f({"appName": g + ".widget", "state": "Suspended"}, g, True) is True)
+
+    buf = io.StringIO()
+    out = ipad_link.Out(buf)
+    out.step("甲")
+    out.step("甲")
+    out.step("乙")
+    out.front(True)
+    check("同一句 step 不重複送", [json.loads(l) for l in buf.getvalue().splitlines()] ==
+          [{"t": "step", "text": "甲"}, {"t": "step", "text": "乙"}, {"t": "front", "on": True}])
+
+
+def test_link_serve():
+    """停止時走畫面伺服器自己的 finally。"""
+    from pymobiledevice3.remote.core_device import screen_stream
+    seen = []
+
+    class FakeServer:
+        def __init__(self, rsd, **kw):
+            self.port = kw["http_port"]
+            seen.append(kw["password"])
+
+        async def serve(self):
+            server = await asyncio.start_server(lambda r, w: w.close(), "127.0.0.1", self.port)
+            try:
+                await asyncio.sleep(30)
+            except asyncio.CancelledError:
+                pass
+            finally:
+                server.close()
+                seen.append("收尾")
+
+    async def go():
+        buf = io.StringIO()
+        out, stop = ipad_link.Out(buf), asyncio.Event()
+        asyncio.get_running_loop().call_later(3.0, stop.set)
+        worker = lambda: ipad_link.serve(out, None, ipad.free_port(), "pw", stop)
+        code = await ipad_link.supervise(out, stop, worker)
+        return code, buf.getvalue()
+
+    async def fatal():
+        buf = io.StringIO()
+
+        async def worker():
+            raise ipad_link.Fatal("做不下去")
+        code = await ipad_link.supervise(ipad_link.Out(buf), asyncio.Event(), worker)
+        return code, json.loads(buf.getvalue())
+
+    real, screen_stream.ScreenStreamServer = screen_stream.ScreenStreamServer, FakeServer
+    try:
+        code, text = asyncio.run(go(), loop_factory=asyncio.SelectorEventLoop)
+        check("畫面伺服器開好送 ready、停止時走它的收尾", code == 0 and '"ready"' in text and seen == ["pw", "收尾"],
+              (code, text, seen))
+    finally:
+        screen_stream.ScreenStreamServer = real
+    code, msg = asyncio.run(fatal(), loop_factory=asyncio.SelectorEventLoop)
+    check("做不下去：送 error、代碼 1", code == 1 and msg == {"t": "error", "text": "做不下去"})
+
+
+def test_launch():
+    """遊戲打不開時分得出是沒裝還是別的原因，而且都會自己重試。"""
+    from pymobiledevice3.exceptions import CoreDeviceError
+    from pymobiledevice3.remote.core_device import app_service
+
+    class FakeApps:
+        apps = []
+
+        def __init__(self, rsd):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *a):
+            pass
+
+        async def launch_application(self, game, kill_existing):
+            assert kill_existing is False       # 不可以把打到一半的遊戲關掉
+            raise CoreDeviceError({})
+
+        async def list_apps(self):
+            return self.apps
+
+    def why(apps):
+        FakeApps.apps = apps
+        try:
+            asyncio.run(ipad_link.launch(None, phone.GAME))
+        except ipad_link.Retry as e:
+            return e.text
+    real, app_service.AppServiceService = app_service.AppServiceService, FakeApps
+    ipad_link.log.disabled = True
+    try:
+        check("沒裝遊戲：說沒有、會重試", "沒有 Random Dice" in (why([{"id": "com.other", "n": 1}]) or ""))
+        check("有裝但打不開：請解鎖", "解鎖" in (why([{"id": phone.GAME}]) or ""))
+    finally:
+        app_service.AppServiceService = real
+        ipad_link.log.disabled = False
+
+
+FAKE_LINK = r'''
+import json, os, sys
+folder, mode = sys.argv[1], sys.argv[2]
+runs = os.path.join(folder, mode + ".runs")
+with open(runs, "a") as f:
+    f.write("x")
+def send(**m):
+    print(json.dumps(m, ensure_ascii=False), flush=True)
+assert os.environ["RD_IPAD_PW"] and "--port" in sys.argv and "--game" in sys.argv
+print("亂七八糟的一行", flush=True)
+send(t="step", text="正在準備")
+if mode == "error":
+    send(t="error", text="iPad 上沒有這個遊戲")
+    sys.exit(1)
+send(t="ready")
+send(t="front", on=True)
+if mode == "die" and os.path.getsize(runs) == 1:
+    sys.exit(3)
+sys.stdin.read()
+open(os.path.join(folder, mode + ".closed"), "w").close()
+'''
+
+
+def fake_link(tmp, mode):
+    script = os.path.join(tmp, "fake_link.py")
+    with open(script, "w", encoding="utf-8") as f:
+        f.write(FAKE_LINK)
+    return [sys.executable, "-X", "utf8", "-u", script, tmp, mode]
+
+
+def test_link(tmp):
+    log = os.path.join(tmp, "logs", "link.log")
+    got = []
+    link = ipad.Link(lambda m, port, pw: got.append(m), log, fake_link(tmp, "ok"))
+    check("link：step／ready／front", until(lambda: len(got) >= 3) and [m["t"] for m in got] == ["step", "ready", "front"]
+          and got[0]["text"] == "正在準備" and got[2]["on"] is True, got)
+    link.close()
+    check("link：關 stdin 就收掉", os.path.exists(os.path.join(tmp, "ok.closed")) and link.proc.returncode == 0)
+
+    old, ipad.RESTART_WAIT = ipad.RESTART_WAIT, 0.3
+    try:
+        got = []
+        link = ipad.Link(lambda m, port, pw: got.append(m), log, fake_link(tmp, "die"))
+        check("link：死掉重開", until(lambda: [m["t"] for m in got].count("ready") == 2)
+              and any(m["t"] == "down" for m in got), got)
+        link.close()
+        got = []
+        link = ipad.Link(lambda m, port, pw: got.append(m), log, fake_link(tmp, "error"))
+        check("link：error 之後不重開", until(lambda: not link.thread.is_alive())
+              and [m["t"] for m in got] == ["step", "error", "down"], got)
+        link.close()
+    finally:
+        ipad.RESTART_WAIT = old
+
+
+# ---------------------------------------------------------------- 5. phone.run 整條路
+def make_data(tmp):
+    for d in ("decks", "templates_boss", "templates_phone"):
+        shutil.copytree(os.path.join(HERE, d), os.path.join(tmp, d))
+    os.makedirs(os.path.join(tmp, "templates"))
+    for f in glob.glob(os.path.join(HERE, "templates", "*.npy")):
+        shutil.copy2(f, os.path.join(tmp, "templates"))
+
+
+def listing(d):
+    return {os.path.join(r, f) for r, _, fs in os.walk(d) for f in fs}
+
+
+def test_run(tmp):
+    make_data(tmp)
+    finder = phone.Finder(os.path.join(HERE, "templates_phone", "anchor.npz"))
+    battle = np.zeros((960, 540, 3), np.uint8)     # 合成的對戰畫面：背景範本 + SP 圖示的顏色
+    battle[690:] = finder.gray.astype(np.uint8)[:, :, None]
+    battle[795:812, 75:100] = (133, 201, 204)
+    screen = np.zeros((960, 668, 3), np.uint8)
+    screen[:, 64:604] = battle
+    big = np.asarray(__import__("PIL.Image").Image.fromarray(screen).resize((820, 1180), 2))
+    enc = Encoder(832, 1184)
+    fake = Fake(enc, (820, 1180), password="secret")
+    fake.initial = [message(*enc.packet(padded(big, 832, 1184)))]
+    old = ipad.free_port, ipad.secrets.token_urlsafe
+    ipad.free_port, ipad.secrets.token_urlsafe = lambda: fake.port, lambda n: "secret"
+    before = listing(os.path.join(HERE, "logs"))
+    lines = []
+    bridge = ipad.Bridge(tmp, fake_link(tmp, "run"), echo=lines.append)
+    try:
+        check("Bridge 連上", until(lambda: bridge.connected and bridge.front), bridge.step)
+        out = sys.stdout
+        bridge.start()
+        res = ipad.run_script(bridge, "巨扭", True, tmp)
+        text = "\n".join(lines)
+        check("phone.run --dry：正常結束", res in ("跑完了", "結束（代碼 0）"), f"{res}\n{text}")
+        check("phone.run：有認到對戰畫面、沒有 Traceback、沒點擊",
+              "對戰畫面位置" in text and "Traceback" not in text and not fake.touches, text)
+        check("stdout 有還原", sys.stdout is out)
+
+        lines.clear()
+        bridge.start()
+        threading.Timer(1.0, lambda: setattr(bridge, "why", "按了停止")).start()
+        res = ipad.run_script(bridge, "巨扭", False, tmp)
+        check("第二次跑、畫面沒動也拿得到圖、按停止會停", res == "已停止：按了停止", f"{res}\n" + "\n".join(lines))
+        check("紀錄寫進 logs/ipad_*.log", "已停止" in open(bridge.log_file, encoding="utf-8").read())
+
+        lines.clear()
+        bridge.why = ""
+        code = ipad.check_link(bridge, 1, tmp)
+        text = "\n".join(lines)
+        check("--check：存圖、印統計、找得到對戰畫面、不點",
+              code == 0 and os.path.exists(os.path.join(tmp, "logs", "ipad_check", "000.png"))
+              and all(w in text for w in ("影像 832x1184", "張／秒", "colorspace", "Finder：左")) and not fake.touches, text)
+    finally:
+        bridge.close()
+        fake.close()
+        ipad.free_port, ipad.secrets.token_urlsafe = old
+    check("關掉後連線程式收掉", os.path.exists(os.path.join(tmp, "run.closed")))
+    check("專案的 logs/ 沒有新檔", listing(os.path.join(HERE, "logs")) == before)
+
+
+def main():
+    if os.name == "nt":         # 電腦上另有實驗在跑
+        import ctypes
+        k = ctypes.windll.kernel32
+        k.GetCurrentProcess.restype = ctypes.c_void_p
+        k.SetPriorityClass(ctypes.c_void_p(k.GetCurrentProcess()), 0x40)
+    t0 = time.time()
+    check("ipad.py 擋掉 psutil：主程式不會去調雷電", NO_PSUTIL)
+    tmp = tempfile.mkdtemp(prefix="rdipad_")
+    try:
+        test_geometry()
+        test_decode()
+        test_rotation()
+        test_messages()
+        test_password()
+        test_touch()
+        test_bridge(tmp)
+        test_front_after()
+        test_link_serve()
+        test_launch()
+        test_link(tmp)
+        test_run(tmp)
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+    print(f"耗時 {time.time() - t0:.1f} 秒，通過 {N_OK} 項，失敗 {len(FAILS)} 項")
+    if FAILS:
+        print("失敗項目：" + "、".join(FAILS))
+        sys.exit(1)
+    print("全部通過")
+
+
+if __name__ == "__main__":
+    main()
