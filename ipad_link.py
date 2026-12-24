@@ -234,6 +234,15 @@ def has_display_service(rsd):
     return True
 
 
+async def clear_old(rsd):
+    """結束上次留在 iPad 上的連線。拔線、Wi-Fi 斷掉、程式被砍都來不及收尾，手指會一直算按著（拖到一半的骰子懸在半空）。"""
+    from pymobiledevice3.remote.core_device.display_service import DisplayService
+    try:
+        await asyncio.wait_for(DisplayService.stop_all_streams(rsd), 6)
+    except Exception:
+        log.debug("清不掉上次的連線", exc_info=True)
+
+
 async def launch(rsd, game):
     """把遊戲叫到最前面，已經在跑的不會重開。用 DVT 叫只要 0.1 秒（CoreDevice 的 launchapplication 要 12 秒）。"""
     from pymobiledevice3.remote.core_device.app_service import AppServiceService
@@ -248,6 +257,13 @@ async def launch(rsd, game):
             if not any(game in a.values() for a in await apps.list_apps()):
                 raise Retry("iPad 上沒有 Random Dice，裝好會自動繼續", 10)
         raise Retry("遊戲打不開，請把 iPad 解鎖")
+
+
+async def is_front(rsd, game):
+    from pymobiledevice3.services.dvt.instruments.device_info import DeviceInfo
+    from pymobiledevice3.services.dvt.instruments.dvt_provider import DvtProvider
+    async with DvtProvider(rsd) as dvt, DeviceInfo(dvt) as info:
+        return in_front(await info.proclist(), game)[0]
 
 
 async def watch_front(out, rsd, game):
@@ -357,10 +373,14 @@ async def session(out, port, password, game, stop):
                 await asyncio.wait_for(mount(rsd, replace=tries == 1), 120)
                 tries += 1
                 continue                            # 重開通道才看得到新的功能
-            if out.bring:           # 斷線重連時不叫：使用者可能正在用別的 App，不能把人拉走
+            await clear_old(rsd)
+            # 斷線重連時，遊戲不在最前面就不叫：使用者可能正在用別的 App，不能把人拉走。
+            # 在最前面的話還是要叫一次：有一次重連沒叫，之後拖曳有效、按鈕全部沒反應，50 秒召喚不了（2026-12-24 合作對局）
+            if out.bring:
                 out.step("正在打開遊戲")
+            if out.bring or await asyncio.wait_for(is_front(rsd, game), OPEN_LIMIT):
                 await asyncio.wait_for(launch(rsd, game), OPEN_LIMIT)
-                out.bring = False
+            out.bring = False
             watcher = asyncio.ensure_future(watch_front(out, rsd, game))
             try:
                 await serve(out, rsd, port, password, stop)

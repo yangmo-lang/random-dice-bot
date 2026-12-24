@@ -729,7 +729,7 @@ def test_session():
             return result
         return f
     fakes = {"find_device": rec("找", ("U", False)), "check_device": rec("查"), "download_image": rec("下載"), "mount": rec("掛"),
-             "launch": rec("叫"), "watch_front": rec("看"), "serve": rec("播"), "OPEN_LIMIT": 0.3,
+             "clear_old": rec("清"), "is_front": rec("問", False), "launch": rec("叫"), "watch_front": rec("看"), "serve": rec("播"), "OPEN_LIMIT": 0.3,
              "has_display_service": lambda rsd: has.pop(0) if has else True}
     old = {k: getattr(ipad_link, k) for k in fakes}
     real, userspace_tunnel.UserspaceRsdTunnel = userspace_tunnel.UserspaceRsdTunnel, Tunnel
@@ -746,9 +746,13 @@ def test_session():
     try:
         run()
         check("第一次連上：不用檢查映像、把遊戲叫出來",
-              [x for x in did if x != "看"] == ["找", "查", "下載", "開", "叫", "播", "關"], did)
+              [x for x in did if x != "看"] == ["找", "查", "下載", "開", "清", "叫", "播", "關"], did)
         run()
-        check("重連：不再叫遊戲", "叫" not in did and "播" in did, did)
+        check("重連、使用者在用別的 App：不叫遊戲，先清掉上次殘留的連線",
+              [x for x in did if x != "看"] == ["找", "查", "下載", "開", "清", "問", "播", "關"], did)
+        ipad_link.is_front = rec("問", True)
+        run()
+        check("重連、遊戲還在最前面：跟第一次一樣叫一次", [x for x in did if x != "看"][4:7] == ["清", "問", "叫"], did)
         has[:] = [False, True]
         run()
         check("剛重新開機：掛映像、重開通道", did[3:7] == ["開", "掛", "關", "開"] and "播" in did, did)
