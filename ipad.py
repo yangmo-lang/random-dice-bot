@@ -532,6 +532,16 @@ class Link:
 
 
 # ---------------------------------------------------------------- 給 phone.run 的 j
+def battery_text(b):
+    """(字, 要不要提醒：0 = 沒事、1 = 沒接電、2 = 沒接電又快沒電)。b = 連線程式的 battery 訊息，還沒收到是 None。"""
+    if not b:
+        return "", 0
+    if b["plugged"]:
+        state = "已充飽" if b["full"] else "充電中" if b["charging"] else "有接電"     # 接電腦 USB 常常只夠打平，不算在充
+        return f"電量 {b['level']}% · {state}", 0
+    return f"電量 {b['level']}% · 沒接電", 2 if b["level"] <= 20 else 1
+
+
 class Bridge:
     def __init__(self, data_dir=HERE, link_cmd=None, echo=None, game=phone.GAME):
         self.game = game
@@ -540,6 +550,7 @@ class Bridge:
         self.step = "正在啟動連線程式"
         self.front = False
         self.panel = 0          # 面板裝的角度
+        self.battery = None     # 最近一次的 battery 訊息
         self.stream = self.touch = None
         self.lock = threading.Lock()
         self.was_front = False
@@ -565,6 +576,8 @@ class Bridge:
             self.step = "iPad 畫面連線中"
         elif kind == "panel":
             self.panel = msg.get("rot", 0)
+        elif kind == "battery":
+            self.battery = msg
         elif kind == "front":
             self.front = bool(msg.get("on"))
         elif kind == "error":
@@ -793,6 +806,8 @@ class App:
         card.pack(fill="x", padx=16, pady=(0, 6))
         self.dot = tk.Label(card, text="●", bg=L.CARD, fg=L.WARN, font=f["b"])
         self.dot.pack(side="left", padx=(12, 6), pady=8, anchor="n")
+        self.battery = tk.Label(card, text="", bg=L.CARD, fg=L.DIM, font=f["n"])
+        self.battery.pack(side="right", padx=(0, 12), pady=8, anchor="n")     # 先放右邊，左邊的字才知道剩多寬
         self.status = tk.Label(card, text="", bg=L.CARD, fg=L.TEXT, font=f["n"], anchor="w", justify="left")
         self.status.pack(side="left", fill="x", expand=True, pady=8, padx=(0, 12))
         self.status.bind("<Configure>", lambda e: self.status.config(wraplength=e.width - 8))
@@ -876,6 +891,8 @@ class App:
             color, text = L.WARN, b.step
         self.dot.config(fg=color)
         self.status.config(text=text)
+        text, warn = battery_text(b.battery if b.connected else None)
+        self.battery.config(text=text, fg=(L.DIM, L.WARN, L.BAD)[warn])
         if self.running:
             want = ("■ 停止", "#3a1f27", L.BAD, True)
         else:

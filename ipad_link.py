@@ -20,6 +20,7 @@ MEDIA_IN_USE = 9022         # 相機／麥克風被別的 App 占用
 TRUST_SHOW_AFTER = 2.0      # 配對超過這麼久，八成在等使用者按「信任」
 OPEN_LIMIT = 15.0           # 開通道、叫出遊戲最多等幾秒（正常不到 2 秒），過了就重來
 FRONT_EVERY = 0.3           # 隔幾秒問一次誰在最前面
+BATTERY_EVERY = 30.0        # 隔幾秒讀一次電量
 ALWAYS_FRONT = {"com.apple.InputUI"}        # 鍵盤服務，一直都算前景
 log = logging.getLogger("ipad_link")
 
@@ -292,6 +293,21 @@ async def watch_front(out, rsd, game):
         await asyncio.sleep(2)
 
 
+async def watch_battery(out, rsd):
+    """電量給視窗看。讀不到就算了，不能影響打。"""
+    from pymobiledevice3.services.diagnostics import DiagnosticsService
+    while True:
+        try:
+            async with asyncio.timeout(10), DiagnosticsService(rsd) as service:
+                b = await service.get_battery_info()
+            if b is not None and b.level is not None:
+                out.send(t="battery", level=b.level, plugged=bool(b.external_connected), charging=bool(b.is_charging),
+                         full=bool(b.fully_charged))
+        except Exception:
+            log.debug("讀不到電量", exc_info=True)
+        await asyncio.sleep(BATTERY_EVERY)
+
+
 async def wait_port(port, task):
     """畫面伺服器開始接受連線；task 先結束了回 False。"""
     while not task.done():
@@ -384,12 +400,13 @@ async def session(out, port, password, game, stop):
             if out.bring or await asyncio.wait_for(is_front(rsd, game), OPEN_LIMIT):
                 await asyncio.wait_for(launch(rsd, game), OPEN_LIMIT)
             out.bring, out.checked = False, True
-            watcher = asyncio.ensure_future(watch_front(out, rsd, game))
+            watchers = [asyncio.ensure_future(w) for w in (watch_front(out, rsd, game), watch_battery(out, rsd))]
             try:
                 await serve(out, rsd, port, password, stop)
             finally:
-                watcher.cancel()
-                await asyncio.wait({watcher})
+                for w in watchers:
+                    w.cancel()
+                await asyncio.wait(watchers)
             return
 
 

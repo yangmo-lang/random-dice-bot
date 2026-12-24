@@ -612,6 +612,54 @@ def test_link_serve():
     check("做不下去：送 error、代碼 1", code == 1 and msg == {"t": "error", "text": "做不下去"})
 
 
+def test_battery():
+    """電量：讀到就送、讀不到照樣繼續；視窗上的字。"""
+    from pymobiledevice3.services import diagnostics
+    replies = [None, OSError("讀不到"), diagnostics.BatteryInfo(),
+               diagnostics.BatteryInfo(level=79, is_charging=True, external_connected=True, fully_charged=False)]
+
+    class Fake:
+        def __init__(self, rsd):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *a):
+            pass
+
+        async def get_battery_info(self):
+            r = replies.pop(0)
+            if isinstance(r, Exception):
+                raise r
+            return r
+
+    async def go():
+        task = asyncio.ensure_future(ipad_link.watch_battery(ipad_link.Out(buf), None))
+        while replies:
+            await asyncio.sleep(0.01)
+        await asyncio.sleep(0.05)
+        task.cancel()
+        await asyncio.wait({task})
+        return task.cancelled()
+    buf = io.StringIO()
+    old, ipad_link.BATTERY_EVERY = (diagnostics.DiagnosticsService, ipad_link.BATTERY_EVERY), 0.01
+    diagnostics.DiagnosticsService, ipad_link.log.disabled = Fake, True
+    try:
+        # 最後一次之後 replies 空了會 IndexError，也算「讀不到」：一樣要活著，直到被取消
+        stopped = asyncio.run(go(), loop_factory=asyncio.SelectorEventLoop)
+        got = [json.loads(l) for l in buf.getvalue().splitlines()]
+        check("電量：讀不到就跳過、讀到就送、取消就停", stopped
+              and got == [{"t": "battery", "level": 79, "plugged": True, "charging": True, "full": False}], got)
+    finally:
+        (diagnostics.DiagnosticsService, ipad_link.BATTERY_EVERY), ipad_link.log.disabled = old, False
+    b = lambda level, plugged=False, charging=False, full=False: ipad.battery_text(
+        {"level": level, "plugged": plugged, "charging": charging, "full": full})
+    check("電量的字", [ipad.battery_text(None), b(79, True, True), b(42, True), b(100, True, False, True), b(41), b(20)] ==
+          [("", 0), ("電量 79% · 充電中", 0), ("電量 42% · 有接電", 0), ("電量 100% · 已充飽", 0),
+           ("電量 41% · 沒接電", 1), ("電量 20% · 沒接電", 2)])
+
+
 def test_download():
     """下載開發者映像時不卡住連線程式；停止不用等它；失敗就繼續。"""
     from pymobiledevice3.services import cryptexd
@@ -730,7 +778,7 @@ def test_session():
             return result
         return f
     fakes = {"find_device": rec("找", ("U", False)), "check_device": rec("查"), "download_image": rec("下載"), "mount": rec("掛"),
-             "clear_old": rec("清"), "is_front": rec("問", False), "launch": rec("叫"), "watch_front": rec("看"), "serve": rec("播"), "OPEN_LIMIT": 0.3,
+             "clear_old": rec("清"), "is_front": rec("問", False), "launch": rec("叫"), "watch_front": rec("看"), "watch_battery": rec("電"), "serve": rec("播"), "OPEN_LIMIT": 0.3,
              "has_display_service": lambda rsd: has.pop(0) if has else True}
     old = {k: getattr(ipad_link, k) for k in fakes}
     real, userspace_tunnel.UserspaceRsdTunnel = userspace_tunnel.UserspaceRsdTunnel, Tunnel
@@ -748,15 +796,15 @@ def test_session():
     try:
         run()
         check("第一次連上：不用檢查映像、把遊戲叫出來",
-              [x for x in did if x != "看"] == ["找", "查", "下載", "開", "清", "叫", "播", "關"], did)
+              [x for x in did if x not in ("看", "電")] == ["找", "查", "下載", "開", "清", "叫", "播", "關"], did)
         run()
         check("重連、使用者在用別的 App：不叫遊戲，先清掉上次殘留的連線",
-              [x for x in did if x != "看"] == ["找", "查", "下載", "開", "清", "問", "播", "關"], did)
+              [x for x in did if x not in ("看", "電")] == ["找", "查", "下載", "開", "清", "問", "播", "關"], did)
         run(checked=True)
-        check("上一輪有連上：不用再查一次 iPad", [x for x in did if x != "看"] == ["找", "開", "清", "問", "播", "關"] and out.checked, did)
+        check("上一輪有連上：不用再查一次 iPad", [x for x in did if x not in ("看", "電")] == ["找", "開", "清", "問", "播", "關"] and out.checked, did)
         ipad_link.is_front = rec("問", True)
         run()
-        check("重連、遊戲還在最前面：跟第一次一樣叫一次", [x for x in did if x != "看"][4:7] == ["清", "問", "叫"], did)
+        check("重連、遊戲還在最前面：跟第一次一樣叫一次", [x for x in did if x not in ("看", "電")][4:7] == ["清", "問", "叫"], did)
         has[:] = [False, True]
         run()
         check("剛重新開機：掛映像、重開通道", did[3:7] == ["開", "掛", "關", "開"] and "播" in did, did)
@@ -962,6 +1010,7 @@ def main():
         test_link_serve()
         test_launch()
         test_download()
+        test_battery()
         test_wifi(tmp)
         test_session()
         test_link(tmp)
