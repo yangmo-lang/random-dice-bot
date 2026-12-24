@@ -639,6 +639,63 @@ def test_download():
         ipad_link.log.disabled = False
 
 
+def test_wifi(tmp):
+    """有線用線；沒有就走 Wi-Fi：先試上次的 IP，不行才用找的，找到就記住。"""
+    from pymobiledevice3 import lockdown, usbmux
+    from pymobiledevice3.exceptions import NoDeviceConnectedError
+    calls, alive, usb = [], set(), []
+
+    class Client:
+        udid = "WIFI"
+
+        def __init__(self, hostname):
+            self.hostname = hostname
+
+        async def close(self):
+            calls.append("關")
+
+    async def connect(hostname=None):
+        calls.append(hostname)
+        if hostname not in alive:
+            raise NoDeviceConnectedError()
+        return Client(hostname or "10.0.0.9")
+
+    async def devices():
+        return usb
+
+    def find(timeout=0.5):
+        calls.clear()
+        buf = io.StringIO()
+
+        async def go():
+            return await asyncio.wait_for(ipad_link.find_device(ipad_link.Out(buf)), timeout)
+        try:
+            return asyncio.run(go(), loop_factory=asyncio.SelectorEventLoop), buf.getvalue()
+        except asyncio.TimeoutError:
+            return None, buf.getvalue()
+    old = lockdown.create_using_mobdev2, usbmux.list_devices, ipad_link.WIFI_FILE
+    lockdown.create_using_mobdev2, usbmux.list_devices = connect, devices
+    ipad_link.WIFI_FILE = os.path.join(tmp, "wifi.txt")
+    try:
+        got, text = find()
+        check("沒線、Wi-Fi 也沒有：請使用者接線", got is None and ipad_link.NO_DEVICE in text, (got, text))
+        alive.add(None)
+        got, _ = find()
+        check("第一次用 Wi-Fi：找到並記住 IP", got == ("WIFI", True) and open(ipad_link.WIFI_FILE).read() == "10.0.0.9"
+              and calls == [None, "關"], (got, calls))
+        alive.add("10.0.0.9")
+        got, _ = find()
+        check("之後直接連上次的 IP", got == ("WIFI", True) and calls == ["10.0.0.9", "關"], (got, calls))
+        alive.discard("10.0.0.9")
+        got, _ = find()
+        check("IP 換了：再用找的", got == ("WIFI", True) and calls == ["10.0.0.9", None, "關"], (got, calls))
+        usb.append(type("Dev", (), {"serial": "USB", "is_usb": True}))
+        got, _ = find()
+        check("有接線就用線", got == ("USB", False) and not calls, (got, calls))
+    finally:
+        lockdown.create_using_mobdev2, usbmux.list_devices, ipad_link.WIFI_FILE = old
+
+
 def test_launch():
     """遊戲打不開時分得出是沒裝還是別的原因，而且都會自己重試。"""
     from pymobiledevice3.remote.core_device import app_service
@@ -822,6 +879,7 @@ def main():
         test_link_serve()
         test_launch()
         test_download()
+        test_wifi(tmp)
         test_link(tmp)
         test_run(tmp)
     finally:

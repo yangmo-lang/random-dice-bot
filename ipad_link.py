@@ -23,6 +23,7 @@ log = logging.getLogger("ipad_link")
 
 NO_DRIVER = "電腦還沒裝 Apple 的 iPad 驅動程式"
 NO_DEVICE = "請用 USB 線把 iPad 接上電腦，並解鎖"
+WIFI_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "logs", "ipad_wifi.txt")     # 上次的 IP
 TRUST = "請在 iPad 按「信任」，並輸入密碼"
 DEV_MODE = "請在 iPad 打開：設定 → 隱私權與安全性 → 開發者模式，照畫面重新開機"
 
@@ -81,9 +82,41 @@ def in_front(procs, game):
     return game in front and not others, others
 
 
+async def over_wifi():
+    """走區網連一台配對過、開了 Wi-Fi 連線的 iPad；找不到就丟例外。
+    先試上次的 IP（0.4 秒）：在 Windows 上用 mDNS 找，常常好幾次才有一次回應（2026-12-24 實測）。"""
+    from pymobiledevice3.exceptions import PyMobileDevice3Exception
+    from pymobiledevice3.lockdown import create_using_mobdev2
+    try:
+        with open(WIFI_FILE, encoding="utf-8") as f:
+            return await asyncio.wait_for(create_using_mobdev2(f.read().strip()), 5)
+    except (OSError, asyncio.TimeoutError, PyMobileDevice3Exception):
+        log.debug("上次的 IP 連不上", exc_info=True)
+    lockdown = await create_using_mobdev2()
+    try:
+        with open(WIFI_FILE, "w", encoding="utf-8") as f:
+            f.write(lockdown.hostname)
+    except OSError:
+        pass
+    return lockdown
+
+
+async def wifi_tunnel():
+    """給 UserspaceRsdTunnel：它自己只會走 USB。"""
+    from pymobiledevice3.remote.tunnel_service import CoreDeviceTunnelProxy
+    from pymobiledevice3.remote.userspace_tunnel import TunnelProvider
+    lockdown = await over_wifi()
+    try:
+        return TunnelProvider(await CoreDeviceTunnelProxy.create(lockdown), lockdown)
+    except BaseException:
+        await lockdown.close()
+        raise
+
+
 async def find_device(out):
+    """(序號, 是不是走 Wi-Fi)。接著線就用線。"""
     from pymobiledevice3 import usbmux
-    from pymobiledevice3.exceptions import ConnectionFailedError
+    from pymobiledevice3.exceptions import ConnectionFailedError, PyMobileDevice3Exception
     while True:
         try:
             devices = [d for d in await usbmux.list_devices() if d.is_usb]
@@ -93,7 +126,14 @@ async def find_device(out):
             await asyncio.sleep(2)
             continue
         if devices:
-            return devices[0].serial
+            return devices[0].serial, False
+        try:
+            lockdown = await over_wifi()
+            await lockdown.close()
+            out.step("用 Wi-Fi 找到 iPad")
+            return lockdown.udid, True
+        except (OSError, PyMobileDevice3Exception):
+            log.debug("Wi-Fi 上找不到", exc_info=True)
         out.step(NO_DEVICE)
         await asyncio.sleep(1)
 
@@ -118,9 +158,9 @@ async def pair(out, udid):
             task.cancel()
 
 
-async def check_device(out, udid):
+async def check_device(out, udid, wifi):
     """配對、版本、開發者模式。"""
-    lockdown = await pair(out, udid)
+    lockdown = await (over_wifi() if wifi else pair(out, udid))
     try:
         version = lockdown.product_version
         if int(version.split(".")[0]) < 27:
@@ -288,12 +328,12 @@ async def serve(out, rsd, port, password, stop):
 async def session(out, port, password, game, stop):
     """從找裝置到斷線的一輪。"""
     from pymobiledevice3.remote.userspace_tunnel import UserspaceRsdTunnel
-    udid = await find_device(out)
-    await check_device(out, udid)
+    udid, wifi = await find_device(out)
+    await check_device(out, udid, wifi)
     await download_image(out)
     mounted = replaced = False
     while True:
-        async with UserspaceRsdTunnel(serial=udid) as rsd:
+        async with UserspaceRsdTunnel(serial=udid, provider_factory=wifi_tunnel if wifi else None) as rsd:
             if not mounted:
                 out.step("正在準備 iPad")
                 mounted = True
