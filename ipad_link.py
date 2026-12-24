@@ -3,7 +3,7 @@
     python -X utf8 -u ipad_link.py --port N --game com.percent.royaldice      密碼在環境變數 RD_IPAD_PW
 
 stdout 每行一個 JSON（step／ready／front／error），紀錄寫 stderr。stdin 讀到 EOF（爸爸不在了）就收尾離開。
-pymobiledevice3 到用的時候才 import：front_after 這種純函式沒裝也能測。
+pymobiledevice3 到用的時候才 import：in_front 這種純函式沒裝也能測。
 """
 import argparse
 import asyncio
@@ -17,6 +17,8 @@ GAME = "com.percent.royaldice"
 DISPLAY_SERVICE = "com.apple.coredevice.displayservice"
 MEDIA_IN_USE = 9022         # 相機／麥克風被別的 App 占用
 TRUST_SHOW_AFTER = 2.0      # 配對超過這麼久，八成在等使用者按「信任」
+FRONT_EVERY = 0.3           # 隔幾秒問一次誰在最前面
+ALWAYS_FRONT = {"com.apple.InputUI"}        # 鍵盤服務，一直都算前景
 log = logging.getLogger("ipad_link")
 
 NO_DRIVER = "電腦還沒裝 Apple 的 iPad 驅動程式"
@@ -64,31 +66,19 @@ class Out:
         self.send(t="front", on=on)
 
 
-def _containers(x):
-    if isinstance(x, dict):
-        yield x, list(x.items())
-        for v in x.values():
-            yield from _containers(v)
-    elif isinstance(x, (list, tuple)):
-        yield x, [(None, v) for v in x]
-        for v in x:
-            yield from _containers(v)
+def turns(display):
+    """(影像要順時針轉幾度才會正, 面板裝的角度)。pymobiledevice3 只看 currentOrientation，沒算面板本身是怎麼裝的：
+    iPad mini 6 的面板是橫的（nativeOrientation = rot270），直拿時 currentOrientation 是 rot0，影像卻是躺著的。"""
+    now, native = (int((display.get(k) or "rot0")[3:]) for k in ("currentOrientation", "nativeOrientation"))
+    return (now - native) % 360, native
 
 
-def front_after(payload, game, on):
-    """DVT 的 App 狀態通知 → 遊戲在不在最前面。跟遊戲無關的事件不改變 on。"""
-    for _, items in _containers(payload):
-        if not any(isinstance(v, str) and v == game for _, v in items):
-            continue
-        texts = [(str(k).lower(), v) for k, v in items if isinstance(v, str) and v != game]
-        # 有名字像狀態的欄位就只看它們：執行檔路徑之類的字串不算
-        states = [v for k, v in texts if "state" in k] or [v for _, v in texts]
-        for v in states:
-            if "Foreground" in v:
-                return True
-            if any(w in v for w in ("Background", "Suspended", "Terminated", "Unknown")):
-                return False
-    return on
+def in_front(procs, game):
+    """行程清單 → (遊戲在不在最前面, 擋在前面的別的 App)。切換 App 的動畫中兩個都算前景，那時就當作不在。"""
+    front = {p.get("bundleIdentifier") or p.get("name") for p in procs
+             if p.get("foregroundRunning") and p.get("isApplication")}
+    others = sorted(front - {game} - ALWAYS_FRONT)
+    return game in front and not others, others
 
 
 async def find_device(out):
@@ -144,6 +134,44 @@ async def check_device(out, udid):
         await lockdown.close()
 
 
+async def in_thread(fn):
+    """在另一條執行緒跑會卡很久的 fn。不用 asyncio.to_thread：它結束程式時會等 fn 做完，停止要馬上停。"""
+    loop = asyncio.get_running_loop()
+    done = loop.create_future()
+
+    def finish(result, error):
+        if not done.done():
+            done.set_exception(error) if error else done.set_result(result)
+
+    def work():
+        result = error = None
+        try:
+            result = fn()
+        except Exception as e:
+            error = e
+        try:
+            loop.call_soon_threadsafe(finish, result, error)
+        except RuntimeError:
+            pass            # 已經停了
+    threading.Thread(target=work, daemon=True).start()
+    return await done
+
+
+async def download_image(out):
+    """先把開發者映像抓到快取，再開通道：函式庫在通道裡下載會卡住整條連線。沒網路就算了，可能早就掛好了。"""
+    from pymobiledevice3.services.cryptexd import fetch_cryptex_ddi
+    task = asyncio.ensure_future(in_thread(fetch_cryptex_ddi))
+    try:
+        if not (await asyncio.wait({task}, timeout=1))[0]:
+            out.step("正在下載 iPad 要用的開發者映像（約 20 MB，只有第一次）")
+        await task
+    except asyncio.CancelledError:
+        task.cancel()
+        raise
+    except Exception:
+        log.exception("開發者映像下載失敗")
+
+
 async def mount(rsd, replace=False):
     """掛開發者映像；回傳有沒有真的掛了東西（有的話要重開通道才看得到新服務）。"""
     from pymobiledevice3.exceptions import AlreadyMountedError
@@ -165,42 +193,43 @@ def has_display_service(rsd):
 
 
 async def launch(rsd, game):
-    from pymobiledevice3.exceptions import CoreDeviceError
+    """把遊戲叫到最前面，已經在跑的不會重開。用 DVT 叫只要 0.1 秒（CoreDevice 的 launchapplication 要 12 秒）。"""
     from pymobiledevice3.remote.core_device.app_service import AppServiceService
-    async with AppServiceService(rsd) as apps:
-        try:
-            await apps.launch_application(game, kill_existing=False)
-        except CoreDeviceError:
-            log.exception("遊戲打不開")
+    from pymobiledevice3.services.dvt.instruments.dvt_provider import DvtProvider
+    from pymobiledevice3.services.dvt.instruments.process_control import ProcessControl
+    try:
+        async with DvtProvider(rsd) as dvt, ProcessControl(dvt) as control:
+            await control.launch(game, kill_existing=False)
+    except Exception:
+        log.exception("遊戲打不開")
+        async with AppServiceService(rsd) as apps:
             if not any(game in a.values() for a in await apps.list_apps()):
                 raise Retry("iPad 上沒有 Random Dice，裝好會自動繼續", 10)
-            raise Retry("遊戲打不開，請把 iPad 解鎖")
+        raise Retry("遊戲打不開，請把 iPad 解鎖")
 
 
 async def watch_front(out, rsd, game):
-    """看 App 狀態通知。通道斷了先當作不在最前面，重開後重新叫出遊戲才算。"""
+    """一直看遊戲在不在最前面。問一次約 0.35 秒，離開遊戲 1 秒內會知道。
+    不用 App 狀態通知：它只說 Running／Suspended，按 Home 離開後好幾秒都還是 Running。"""
+    from pymobiledevice3.services.dvt.instruments.device_info import DeviceInfo
     from pymobiledevice3.services.dvt.instruments.dvt_provider import DvtProvider
-    from pymobiledevice3.services.dvt.instruments.notifications import Notifications
-    on, again = True, False
+    last = None
     while True:
         try:
-            async with DvtProvider(rsd) as dvt, Notifications(dvt) as events:
-                if again:
-                    await launch(rsd, game)
-                    on = True
-                    out.front(on)
-                async for payload in events:
-                    log.debug("App 狀態通知：%r", payload)
-                    now = front_after(payload, game, on)
-                    if now != on:
-                        on = now
-                        out.front(on)
+            async with DvtProvider(rsd) as dvt, DeviceInfo(dvt) as info:
+                while True:
+                    now = in_front(await asyncio.wait_for(info.proclist(), 5), game)
+                    if now != last:
+                        log.info("遊戲在最前面：%s，別的 App：%s", *now)
+                        out.front(now[0])
+                        last = now
+                    await asyncio.sleep(FRONT_EVERY)
         except asyncio.CancelledError:
             raise
         except Exception:
-            log.exception("App 狀態通知斷了")
-        on, again = False, True
-        out.front(on)
+            log.exception("問不到誰在最前面")
+        last = None
+        out.front(False)
         await asyncio.sleep(2)
 
 
@@ -220,8 +249,14 @@ async def wait_port(port, task):
 async def serve(out, rsd, port, password, stop):
     """開畫面伺服器直到斷線或 stop。收尾一定走 serve() 自己的 finally，不然 iPad 會卡在「被錄影中」。"""
     from pymobiledevice3.remote.core_device.display_service import DisplayService
-    from pymobiledevice3.remote.core_device.screen_stream import ScreenStreamServer
-    server = ScreenStreamServer(rsd, bind="127.0.0.1", http_port=port, password=password, audio_default_on=False)
+    from pymobiledevice3.remote.core_device import screen_stream
+
+    def upright(display):
+        rot, native = turns(display)
+        out.send(t="panel", rot=native)     # 觸控座標不管面板怎麼裝，ipad.py 要知道這個才換算得對
+        return rot
+    screen_stream.display_rotation = upright
+    server = screen_stream.ScreenStreamServer(rsd, bind="127.0.0.1", http_port=port, password=password, audio_default_on=False)
     out.serving = True
     task = asyncio.ensure_future(server.serve())
     stopper = asyncio.ensure_future(stop.wait())
@@ -255,11 +290,12 @@ async def session(out, port, password, game, stop):
     from pymobiledevice3.remote.userspace_tunnel import UserspaceRsdTunnel
     udid = await find_device(out)
     await check_device(out, udid)
+    await download_image(out)
     mounted = replaced = False
     while True:
         async with UserspaceRsdTunnel(serial=udid) as rsd:
             if not mounted:
-                out.step("正在準備 iPad（第一次要下載，約一分鐘）")
+                out.step("正在準備 iPad")
                 mounted = True
                 if await mount(rsd):
                     continue        # 重開通道
@@ -271,7 +307,6 @@ async def session(out, port, password, game, stop):
                 continue
             out.step("正在打開遊戲")
             await launch(rsd, game)
-            out.front(True)
             watcher = asyncio.ensure_future(watch_front(out, rsd, game))
             try:
                 await serve(out, rsd, port, password, stop)

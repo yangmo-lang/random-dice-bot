@@ -51,7 +51,7 @@ def layout(dw, dh):
 
 
 def native_point(u, v, rot):
-    """轉正後畫面的比例座標 → 面板原生方向的比例座標。rot = 順時針轉幾度才會正。"""
+    """轉正後畫面的比例座標 → 還沒轉之前的比例座標。rot = 順時針轉幾度才會正。"""
     rot %= 360
     if rot == 90:
         return v, 1 - u
@@ -499,6 +499,7 @@ class Bridge:
         self.fatal = ""         # 連線程式說做不下去
         self.step = "正在啟動連線程式"
         self.front = False
+        self.panel = 0          # 面板裝的角度
         self.stream = self.touch = None
         self.lock = threading.Lock()
         self.was_front = False
@@ -520,6 +521,8 @@ class Bridge:
                     if not self.link_closing():
                         self.stream, self.touch = Stream(port, password), Touch(port, password)
             self.step = "iPad 畫面連線中"
+        elif kind == "panel":
+            self.panel = msg.get("rot", 0)
         elif kind == "front":
             self.front = bool(msg.get("on"))
         elif kind == "error":
@@ -595,8 +598,10 @@ class Bridge:
         return s.frame(timeout_ms)
 
     def _device_point(self, stream, x, y):
-        rot, W, H = stream.geometry()[2:]
-        u, v = native_point(x / W, y / H, rot)
+        """觸控座標永遠照 iPad 直拿的方向，跟面板怎麼裝無關（2026-12-24 在 iPad mini 6 上試出來的）。
+        stream.rotation 是影像要轉的角度，加回面板的角度就是畫面目前相對於直拿轉了幾度。"""
+        W, H = stream.geometry()[3:]
+        u, v = native_point(x / W, y / H, stream.rotation + self.panel)
         return tuple(min(max(round(a * 65535), 0), 65535) for a in (u, v))
 
     def tap(self, x, y):

@@ -498,7 +498,7 @@ def test_bridge(tmp):
     """座標換算、不在最前面不送。"""
     s = Scene(416, 592, (410, 590), 90)
     bridge = ipad.Bridge.__new__(ipad.Bridge)
-    bridge.game, bridge.front, bridge.was_front = phone.GAME, True, False
+    bridge.game, bridge.front, bridge.was_front, bridge.panel = phone.GAME, True, False, 0
     bridge.stream, bridge.touch = s.stream, ipad.Touch(s.fake.port, "pw")
     try:
         up = quadrants(590, 410)
@@ -511,6 +511,12 @@ def test_bridge(tmp):
         px = native[int(y / 65535 * 590), int(x / 65535 * 410)]
         check("旋轉 90 的點擊：落在原生畫面的同一塊", tuple(px) == COLORS[0]
               and abs(x - 0.2 * 65535) <= 1 and abs(y - 0.75 * 65535) <= 1, (x, y, px))
+
+        s.fake.touches.clear()
+        bridge.panel = 270                  # iPad mini 直拿：影像要轉 90，觸控照直拿的方向、不用轉
+        bridge.tap(W * 0.25, H * 0.2)
+        _, _, x, y = s.fake.touches[0]
+        check("面板橫著裝：觸控不跟著影像轉", abs(x - 0.25 * 65535) <= 1 and abs(y - 0.2 * 65535) <= 1, (x, y))
 
         s.fake.touches.clear()
         bridge.front = False
@@ -526,24 +532,23 @@ def test_bridge(tmp):
 
 
 # ---------------------------------------------------------------- 4. ipad_link
-def test_front_after():
+def test_front():
+    """欄位照 2026-12-24 真的 iPad mini 6（iPadOS 27.3.1）回的。"""
+    def app(bundle, front=True, is_app=True):
+        return {"bundleIdentifier": bundle, "name": bundle.split(".")[-1], "isApplication": is_app, "foregroundRunning": front}
     g = phone.GAME
-    f = ipad_link.front_after
-    check("front_after：前景", f({"bundleIdentifier": g, "state_description": "Foreground Running"}, g, False))
-    check("front_after：(selector, args)",
-          f(("applicationStateNotification:", [{"displayID": g, "elevated_state": "ForegroundRunning"}]), g, False))
-    for state in ("Background Running", "Suspended", "Terminated", "Unknown"):
-        check(f"front_after：{state}", f({"appName": g, "state_description": state}, g, True) is False)
-    check("front_after：別的 App 不影響", f({"appName": "com.other", "state_description": "Foreground"}, g, False) is False
-          and f({"appName": "com.other", "state_description": "Suspended"}, g, True) is True)
-    check("front_after：同一批裡只看遊戲那筆",
-          f(("x", [{"appName": "com.other", "state_description": "Foreground"},
-                   {"appName": g, "state_description": "Background"}]), g, True) is False)
-    check("front_after：路徑裡的字不算狀態",
-          f({"id": g, "execName": "/x/Background", "state_description": "Foreground"}, g, False) is True)
-    check("front_after：參數攤平", f(("sel", [g, "Foreground"]), g, False) is True)
-    check("front_after：認不得的照舊", f({"appName": g}, g, True) is True and f(None, g, False) is False
-          and f(b"x", g, True) is True and f({"appName": g + ".widget", "state": "Suspended"}, g, True) is True)
+    system = [app("com.apple.InputUI"), app("com.apple.springboard", is_app=False),
+              {"name": "com.apple.WebKit.GPU", "isApplication": False, "foregroundRunning": True}, {"name": "launchd"}]
+    f = ipad_link.in_front
+    check("遊戲在最前面", f(system + [app(g)], g) == (True, []))
+    check("按了 Home", f(system + [app(g, False), app("com.apple.x.DockFolderViewService")], g)[0] is False)
+    check("切換動畫中兩個都在前景：當作不在", f(system + [app(g), app("com.apple.Preferences")], g) == (False, ["com.apple.Preferences"]))
+    check("遊戲沒開、清單是空的", f(system, g)[0] is False and f([], g)[0] is False)
+
+    u = lambda now, native: ipad_link.turns({"currentOrientation": now, "nativeOrientation": native})[0]
+    check("轉正角度：iPad mini 直拿要轉 90", ipad_link.turns({"currentOrientation": "rot0", "nativeOrientation": "rot270"}) == (90, 270))
+    check("轉正角度：面板是直的就照系統說的", [u(f"rot{d}", "rot0") for d in (0, 90, 180, 270)] == [0, 90, 180, 270])
+    check("轉正角度：沒寫就不轉", ipad_link.turns({}) == (0, 0) and ipad_link.turns({"currentOrientation": None}) == (0, 0))
 
     buf = io.StringIO()
     out = ipad_link.Out(buf)
@@ -602,15 +607,45 @@ def test_link_serve():
     check("做不下去：送 error、代碼 1", code == 1 and msg == {"t": "error", "text": "做不下去"})
 
 
+def test_download():
+    """下載開發者映像時不卡住連線程式；停止不用等它；失敗就繼續。"""
+    from pymobiledevice3.services import cryptexd
+
+    def run(fetch, stop_after=None):
+        buf = io.StringIO()
+        cryptexd.fetch_cryptex_ddi = fetch
+
+        async def go():
+            task = asyncio.ensure_future(ipad_link.download_image(ipad_link.Out(buf)))
+            await asyncio.wait({task}, timeout=stop_after)
+            if not task.done():
+                task.cancel()
+            return (await asyncio.gather(task, return_exceptions=True))[0]
+        t = time.monotonic()
+        res = asyncio.run(go(), loop_factory=asyncio.SelectorEventLoop)
+        return res, buf.getvalue(), time.monotonic() - t
+
+    def broken():
+        raise OSError("沒網路")
+    real, ipad_link.log.disabled = cryptexd.fetch_cryptex_ddi, True
+    try:
+        res, text, _ = run(lambda: "ok")
+        check("映像已經在快取：不說下載", res is None and not text, (res, text))
+        res, text, took = run(lambda: time.sleep(6), 1.5)
+        check("下載很慢：有講、停止馬上停", isinstance(res, asyncio.CancelledError) and "下載" in text and took < 3, (res, text, took))
+        check("下載失敗：照樣往下走", run(broken)[0] is None)
+    finally:
+        cryptexd.fetch_cryptex_ddi = real
+        ipad_link.log.disabled = False
+
+
 def test_launch():
     """遊戲打不開時分得出是沒裝還是別的原因，而且都會自己重試。"""
-    from pymobiledevice3.exceptions import CoreDeviceError
     from pymobiledevice3.remote.core_device import app_service
+    from pymobiledevice3.services.dvt.instruments import dvt_provider, process_control
 
-    class FakeApps:
-        apps = []
-
-        def __init__(self, rsd):
+    class Fake:
+        def __init__(self, provider):
             pass
 
         async def __aenter__(self):
@@ -619,26 +654,32 @@ def test_launch():
         async def __aexit__(self, *a):
             pass
 
-        async def launch_application(self, game, kill_existing):
+        async def launch(self, game, kill_existing):
             assert kill_existing is False       # 不可以把打到一半的遊戲關掉
-            raise CoreDeviceError({})
+            raise RuntimeError("打不開")
 
         async def list_apps(self):
-            return self.apps
+            return apps
 
-    def why(apps):
-        FakeApps.apps = apps
+    def why():
         try:
             asyncio.run(ipad_link.launch(None, phone.GAME))
         except ipad_link.Retry as e:
             return e.text
-    real, app_service.AppServiceService = app_service.AppServiceService, FakeApps
+        return ""
+    places = ((app_service, "AppServiceService"), (dvt_provider, "DvtProvider"), (process_control, "ProcessControl"))
+    old = [getattr(m, n) for m, n in places]
+    for m, n in places:
+        setattr(m, n, Fake)
     ipad_link.log.disabled = True
     try:
-        check("沒裝遊戲：說沒有、會重試", "沒有 Random Dice" in (why([{"id": "com.other", "n": 1}]) or ""))
-        check("有裝但打不開：請解鎖", "解鎖" in (why([{"id": phone.GAME}]) or ""))
+        apps = [{"id": "com.other", "n": 1}]
+        check("沒裝遊戲：說沒有、會重試", "沒有 Random Dice" in why())
+        apps = [{"bundleIdentifier": phone.GAME}]
+        check("有裝但打不開：請解鎖", "解鎖" in why())
     finally:
-        app_service.AppServiceService = real
+        for (m, n), o in zip(places, old):
+            setattr(m, n, o)
         ipad_link.log.disabled = False
 
 
@@ -777,9 +818,10 @@ def main():
         test_password()
         test_touch()
         test_bridge(tmp)
-        test_front_after()
+        test_front()
         test_link_serve()
         test_launch()
+        test_download()
         test_link(tmp)
         test_run(tmp)
     finally:
